@@ -293,8 +293,8 @@ func TestSpeculative_ToolCallEventFlagsReused(t *testing.T) {
 }
 
 // TestSpeculative_StructuredPayloadReachesHook pins the speculator's
-// StructuredResult dispatch: when SpeculativeTools is on and the tool
-// implements tools.StructuredResult, the typed payload must still arrive
+// structured-payload dispatch: when SpeculativeTools is on and the tool
+// returns a non-nil Result.Structured, the typed payload must still arrive
 // at OnToolResult. Before the fix, the speculator only called Execute,
 // so any speculated structured tool dropped its payload silently.
 func TestSpeculative_StructuredPayloadReachesHook(t *testing.T) {

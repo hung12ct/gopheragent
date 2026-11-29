@@ -152,8 +152,8 @@ func reportOrphanedSpeculation(ctx context.Context, sm *speculativeExec) {
 // awaitSpeculative blocks until the speculative execution completes and
 // returns its (result, structured, degraded, err). Safe to call from the wave
 // executor after the LLM stream has closed; doneCh acts as the happens-before
-// barrier. structured is non-nil only when the underlying tool implemented
-// tools.StructuredResult; degraded is non-nil only when the tool reported a
+// barrier. structured is non-nil only when the underlying tool returned a
+// non-nil Result.Structured; degraded is non-nil only when the tool reported a
 // partial success.
 func awaitSpeculative(ctx context.Context, sm *speculativeExec) (string, any, *tools.Degradation, error) {
 	select {
