@@ -3,6 +3,8 @@ package tools
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"sort"
@@ -132,13 +134,18 @@ type Tool interface {
 	Execute(ctx context.Context, argsJSON string) (Result, error)
 }
 
+// ErrDuplicateTool is returned (wrapped) by Register when a tool with the
+// same name is already registered. Match it with errors.Is.
+var ErrDuplicateTool = errors.New("tools: duplicate tool name")
+
 // Registerer is the small surface RegisterFunc needs from a tool
 // container. *Registry implements it; adopter-side wrappers like
 // builder.GlobalCatalog implement it too because they expose the same
-// Register(Tool) shape. Using an interface here lets RegisterFunc
-// target either without the caller bridging.
+// Register(Tool) error shape. Using an interface here lets RegisterFunc
+// target either without the caller bridging. Implementations should
+// reject empty and duplicate names the way *Registry does.
 type Registerer interface {
-	Register(t Tool)
+	Register(t Tool) error
 }
 
 // progressKey is the unexported context key for the progress reporting function.
@@ -219,17 +226,26 @@ func (r *Registry) EnableDebug(logger *slog.Logger) {
 	r.rebuildWrappedLocked()
 }
 
-// Register adds a tool to the registry. Overwrites any existing tool with the same name.
-func (r *Registry) Register(t Tool) {
+// Register adds a tool to the registry. It fails when the tool's name is
+// empty or already registered (the error wraps ErrDuplicateTool); the first
+// registration wins and the registry is left unchanged. There is no
+// overwrite: to replace a tool, build a new Registry that holds the
+// replacement (Clone would carry the old tool along).
+func (r *Registry) Register(t Tool) error {
 	name := t.Descriptor().Name
+	if name == "" {
+		return errors.New("tools: register: tool has an empty name")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if _, ok := r.tools[name]; ok {
+		return fmt.Errorf("%w: %q", ErrDuplicateTool, name)
+	}
 	r.tools[name] = t
 	if r.debug {
 		r.wrapToolLocked(name, t)
-	} else {
-		delete(r.wrapped, name)
 	}
+	return nil
 }
 
 // Use wraps every tool currently registered with mws, applied in order like

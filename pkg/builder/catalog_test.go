@@ -2,6 +2,7 @@ package builder
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/hung12ct/gopheragent/pkg/tools"
@@ -17,6 +18,24 @@ type tagTool struct {
 func (t *tagTool) Execute(ctx context.Context, argsJSON string) (tools.Result, error) {
 	t.onExec()
 	return t.Tool.Execute(ctx, argsJSON)
+}
+
+func TestGlobalCatalog_RejectsDuplicate(t *testing.T) {
+	catalog := NewGlobalCatalog()
+	first := &dummyTool{name: "web_search"}
+	if err := catalog.Register(first); err != nil {
+		t.Fatalf("first Register: %v", err)
+	}
+	if err := catalog.Register(&dummyTool{name: "web_search"}); !errors.Is(err, tools.ErrDuplicateTool) {
+		t.Fatalf("expected ErrDuplicateTool, got %v", err)
+	}
+	if err := catalog.Register(&dummyTool{name: ""}); err == nil {
+		t.Fatal("expected an error for an empty name")
+	}
+	got, err := catalog.Get("web_search")
+	if err != nil || got != tools.Tool(first) {
+		t.Fatalf("first registration must win, got %v (err %v)", got, err)
+	}
 }
 
 func TestCatalog_UseAppliesMiddlewareToBuiltTools(t *testing.T) {

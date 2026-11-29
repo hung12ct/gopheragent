@@ -8,8 +8,11 @@
 //
 // Usage:
 //
-//	reg.Register(tools.Chain(myTool,
+//	err := reg.Register(tools.Chain(myTool,
 //	    oteltools.Instrument(oteltools.WithTracer(tel.Tracer), oteltools.WithMeter(tel.Meter))))
+//	if err != nil {
+//	    return err
+//	}
 //
 // When wired under an agent loop that opens iteration spans (agent.WithTracer),
 // these tool spans nest as children of the iteration span automatically via ctx.

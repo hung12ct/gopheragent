@@ -365,6 +365,13 @@ func getStream(sessionKey string) chan<- agent.StreamEvent {
 	return activeStreams[sessionKey]
 }
 
+// must aborts startup on a tool registration failure (e.g. a duplicate name).
+func must(err error) {
+	if err != nil {
+		log.Fatalf("register tool: %v", err)
+	}
+}
+
 func initApp() {
 	catalog := builder.NewGlobalCatalog()
 
@@ -374,24 +381,24 @@ func initApp() {
 	if err := builtin.RegisterWebSearch(catalog, ""); err != nil {
 		log.Printf("Warning: web_search disabled: %v", err)
 	}
-	builtin.RegisterReadURL(catalog)
-	builtin.RegisterShowMedia(catalog)
+	must(builtin.RegisterReadURL(catalog))
+	must(builtin.RegisterShowMedia(catalog))
 
 	// Memory tools — one shared store, per-session namespacing done internally
-	catalog.Register(builtin.NewMemorySetTool(memoryStore))
-	catalog.Register(builtin.NewMemoryGetTool(memoryStore))
-	catalog.Register(builtin.NewMemoryDeleteTool(memoryStore))
-	catalog.Register(builtin.NewMemoryListTool(memoryStore))
+	must(catalog.Register(builtin.NewMemorySetTool(memoryStore)))
+	must(catalog.Register(builtin.NewMemoryGetTool(memoryStore)))
+	must(catalog.Register(builtin.NewMemoryDeleteTool(memoryStore)))
+	must(catalog.Register(builtin.NewMemoryListTool(memoryStore)))
 
 	// Task tools — drive the planner panel in the frontend. Each create/
 	// update emits a task_list StreamEvent that the UI renders with
 	// strikethrough on completed entries.
-	catalog.Register(builtin.NewCreateTaskTool(taskStore))
-	catalog.Register(builtin.NewUpdateTaskTool(taskStore))
-	catalog.Register(builtin.NewListTasksTool(taskStore))
+	must(catalog.Register(builtin.NewCreateTaskTool(taskStore)))
+	must(catalog.Register(builtin.NewUpdateTaskTool(taskStore)))
+	must(catalog.Register(builtin.NewListTasksTool(taskStore)))
 
 	// Code interpreter
-	catalog.Register(builtin.NewCodeInterpreterTool())
+	must(catalog.Register(builtin.NewCodeInterpreterTool()))
 
 	yamlPath := strings.TrimSpace(os.Getenv("AGENT_YAML_PATH"))
 	if yamlPath == "" {

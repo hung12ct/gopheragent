@@ -40,10 +40,13 @@ type FuncToolOpts struct {
 //	    UserID string `json:"user_id" description:"the user to look up"`
 //	}
 //
-//	tools.RegisterFunc(reg, "lookup_user", "Look up a user by ID",
+//	err := tools.RegisterFunc(reg, "lookup_user", "Look up a user by ID",
 //	    func(ctx context.Context, a LookupArgs) (tools.Result, error) {
 //	        return tools.Text("found " + a.UserID), nil
 //	    })
+//	if err != nil {
+//	    return err
+//	}
 //
 // Compared with the struct-and-methods form (~40 LOC), the typed-fn
 // form is one declaration + the function body. The trade-off is that
@@ -54,7 +57,10 @@ type FuncToolOpts struct {
 // builder.GlobalCatalog. The interface keeps the call site readable
 // when the same tools register into both the agent registry and the
 // catalog: pass either pointer directly.
-func RegisterFunc[T any](reg Registerer, name, description string, fn func(ctx context.Context, args T) (Result, error), opts ...FuncToolOpts) {
+//
+// The error is whatever reg.Register returns — for *Registry, an
+// ErrDuplicateTool-wrapping error on a name clash.
+func RegisterFunc[T any](reg Registerer, name, description string, fn func(ctx context.Context, args T) (Result, error), opts ...FuncToolOpts) error {
 	var o FuncToolOpts
 	if len(opts) > 0 {
 		o = opts[0]
@@ -66,7 +72,7 @@ func RegisterFunc[T any](reg Registerer, name, description string, fn func(ctx c
 	if o.Schema != nil {
 		params = *o.Schema
 	}
-	reg.Register(&funcTool[T]{
+	return reg.Register(&funcTool[T]{
 		desc: ToolDescriptor{
 			Name:                 name,
 			Description:          description,

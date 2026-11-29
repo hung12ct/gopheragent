@@ -37,11 +37,10 @@ func RegisterWebSearch(reg tools.Registerer, apiKey string) error {
 		return fmt.Errorf("tools: web_search: TAVILY_API_KEY is missing")
 	}
 	client := &http.Client{Timeout: 15 * time.Second}
-	tools.RegisterFunc(reg, webSearchName, webSearchDescription,
+	return tools.RegisterFunc(reg, webSearchName, webSearchDescription,
 		func(ctx context.Context, args webSearchArgs) (tools.Result, error) {
 			return executeWebSearch(ctx, client, apiKey, args)
 		})
-	return nil
 }
 
 // executeWebSearch is the typed-arg body extracted so the

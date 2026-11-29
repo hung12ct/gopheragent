@@ -446,7 +446,7 @@ func (t *CallSQLAgentTool) runOnce(ctx context.Context, query string, idx int) s
 		requiresConfirmation: t.execSQLRequiresConfirmation,
 	}
 	sqlTools := tools.NewRegistry()
-	sqlTools.Register(exec)
+	_ = sqlTools.Register(exec) // fresh registry and a constant non-empty name: Register cannot fail here
 
 	subAgent := agent.NewAgentLoop(t.sessionManager, sqlTools, t.provider)
 	subAgent.DynamicContext = agent.DynamicContextFuncFromContext(ctx)

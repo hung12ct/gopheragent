@@ -78,14 +78,17 @@ func SkillToolNames() []string {
 // PermissionChecker cannot close the gap either — it can restrict a tool
 // but not escalate one into the gate. The two enums are disjoint, so the
 // model cannot reach an untrusted skill through the ungated tool.
-func RegisterSkillTools(reg tools.Registerer, set *skills.Set) {
+//
+// It stops at the first Register error; tools registered before the
+// failure remain.
+func RegisterSkillTools(reg tools.Registerer, set *skills.Set) error {
 	if set.Len() == 0 {
-		return
+		return nil
 	}
 	trusted, untrusted := set.NamesByTrust()
 
 	if len(trusted) > 0 {
-		tools.RegisterFunc(reg, SkillToolName, skillDescription,
+		err := tools.RegisterFunc(reg, SkillToolName, skillDescription,
 			func(_ context.Context, args readSkillArgs) (tools.Result, error) {
 				return readSkill(set, args.Name, skills.Trusted)
 			},
@@ -93,10 +96,13 @@ func RegisterSkillTools(reg tools.Registerer, set *skills.Set) {
 				Cacheable: true,
 				Schema:    skillNameSchema("name", "Name of the skill to load, exactly as it appears in <available_skills>.", trusted),
 			})
+		if err != nil {
+			return err
+		}
 	}
 
 	if len(untrusted) > 0 {
-		tools.RegisterFunc(reg, SkillUntrustedToolName, skillUntrustedDescription,
+		err := tools.RegisterFunc(reg, SkillUntrustedToolName, skillUntrustedDescription,
 			func(_ context.Context, args readSkillArgs) (tools.Result, error) {
 				return readSkill(set, args.Name, skills.Untrusted)
 			},
@@ -105,10 +111,13 @@ func RegisterSkillTools(reg tools.Registerer, set *skills.Set) {
 				RequiresConfirmation: true,
 				Schema:               skillNameSchema("name", "Name of the untrusted skill to load, exactly as it appears in <available_skills>.", untrusted),
 			})
+		if err != nil {
+			return err
+		}
 	}
 
 	if set.HasFiles() {
-		tools.RegisterFunc(reg, SkillFileToolName, skillFileDescription,
+		return tools.RegisterFunc(reg, SkillFileToolName, skillFileDescription,
 			func(ctx context.Context, args readSkillFileArgs) (tools.Result, error) {
 				return readSkillFile(ctx, set, args)
 			},
@@ -117,6 +126,7 @@ func RegisterSkillTools(reg tools.Registerer, set *skills.Set) {
 				Schema:    skillFileSchema(set.Names()),
 			})
 	}
+	return nil
 }
 
 // readSkill returns a skill's body, refusing any name whose trust does not

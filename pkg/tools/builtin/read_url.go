@@ -36,12 +36,12 @@ type readURLArgs struct {
 //
 // The http.Client is constructed once at registration time and shared
 // across every call — typical Go HTTP-client lifecycle.
-func RegisterReadURL(reg tools.Registerer) {
+func RegisterReadURL(reg tools.Registerer) error {
 	client := &http.Client{
 		Timeout:   10 * time.Second,
 		Transport: newSSRFSafeTransport(nil),
 	}
-	tools.RegisterFunc(reg, readURLName, readURLDescription,
+	return tools.RegisterFunc(reg, readURLName, readURLDescription,
 		func(ctx context.Context, args readURLArgs) (tools.Result, error) {
 			return executeReadURL(ctx, client, args)
 		})

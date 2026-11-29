@@ -189,8 +189,7 @@ func runPipeline(t *testing.T, cfg otelsetup.Config) {
 	tools.RegisterFunc(workerReg, "echo", "echo text", func(_ context.Context, a echoArgs) (tools.Result, error) {
 		return tools.Text(a.Text), nil
 	})
-	echo, _ := workerReg.Get("echo")
-	workerReg.Register(tools.Chain(echo, mw))
+	workerReg.Use(mw)
 
 	sm := history.NewInMemSessionManager("sys")
 	parentReg := tools.NewRegistry()

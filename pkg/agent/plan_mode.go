@@ -79,7 +79,9 @@ func withPlanModeTool(reg *tools.Registry) *tools.Registry {
 		return reg
 	}
 	clone := reg.Clone()
-	clone.Register(&planModeTool{})
+	// Failure means exit_plan_mode landed in reg between Get and Clone; the
+	// clone then already carries it, which is the desired state.
+	_ = clone.Register(&planModeTool{})
 	return clone
 }
 

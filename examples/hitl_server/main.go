@@ -172,7 +172,9 @@ func main() {
 		"You are a helpful assistant. Use the shell tool whenever the user asks you to run a command.",
 	)
 	registry := tools.NewRegistry()
-	registry.Register(shellTool{})
+	if err := registry.Register(shellTool{}); err != nil {
+		log.Fatalf("register shell tool: %v", err)
+	}
 
 	broker := newApprovalBroker()
 

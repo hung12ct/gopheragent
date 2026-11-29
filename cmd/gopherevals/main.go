@@ -100,7 +100,10 @@ func run(ctx context.Context, f flags, suite eval.Suite, provider agent.LLMProvi
 
 // runLive builds a fresh agent loop per trial and runs the suite.
 func runLive(ctx context.Context, f flags, suite eval.Suite, provider agent.LLMProvider) (*eval.SuiteReport, error) {
-	catalog := buildCatalog()
+	catalog, err := buildCatalog()
+	if err != nil {
+		return nil, err
+	}
 	factory := func(_ context.Context, _ string, _ int) (eval.Target, error) {
 		loop, _, _, err := builder.BuildFromYAML(f.agent, catalog, provider, nil)
 		if err != nil {
@@ -181,13 +184,15 @@ func writeFile(path string, fn func(*os.File) error) error {
 // buildCatalog registers the standard built-in tools so YAML agents that
 // declare them build. Adopters with custom tools can vendor this command and
 // register their own here.
-func buildCatalog() *builder.GlobalCatalog {
+func buildCatalog() (*builder.GlobalCatalog, error) {
 	catalog := builder.NewGlobalCatalog()
 	if err := builtin.RegisterWebSearch(catalog, ""); err != nil {
 		log.Printf("gopherevals: websearch unavailable: %v", err)
 	}
-	builtin.RegisterReadURL(catalog)
-	return catalog
+	if err := builtin.RegisterReadURL(catalog); err != nil {
+		return nil, fmt.Errorf("gopherevals: %w", err)
+	}
+	return catalog, nil
 }
 
 // buildProvider selects an LLM provider from the environment. When

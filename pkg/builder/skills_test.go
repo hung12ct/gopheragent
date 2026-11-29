@@ -2,6 +2,7 @@ package builder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -196,6 +197,32 @@ agent:
 	}
 	if calls != 1 {
 		t.Fatalf("catalog middleware did not observe the skill activation (calls=%d)", calls)
+	}
+}
+
+// A tools_required entry named like a skill tool used to be silently
+// overwritten by the activation tool; the build must now fail instead.
+func TestSkills_ToolsRequiredCollidingWithSkillToolFails(t *testing.T) {
+	dir := t.TempDir()
+	writeSkill(t, dir, "alpha", "Does alpha.")
+	writeFile(t, dir, "agent.yaml", `
+agent:
+  name: "Skilled Agent"
+  system_prompt: "Base prompt."
+  tools_required:
+    - "`+builtin.SkillToolName+`"
+  skills:
+    sources:
+      - "./"
+`)
+	catalog := NewGlobalCatalog()
+	if err := catalog.Register(&dummyTool{name: builtin.SkillToolName}); err != nil {
+		t.Fatalf("catalog Register: %v", err)
+	}
+	_, _, _, err := BuildFromYAMLContext(context.Background(),
+		filepath.Join(dir, "agent.yaml"), catalog, nil, nil, nil)
+	if !errors.Is(err, tools.ErrDuplicateTool) {
+		t.Fatalf("expected ErrDuplicateTool, got %v", err)
 	}
 }
 

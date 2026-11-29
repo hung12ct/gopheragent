@@ -253,7 +253,9 @@ func initAgent() {
 	descFileTool = newDescribeFileTool(buildMediaAnalyzer())
 
 	reg := tools.NewRegistry()
-	reg.Register(descFileTool)
+	if err := reg.Register(descFileTool); err != nil {
+		log.Fatalf("register describe_file: %v", err)
+	}
 
 	sessionManager = history.NewInMemSessionManager(systemPrompt)
 	agentLoop = agent.NewAgentLoop(sessionManager, reg, buildLLMProvider())
