@@ -412,9 +412,6 @@ func mapRegistrySchemaToGeminiSchema(s tools.ToolSchema) *genai.Schema {
 		return nil
 	}
 	schema := &genai.Schema{Type: jsonTypeToGeminiType(s.Type)}
-	if len(s.Required) > 0 {
-		schema.Required = s.Required
-	}
 	if s.Properties != nil {
 		schema.Properties = make(map[string]*genai.Schema, len(s.Properties))
 		for k, v := range s.Properties {
@@ -427,6 +424,7 @@ func mapRegistrySchemaToGeminiSchema(s tools.ToolSchema) *genai.Schema {
 			}
 		}
 	}
+	schema.Required = keepMapped(s.Required, schema.Properties)
 	return schema
 }
 
@@ -457,8 +455,21 @@ func propMapToGeminiSchema(vMap map[string]any) *genai.Schema {
 			}
 		}
 	}
-	out.Required = stringSliceFromAny(vMap["required"])
+	out.Required = keepMapped(stringSliceFromAny(vMap["required"]), out.Properties)
 	out.Enum = stringSliceFromAny(vMap["enum"])
+	return out
+}
+
+// keepMapped filters required down to names that survived mapping. The
+// mapper drops properties without a string type, and Gemini rejects a
+// required entry with no matching property. Returns nil when none remain.
+func keepMapped(req []string, props map[string]*genai.Schema) []string {
+	var out []string
+	for _, name := range req {
+		if _, ok := props[name]; ok {
+			out = append(out, name)
+		}
+	}
 	return out
 }
 

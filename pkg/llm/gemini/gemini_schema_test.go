@@ -111,3 +111,30 @@ func TestPropMapToGeminiSchema_HandWrittenAnySlices(t *testing.T) {
 		t.Fatalf("enum = %+v", x)
 	}
 }
+
+func TestMapRegistrySchemaToGeminiSchema_DropsUnmappedRequired(t *testing.T) {
+	in := tools.ToolSchema{
+		Type:     "object",
+		Required: []string{"q", "anything", "nested"},
+		Properties: map[string]any{
+			"q":        map[string]any{"type": "string"},
+			"anything": map[string]any{"description": "no type"},
+			"nested": map[string]any{
+				"type":     "object",
+				"required": []any{"id", "blob"},
+				"properties": map[string]any{
+					"id":   map[string]any{"type": "string"},
+					"blob": map[string]any{},
+				},
+			},
+		},
+	}
+	got := mapRegistrySchemaToGeminiSchema(in)
+	if !reflect.DeepEqual(got.Required, []string{"q", "nested"}) {
+		t.Fatalf("top required = %+v", got.Required)
+	}
+	nested := got.Properties["nested"]
+	if nested == nil || !reflect.DeepEqual(nested.Required, []string{"id"}) {
+		t.Fatalf("nested required = %+v", nested)
+	}
+}
