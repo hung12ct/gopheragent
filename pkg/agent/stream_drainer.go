@@ -69,7 +69,33 @@ func (d *streamDrainer) maybeSpeculate(ev StreamEvent) {
 	if !d.al.shouldSpeculate(d.st.sessionKey, p.ID, p.Name, p.ArgsJSON) {
 		return
 	}
+	if !d.permitSpeculation(p) {
+		return
+	}
 	d.al.spawnSpeculative(d.ctx, p.ID, p.Name, p.ArgsJSON, d.st.specMu, d.st.specMap)
+}
+
+// permitSpeculation reports whether the permission policy lets p run
+// before the model finishes the turn. Allow and Prompt speculate (Prompt
+// defers to RequiresConfirmation, which shouldSpeculate already rejects);
+// Deny and Confirm do not. The verdict is cached so the wave executor
+// reuses it instead of calling Check again.
+//
+// Check runs here on the streaming path, so a slow checker (say, one
+// that exports an audit record synchronously) delays token forwarding.
+// Rejected alternative: run Check inside the speculative goroutine and
+// store the verdict on speculativeExec, which needs a second "verdict
+// ready" channel and moving the specMap peek before the permission check.
+//
+// A retried LLM attempt discards its speculations and checks again, so an
+// auditing checker may record a verdict for a call that never ran.
+func (d *streamDrainer) permitSpeculation(p ToolCallReadyEvent) bool {
+	if d.al.Permissions == nil {
+		return true
+	}
+	v := d.al.Permissions.Check(d.ctx, p.Name, p.ArgsJSON)
+	d.st.cacheVerdict(p.ID, p.Name, p.ArgsJSON, v)
+	return v == PermissionAllow || v == PermissionPrompt
 }
 
 // content returns the accumulated content text. Safe to call after

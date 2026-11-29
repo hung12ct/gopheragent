@@ -156,6 +156,19 @@ func (ws *waveState) copyDuplicateResults(dups []gatedDuplicate) {
 	}
 }
 
+// permissionFor returns the policy verdict for tCall: Prompt without a
+// checker, the verdict cached at speculation time when name and args
+// still match, otherwise a fresh Check.
+func (al *AgentLoop) permissionFor(ctx context.Context, st *iterationState, tCall PendingToolCall) PermissionDecision {
+	if al.Permissions == nil {
+		return PermissionPrompt
+	}
+	if d, ok := st.cachedVerdict(tCall.ID, tCall.Name, tCall.ArgsJSON); ok {
+		return d
+	}
+	return al.Permissions.Check(ctx, tCall.Name, tCall.ArgsJSON)
+}
+
 // executeToolCall is the per-tool goroutine body. The caller spawns it
 // with `go al.executeToolCall(...)`; every return path matches the
 // original inline goroutine 1:1 — same lock acquisitions, same write
@@ -194,10 +207,7 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 	// RequiresConfirmation; Deny short-circuits even for tools that
 	// would otherwise run without a prompt; Prompt falls through to the
 	// existing HITL flow.
-	permDecision := PermissionPrompt
-	if al.Permissions != nil {
-		permDecision = al.Permissions.Check(ctx, tCall.Name, tCall.ArgsJSON)
-	}
+	permDecision := al.permissionFor(ctx, st, tCall)
 	if permDecision == PermissionAllow && desc.RequiresConfirmation {
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Permission policy auto-approved %s (bypassing HITL).", tCall.Name)}))
 	}

@@ -118,6 +118,7 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 		reportOrphanedSpeculation(ctx, sm)
 		delete(st.specMap, k)
 	}
+	clear(st.permVerdicts)
 	st.specMu.Unlock()
 
 	for _, h := range al.BeforeLLMHooks {

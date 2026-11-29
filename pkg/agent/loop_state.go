@@ -20,6 +20,11 @@ type iterationState struct {
 	specMu     *sync.Mutex
 	tracker    *loopDetector
 
+	// permVerdicts caches the permission verdict taken when a call was
+	// considered for speculation, keyed by call ID, so the wave executor
+	// does not run Check a second time. Guarded by specMu.
+	permVerdicts map[string]permVerdict
+
 	// sentMessages records the exact list handed to the provider on the
 	// most recent attempt, for AgentLoop.checkRequestInvariant to compare
 	// against. Only populated when RequestInvariant is set. Written and
@@ -29,6 +34,36 @@ type iterationState struct {
 	// decisions holds approvals answered through Resume, keyed by tool
 	// call ID. Read-only once the waves start; nil outside Resume.
 	decisions map[string]bool
+}
+
+// permVerdict is a cached PermissionChecker result for one call. name
+// and args pin the inputs so a call whose args changed re-checks.
+type permVerdict struct {
+	name, args string
+	d          PermissionDecision
+}
+
+// cacheVerdict records d for call id. The map is created lazily so the
+// iterationState constructors stay unchanged.
+func (st *iterationState) cacheVerdict(id, name, args string, d PermissionDecision) {
+	st.specMu.Lock()
+	if st.permVerdicts == nil {
+		st.permVerdicts = make(map[string]permVerdict)
+	}
+	st.permVerdicts[id] = permVerdict{name: name, args: args, d: d}
+	st.specMu.Unlock()
+}
+
+// cachedVerdict returns the verdict cached for id when it was taken for
+// exactly name and args.
+func (st *iterationState) cachedVerdict(id, name, args string) (PermissionDecision, bool) {
+	st.specMu.Lock()
+	v, ok := st.permVerdicts[id]
+	st.specMu.Unlock()
+	if !ok || v.name != name || v.args != args {
+		return PermissionPrompt, false
+	}
+	return v.d, true
 }
 
 // waveState carries the per-wave shared mutable state used by the
