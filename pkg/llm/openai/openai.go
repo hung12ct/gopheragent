@@ -193,22 +193,12 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	if availableTools != nil {
 		for _, t := range availableTools.All() {
 			desc := t.Descriptor()
-			schema := desc.Parameters
-			// OpenAI requires "required" to be an array, never null.
-			required := schema.Required
-			if required == nil {
-				required = []string{}
-			}
 			openaiTools = append(openaiTools, openai.Tool{
 				Type: openai.ToolTypeFunction,
 				Function: &openai.FunctionDefinition{
 					Name:        desc.Name,
 					Description: desc.Description,
-					Parameters: map[string]any{
-						"type":       schema.Type,
-						"properties": schema.Properties,
-						"required":   required,
-					},
+					Parameters:  functionParameters(desc.Parameters),
 				},
 			})
 		}
@@ -458,4 +448,23 @@ func partsFromMediaParts(caption string, parts []history.MediaPart) ([]openai.Ch
 		return nil, fmt.Errorf("openai: %w: %d parts produced no renderable content", agent.ErrUnrenderablePart, len(parts))
 	}
 	return out, nil
+}
+
+// functionParameters returns the wire form of a tool's parameter schema.
+// A non-empty Raw is forwarded as-is (no parse); otherwise the schema is
+// built from Type/Properties/Required.
+func functionParameters(s tools.ToolSchema) any {
+	if len(s.Raw) > 0 {
+		return s.Raw
+	}
+	// OpenAI requires "required" to be an array, never null.
+	required := s.Required
+	if required == nil {
+		required = []string{}
+	}
+	return map[string]any{
+		"type":       s.Type,
+		"properties": s.Properties,
+		"required":   required,
+	}
 }

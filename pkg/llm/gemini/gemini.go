@@ -187,12 +187,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		var geminiTools []*genai.Tool
 		var funcDecls []*genai.FunctionDeclaration
 		for _, t := range availableTools.All() {
-			desc := t.Descriptor()
-			funcDecls = append(funcDecls, &genai.FunctionDeclaration{
-				Name:        desc.Name,
-				Description: desc.Description,
-				Parameters:  mapRegistrySchemaToGeminiSchema(desc.Parameters),
-			})
+			funcDecls = append(funcDecls, functionDeclaration(t.Descriptor()))
 		}
 		if len(funcDecls) > 0 {
 			geminiTools = append(geminiTools, &genai.Tool{
@@ -502,4 +497,23 @@ func stringSliceFromAny(v any) []string {
 		return out
 	}
 	return nil
+}
+
+// functionDeclaration converts a tool descriptor to its Gemini declaration.
+// A non-empty Raw is forwarded as ParametersJsonSchema (mutually exclusive
+// with Parameters, so Parameters stays nil); otherwise the schema is mapped
+// to genai.Schema. The SDK round-trips the request through a map, so key
+// order is not preserved. Vertex shares this Provider and the SDK's Vertex
+// converter forwards ParametersJsonSchema as well.
+func functionDeclaration(desc tools.ToolDescriptor) *genai.FunctionDeclaration {
+	fd := &genai.FunctionDeclaration{
+		Name:        desc.Name,
+		Description: desc.Description,
+	}
+	if len(desc.Parameters.Raw) > 0 {
+		fd.ParametersJsonSchema = desc.Parameters.Raw
+	} else {
+		fd.Parameters = mapRegistrySchemaToGeminiSchema(desc.Parameters)
+	}
+	return fd
 }
