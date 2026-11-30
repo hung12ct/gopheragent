@@ -202,8 +202,8 @@ type BeforeLLMHook func(ctx context.Context, sessionKey string, estimatedTokens 
 // ctx (carries WithProgressFunc / WithSubAgentEmitter / WithDynamicContextFunc
 // / WithToolCallID).
 //
-// structured is non-nil only when the executed tool implements
-// tools.StructuredResult. Hooks that mutate output (URL rewrites, redaction,
+// structured is non-nil only when the executed tool returned a non-nil
+// Result.Structured. Hooks that mutate output (URL rewrites, redaction,
 // post-validation) should prefer reading typed fields off structured rather
 // than regex-parsing result.
 type ToolResultHook func(ctx context.Context, toolCallID, toolName, argsJSON, result string, structured any, execErr error) (string, error)

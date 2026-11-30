@@ -71,7 +71,7 @@ func TestStructuredResult_PayloadReachesHook(t *testing.T) {
 }
 
 func TestStructuredResult_NonStructuredToolDeliversNilPayload(t *testing.T) {
-	// Tools that don't implement StructuredResult should still go through
+	// Tools that leave Result.Structured nil should still go through
 	// the hook with structured == nil so adopters can branch on
 	// presence-of-payload without surprise.
 	tool := &countingTool{name: "plain"}
@@ -93,14 +93,14 @@ func TestStructuredResult_NonStructuredToolDeliversNilPayload(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !sawNil {
-		t.Fatal("hook should receive nil structured payload for non-StructuredResult tools")
+		t.Fatal("hook should receive nil structured payload when Result.Structured is nil")
 	}
 }
 
 func TestStructuredResult_HookCanRewriteUsingTypedFields(t *testing.T) {
 	// Realistic flow: hook reads typed Columns from structured payload and
 	// rewrites the LLM-facing result accordingly. Demonstrates the value
-	// of pairing OnToolResult with StructuredResult.
+	// of pairing OnToolResult with a non-nil Result.Structured.
 	tool := &structuredCounterTool{name: "structured"}
 	provider := &scriptProvider{turns: []LLMResult{
 		{ToolCalls: []PendingToolCall{{ID: "c1", Name: "structured", ArgsJSON: "{}"}}},
