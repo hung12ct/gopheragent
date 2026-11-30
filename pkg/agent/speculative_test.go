@@ -399,3 +399,102 @@ func (p *retryableToolReadyProvider) GenerateStream(_ context.Context, _ []histo
 		return LLMResult{Content: "final answer"}, nil
 	}
 }
+
+// --- speculation honors the permission policy ---
+
+// countingChecker returns d for every call and counts Check invocations.
+type countingChecker struct {
+	d     PermissionDecision
+	calls atomic.Int64
+}
+
+func (c *countingChecker) Check(context.Context, string, string) PermissionDecision {
+	c.calls.Add(1)
+	return c.d
+}
+
+// runSpeculativeWithPolicy runs one speculated call to "slow" under perms
+// and returns the tool's execution count and whether the tool_call event
+// flagged Reused.
+func runSpeculativeWithPolicy(t *testing.T, perms PermissionChecker, configure func(*AgentLoop)) (int64, bool) {
+	t.Helper()
+	var count int64
+	tool := &slowCountingTool{name: "slow", delay: 5 * time.Millisecond, counter: &count}
+	provider := &streamingToolCallReadyProvider{toolName: "slow", argsJSON: `"x"`}
+	loop, _ := setup(provider, tool)
+	loop.SpeculativeTools = true
+	loop.Permissions = perms
+	if configure != nil {
+		configure(loop)
+	}
+	var reused atomic.Bool
+	loop.OnEvent(func(_ context.Context, _ string, ev StreamEvent) {
+		if p, ok := ev.Payload.(ToolCallEvent); ok && p.Reused {
+			reused.Store(true)
+		}
+	})
+	if _, err := loop.RunIteration(context.Background(), "s1", "go"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return atomic.LoadInt64(&count), reused.Load()
+}
+
+func TestSpeculative_PermissionDenyBlocksSpeculation(t *testing.T) {
+	rs := &PermissionRuleSet{}
+	if err := rs.AddDeny("slow"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := runSpeculativeWithPolicy(t, rs, nil); got != 0 {
+		t.Fatalf("denied tool ran %d times, want 0", got)
+	}
+}
+
+func TestSpeculative_PermissionConfirmBlocksSpeculation(t *testing.T) {
+	rs := &PermissionRuleSet{}
+	if err := rs.AddConfirm("slow"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := runSpeculativeWithPolicy(t, rs, func(l *AgentLoop) {
+		l.ConfirmHITL = func(context.Context, string, string) bool { return false }
+	})
+	if got != 0 {
+		t.Fatalf("rejected tool ran %d times, want 0", got)
+	}
+}
+
+func TestSpeculative_PermissionConfirmThenApprove(t *testing.T) {
+	c := &countingChecker{d: PermissionConfirm}
+	var asked atomic.Int64
+	got, _ := runSpeculativeWithPolicy(t, c, func(l *AgentLoop) {
+		l.ConfirmHITL = func(context.Context, string, string) bool {
+			asked.Add(1)
+			return true
+		}
+	})
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("ConfirmHITL ran %d times, want 1", n)
+	}
+	if got != 1 {
+		t.Fatalf("approved tool ran %d times, want 1", got)
+	}
+	if n := c.calls.Load(); n != 1 {
+		t.Fatalf("Check ran %d times, want 1", n)
+	}
+}
+
+func TestSpeculative_PermissionCheckedOncePerCall(t *testing.T) {
+	c := &countingChecker{d: PermissionAllow}
+	got, reused := runSpeculativeWithPolicy(t, c, nil)
+	if got != 1 || !reused {
+		t.Fatalf("executions=%d reused=%v, want 1 and true", got, reused)
+	}
+	if n := c.calls.Load(); n != 1 {
+		t.Fatalf("Check ran %d times, want 1", n)
+	}
+}
+
+func TestSpeculative_PromptVerdictStillSpeculates(t *testing.T) {
+	if _, reused := runSpeculativeWithPolicy(t, &PermissionRuleSet{}, nil); !reused {
+		t.Fatal("Prompt verdict did not speculate")
+	}
+}
