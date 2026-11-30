@@ -2,6 +2,25 @@
 
 All notable changes to GopherAgent are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow [Semantic Versioning](https://semver.org/) — pre-1.0, breaking API changes only require a minor bump.
 
+## [v0.48.0] — 2026-11-30
+
+MCP servers as a tool source, and the core changes it needed.
+
+### Added
+
+- **`pkg/tools/mcptools` — use tools from any MCP server.** `Connect(ctx, transport, opts...)` takes a caller-supplied transport (stdio command, SSE, streamable HTTP); `Session.RegisterAll(ctx, reg)` adds the server's tools to a registry, where they go through the normal dispatch, HITL and permission paths. Remote tools are untrusted, so `RequiresConfirmation` defaults to true (`WithRequireApproval(false)` to opt out); server annotations such as `readOnlyHint` never relax it, and the loop auto-denies without `ConfirmHITL` or a `PermissionAllow` rule. Names are sanitized to what every provider accepts and can be namespaced with `WithPrefix`. One bad tool (invalid name, non-object or provider-incompatible schema, oversized definition, sanitized-name collision) is skipped and reported through the returned `errors.Join`; the rest still register. `WithLimits` bounds result size (256 KiB), tool count (512) and per-tool definition size (64 KiB) by default; server-controlled text in results and errors is truncated, binary content becomes a placeholder and never reaches the model as base64, and the raw result is on `Result.Structured`. `Close` aborts in-flight calls. The tool list is a one-time snapshot. Built on `github.com/modelcontextprotocol/go-sdk`, imported only by this package. (`pkg/tools/mcptools/`, `examples/mcp_client`)
+- **`tools.ToolSchema.Raw` — a JSON Schema forwarded as-is.** `Type`/`Properties`/`Required` cannot express `$defs`, `$ref`, `anyOf` or `additionalProperties`, and a nested `$ref` reached the provider dangling. When `Raw` is set, OpenAI sends it as `parameters`, Anthropic as `input_schema` (via `param.Override`, no per-turn parse) and Gemini as `parametersJsonSchema`; the other fields remain the view used by `WithSchemaValidation` and the selector. Tools without `Raw` send exactly what they did before. (`pkg/tools/tool.go`, `pkg/llm/{openai,anthropic,gemini}`)
+
+### Changed (breaking)
+
+- **`Registry.Register` returns an error and no longer overwrites.** A name already registered returns an error wrapping `tools.ErrDuplicateTool` and the first registration wins; an empty name is also an error. Two sources exposing the same tool name used to replace each other silently. `Registerer.Register`, `builder.GlobalCatalog.Register`, `tools.RegisterFunc` and the builtin `Register*` helpers (`RegisterTaskTools`, `RegisterSkillTools`, `RegisterExitPlanMode`, `RegisterFileRead`, `RegisterReadURL`, `RegisterShowMedia`, `RegisterWebSearch`) now return the error. To instrument registered tools use `Registry.Use`; to replace a tool, build a new registry. Custom `Registerer` implementations must add the `error` result. A YAML agent whose `tools_required` names a skill tool now fails to build instead of keeping whichever registered last.
+- **The module requires Go 1.25.** The MCP SDK requires it.
+
+### Fixed
+
+- **Speculative execution ignored the `PermissionChecker`.** With `SpeculativeTools` on, a call the policy would deny or gate could run while the model was still streaming, as long as the tool itself did not require confirmation. The policy is now checked first and only Allow/Prompt verdicts speculate. The verdict is reused by the wave, so `Check` runs once per call and an auditing checker does not record it twice; a retried LLM attempt checks again. (`pkg/agent/stream_drainer.go`, `pkg/agent/loop_execute.go`)
+- **Gemini rejected schemas whose `required` named a property the mapper had dropped.** The lossy schema mapper skips properties without a string `type` but kept them in `required`, at every nesting level. (`pkg/llm/gemini/gemini.go`)
+
 ## [v0.47.1] — 2026-11-16
 
 ### Fixed
@@ -754,6 +773,7 @@ Multi-user, long-running, audit-friendly chat surface — the foundation for sid
 - README section on the permission flow — documents `RequiresConfirmation` × `ConfirmHITL` × `Permissions` interaction.
 - Enum struct tag support in `tools.SchemaFor[T]()` — emit values into JSON-Schema's `enum` array so providers reject invalid values upstream.
 
+[v0.48.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.48.0
 [v0.47.1]: https://github.com/hung12ct/gopheragent/releases/tag/v0.47.1
 [v0.47.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.47.0
 [v0.46.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.46.0
