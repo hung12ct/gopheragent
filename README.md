@@ -62,6 +62,9 @@ go get github.com/hung12ct/gopheragent
   the bookkeeping did not" instead of forcing a turn into success or failure.
 - **Custom tools** — one interface, schema derived from a Go struct; a middleware
   chain for logging, timing, rate limiting, and tracing.
+- **MCP servers** — `pkg/tools/mcptools` turns any MCP server's tools into
+  registry tools, approval-gated by default and bounded against oversized
+  listings, schemas and results.
 - **Multi-provider** — OpenAI, Anthropic, Gemini, Vertex, OpenRouter, and OpenAI-compatible
   backends, each in its own subpackage; multi-model routing; sampling controls.
 - **Speech to text** — `pkg/audio` transcribes with Whisper or Gemini behind one
@@ -80,6 +83,39 @@ go get github.com/hung12ct/gopheragent
   optionally fail-closed.
 - **Evaluation** — grade trajectory + answer + HITL with `pkg/eval` and a
   CI-ready `gopherevals` CLI.
+
+## MCP servers
+
+`pkg/tools/mcptools` connects to a [Model Context Protocol](https://modelcontextprotocol.io)
+server over any SDK transport (stdio, streamable HTTP, in-memory) and registers
+its tools. It is a separate package, so programs that don't import it don't
+link the MCP SDK.
+
+```go
+s, err := mcptools.Connect(ctx, &mcp.CommandTransport{Command: exec.Command("my-mcp-server")},
+	mcptools.WithPrefix("fs_"))
+if err != nil {
+	return err
+}
+defer s.Close()
+if err := s.RegisterAll(ctx, reg); err != nil {
+	log.Printf("some MCP tools were skipped: %v", err) // the valid ones are registered
+}
+```
+
+- **Approval by default.** Every remote tool requires confirmation: configure
+  `agent.WithHITL` or a `PermissionAllow` rule, or calls are auto-denied. Tool
+  descriptions and results come from the server, so treat them as untrusted
+  input that may attempt prompt injection. `WithRequireApproval(false)` lifts
+  the gate; with `WithSpeculativeTools` remote tools may then run
+  speculatively, and a discarded speculation's side effect still happened.
+- **Prefix untrusted servers** with `WithPrefix` so their names cannot collide
+  with local tools.
+- **One-time snapshot.** Tools are listed once; list-changed notifications are
+  ignored deliberately so the tool set (and the provider prompt cache) stays
+  stable. Rebuild the registry yourself if you need updates.
+- **Bounded.** 512 tools, 64 KiB per tool definition and 256 KiB per result by
+  default (`WithLimits`); for very large servers put a `tools.Selector` in front.
 
 ## Documentation
 
@@ -105,6 +141,7 @@ Full API reference: [pkg.go.dev](https://pkg.go.dev/github.com/hung12ct/gopherag
 | [`examples/creative_studio`](./examples/creative_studio) | AI Creative Director — DALL-E 3 images + Veo 2 video clips generated inline |
 | [`examples/media_chat`](./examples/media_chat) | Media Q&A — upload image/video/doc, native multimodal history, multi-turn references |
 | [`examples/hitl_server`](./examples/hitl_server) | Human-in-the-loop approvals over HTTP (async bridge) |
+| [`examples/mcp_client`](./examples/mcp_client) | MCP server tools in a registry — in-process server, prefixing, HITL-gated agent calls |
 | [`examples/yaml_agents`](./examples/yaml_agents) | Multiple YAML-defined agents sharing a catalog, plus a skills-driven assistant |
 
 ```bash
