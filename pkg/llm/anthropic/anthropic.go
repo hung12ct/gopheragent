@@ -14,6 +14,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/tools"
@@ -196,15 +197,11 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	if availableTools != nil {
 		for _, t := range availableTools.All() {
 			desc := t.Descriptor()
-			schema := desc.Parameters
 			sdkTools = append(sdkTools, anthropic.ToolUnionParam{
 				OfTool: &anthropic.ToolParam{
 					Name:        desc.Name,
 					Description: anthropic.String(desc.Description),
-					InputSchema: anthropic.ToolInputSchemaParam{
-						Properties: schema.Properties,
-						Required:   schema.Required,
-					},
+					InputSchema: inputSchema(desc.Parameters),
 				},
 			})
 		}
@@ -515,4 +512,17 @@ func blocksFromMediaParts(caption string, parts []history.MediaPart) ([]anthropi
 		return nil, fmt.Errorf("anthropic: %w: %d parts produced no renderable content", agent.ErrUnrenderablePart, len(parts))
 	}
 	return blocks, nil
+}
+
+// inputSchema returns the SDK form of a tool's parameter schema. A
+// non-empty Raw replaces the whole input_schema object via param.Override,
+// which the SDK marshals verbatim; otherwise Properties/Required are used.
+func inputSchema(s tools.ToolSchema) anthropic.ToolInputSchemaParam {
+	if len(s.Raw) > 0 {
+		return param.Override[anthropic.ToolInputSchemaParam](s.Raw)
+	}
+	return anthropic.ToolInputSchemaParam{
+		Properties: s.Properties,
+		Required:   s.Required,
+	}
 }

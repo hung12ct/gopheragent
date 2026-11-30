@@ -3,6 +3,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,6 +18,16 @@ type ToolSchema struct {
 	Type       string         `json:"type"`                 // typically "object"
 	Properties map[string]any `json:"properties,omitempty"` // parameter definitions
 	Required   []string       `json:"required,omitempty"`   // required parameter names
+	// Raw, when non-empty, is the authoritative JSON Schema object (must
+	// be type "object") and every provider forwards it without
+	// reinterpretation, preserving keywords the fields above cannot
+	// express ($defs, $ref, anyOf, additionalProperties). Bytes may still
+	// be normalized in transit (encoding/json compacts and HTML-escapes;
+	// the Gemini SDK round-trips it through a map, so key order is not
+	// kept). Type, Properties and Required are then a
+	// derived view the producer keeps consistent: they feed
+	// WithSchemaValidation and the Selector, never the wire.
+	Raw json.RawMessage `json:"-"`
 }
 
 // ToolDescriptor carries the static metadata of a Tool. Returned by
