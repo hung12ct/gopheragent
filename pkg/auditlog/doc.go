@@ -34,5 +34,5 @@
 //	defer c.Close(ctx)
 //
 //	ctx = auditlog.WithActor(ctx, auditlog.Actor{TenantID: "acme", UserID: "u-42"})
-//	reg.Register(tools.Chain(refundTool, auditlog.ToolMiddleware(c)))
+//	if err := reg.Register(tools.Chain(refundTool, auditlog.ToolMiddleware(c))); err != nil { ... }
 package auditlog

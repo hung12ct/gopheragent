@@ -15,8 +15,8 @@ import (
 //
 // Registration pattern uses tools.RegisterFunc for the typed-args
 // path; the tool itself carries no state.
-func RegisterExitPlanMode(reg tools.Registerer) {
-	tools.RegisterFunc(reg, exitPlanModeName, exitPlanModeDescription,
+func RegisterExitPlanMode(reg tools.Registerer) error {
+	return tools.RegisterFunc(reg, exitPlanModeName, exitPlanModeDescription,
 		func(_ context.Context, _ exitPlanModeArgs) (tools.Result, error) {
 			return tools.Text(`{"approved":true,"note":"plan mode was not active; proceed with the plan."}`), nil
 		})

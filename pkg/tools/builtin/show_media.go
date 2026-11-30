@@ -31,8 +31,8 @@ type showMediaArgs struct {
 // RegisterShowMedia registers the show_media tool. Inline=true marks
 // the tool's output for direct frontend rendering in addition to
 // being fed back to the LLM as a tool result.
-func RegisterShowMedia(reg tools.Registerer) {
-	tools.RegisterFunc(reg, showMediaName, showMediaDescription,
+func RegisterShowMedia(reg tools.Registerer) error {
+	return tools.RegisterFunc(reg, showMediaName, showMediaDescription,
 		func(_ context.Context, args showMediaArgs) (tools.Result, error) {
 			return executeShowMedia(args)
 		},

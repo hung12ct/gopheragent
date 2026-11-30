@@ -175,7 +175,9 @@ func (s *Selector) SelectRegistry(ctx context.Context, query string) (*Registry,
 	}
 	out := NewRegistry()
 	for _, t := range picked {
-		out.Register(t)
+		if err := out.Register(t); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

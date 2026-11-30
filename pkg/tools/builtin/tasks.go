@@ -303,14 +303,20 @@ func (t *ListTasksTool) Execute(ctx context.Context, _ string) (tools.Result, er
 }
 
 // RegisterTaskTools wires all three task tools into the given registry
-// sharing a single store, so one call enables the entire feature.
+// sharing a single store, so one call enables the entire feature. It stops
+// at the first Register error; tools registered before the failure remain.
 //
 //	store := builtin.NewInMemoryTaskStore()
-//	builtin.RegisterTaskTools(registry, store)
-func RegisterTaskTools(registry *tools.Registry, store TaskStore) {
-	registry.Register(NewCreateTaskTool(store))
-	registry.Register(NewUpdateTaskTool(store))
-	registry.Register(NewListTasksTool(store))
+//	if err := builtin.RegisterTaskTools(registry, store); err != nil {
+//	    return err
+//	}
+func RegisterTaskTools(registry *tools.Registry, store TaskStore) error {
+	for _, t := range []tools.Tool{NewCreateTaskTool(store), NewUpdateTaskTool(store), NewListTasksTool(store)} {
+		if err := registry.Register(t); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func marshalOrError(v any) (tools.Result, error) {

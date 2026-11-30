@@ -1,6 +1,7 @@
 package builder
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -24,10 +25,20 @@ func NewGlobalCatalog() *GlobalCatalog {
 }
 
 // Register adds a custom tool to the global marketplace so the YAML parser can resolve it.
-func (c *GlobalCatalog) Register(tool tools.Tool) {
+// It fails when the tool's name is empty or already registered (the error wraps
+// tools.ErrDuplicateTool); the first registration wins.
+func (c *GlobalCatalog) Register(tool tools.Tool) error {
+	name := tool.Descriptor().Name
+	if name == "" {
+		return errors.New("builder: register: tool has an empty name")
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.availableTools[tool.Descriptor().Name] = tool
+	if _, ok := c.availableTools[name]; ok {
+		return fmt.Errorf("%w: %q", tools.ErrDuplicateTool, name)
+	}
+	c.availableTools[name] = tool
+	return nil
 }
 
 // Use registers middleware applied to every tool the catalog hands to a built

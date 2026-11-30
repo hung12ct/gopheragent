@@ -121,7 +121,9 @@ func initAgent() {
 
 	// Image generation — DALL-E 3
 	if imgTool, err := builtin.NewGenerateImageTool("", "", mediaStorage); err == nil {
-		reg.Register(imgTool)
+		if err := reg.Register(imgTool); err != nil {
+			log.Fatalf("register generate_image: %v", err)
+		}
 		log.Printf("Tool: generate_image (DALL-E 3)")
 	} else {
 		log.Printf("generate_image unavailable: %v", err)
@@ -131,7 +133,9 @@ func initAgent() {
 	// to veo-2.0-generate-001 inside NewGenerateVideoTool when empty).
 	veoModel := strings.TrimSpace(os.Getenv("VEO_MODEL"))
 	if vidTool, err := builtin.NewGenerateVideoTool("", veoModel, mediaStorage); err == nil {
-		reg.Register(vidTool)
+		if err := reg.Register(vidTool); err != nil {
+			log.Fatalf("register generate_video: %v", err)
+		}
 		resolved := veoModel
 		if resolved == "" {
 			resolved = "veo-2.0-generate-001 (default)"

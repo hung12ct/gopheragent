@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -55,14 +56,32 @@ func TestRegistry_All_DeterministicOrder(t *testing.T) {
 	}
 }
 
-func TestRegistry_OverwriteByName(t *testing.T) {
+func TestRegistry_RejectsDuplicateKeepsFirst(t *testing.T) {
 	r := NewRegistry()
-	r.Register(&stubTool{name: "tool"})
-	r.Register(&stubTool{name: "tool"}) // overwrite
+	first := &stubTool{name: "tool"}
+	if err := r.Register(first); err != nil {
+		t.Fatalf("first Register: %v", err)
+	}
+	err := r.Register(&stubTool{name: "tool"})
+	if !errors.Is(err, ErrDuplicateTool) {
+		t.Fatalf("expected ErrDuplicateTool, got %v", err)
+	}
+	if r.Len() != 1 {
+		t.Fatalf("expected 1 tool, got %d", r.Len())
+	}
+	got, _ := r.Get("tool")
+	if got != Tool(first) {
+		t.Fatalf("first registration must win")
+	}
+}
 
-	all := r.All()
-	if len(all) != 1 {
-		t.Fatalf("expected 1 tool after overwrite, got %d", len(all))
+func TestRegistry_RejectsEmptyName(t *testing.T) {
+	r := NewRegistry()
+	if err := r.Register(&stubTool{name: ""}); err == nil {
+		t.Fatalf("expected an error for an empty name")
+	}
+	if r.Len() != 0 {
+		t.Fatalf("expected empty registry, got %d", r.Len())
 	}
 }
 
@@ -132,7 +151,9 @@ func TestRegistry_DebugModeConcurrentAccessIsRaceFree(t *testing.T) {
 			}
 			// Registering concurrently exercises the write path too.
 			if i%10 == 0 {
-				reg.Register(raceProbeTool{name: "a"})
+				if err := reg.Register(raceProbeTool{name: "a"}); !errors.Is(err, ErrDuplicateTool) {
+					t.Errorf("re-register: expected ErrDuplicateTool, got %v", err)
+				}
 			}
 		}(i)
 	}

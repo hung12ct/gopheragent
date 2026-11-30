@@ -349,6 +349,27 @@ func buildFromYAMLBytes(ctx context.Context, data []byte, baseDir string, catalo
 	return buildFromConfig(ctx, config, baseDir, "<bytes>", catalog, llm, hook, sm)
 }
 
+// buildRegistry registers the config's tools_required entries, wrapped in the
+// catalog's middleware, followed by the skill activation tools.
+func buildRegistry(config AgentConfig, catalog *GlobalCatalog, set *skills.Set) (*tools.Registry, error) {
+	registry := tools.NewRegistry()
+	for _, toolName := range config.Agent.ToolsRequired {
+		tool, _ := catalog.Get(toolName) // already validated above
+		if err := registry.Register(catalog.wrap(tool)); err != nil {
+			return nil, err
+		}
+	}
+	// Registered here rather than left to the caller so the tool enum
+	// always matches the catalog that just went into the system prompt.
+	// Wrapping through the global catalog keeps skill activations visible
+	// to any middleware registered with GlobalCatalog.Use — otel spans in
+	// particular would otherwise skip them silently.
+	if err := registerSkillTools(registry, catalog, set); err != nil {
+		return nil, err
+	}
+	return registry, nil
+}
+
 // buildFromConfig is the shared core: validate, resolve knowledge_base, register
 // tools, and wire the AgentLoop. sourceLabel is used only in error messages
 // (typically a file path, "<bytes>", or "<config>").
@@ -368,17 +389,10 @@ func buildFromConfig(ctx context.Context, config AgentConfig, baseDir string, so
 		return nil, nil, config, err
 	}
 
-	registry := tools.NewRegistry()
-	for _, toolName := range config.Agent.ToolsRequired {
-		tool, _ := catalog.Get(toolName) // already validated above
-		registry.Register(catalog.wrap(tool))
+	registry, err := buildRegistry(config, catalog, skillSet)
+	if err != nil {
+		return nil, nil, config, fmt.Errorf("builder: %s: %w", sourceLabel, err)
 	}
-	// Registered here rather than left to the caller so the tool enum
-	// always matches the catalog that just went into the system prompt.
-	// Wrapping through the global catalog keeps skill activations visible
-	// to any middleware registered with GlobalCatalog.Use — otel spans in
-	// particular would otherwise skip them silently.
-	registerSkillTools(registry, catalog, skillSet)
 
 	if llm == nil {
 		llm = agent.NewMockProvider()

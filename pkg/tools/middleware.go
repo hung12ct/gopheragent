@@ -85,7 +85,9 @@ func WithContextExtractor(fn func(context.Context) []slog.Attr) LoggingOption {
 // on entry and exit so log scrapers can pair them reliably even when
 // SpeculativeTools=true interleaves parallel calls.
 //
-//	reg.Register(tools.Chain(myTool, tools.WithLogging(slog.Default())))
+//	if err := reg.Register(tools.Chain(myTool, tools.WithLogging(slog.Default()))); err != nil {
+//	    return err
+//	}
 //
 // Pair with WithContextExtractor to surface trace IDs, tenant tags, etc.
 func WithLogging(logger *slog.Logger, opts ...LoggingOption) Middleware {

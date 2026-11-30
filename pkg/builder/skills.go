@@ -163,20 +163,24 @@ type catalogRegisterer struct {
 	target  tools.Registerer
 }
 
-func (c catalogRegisterer) Register(t tools.Tool) {
+func (c catalogRegisterer) Register(t tools.Tool) error {
 	if c.catalog != nil {
 		t = c.catalog.wrap(t)
 	}
-	c.target.Register(t)
+	return c.target.Register(t)
 }
 
 // registerSkillTools wires the activation tools into registry, wrapped in
 // the catalog's middleware, and warns once about the Selector interaction.
-func registerSkillTools(registry *tools.Registry, catalog *GlobalCatalog, set *skills.Set) {
+// It fails when a skill tool's name is already in registry (e.g. listed in
+// tools_required).
+func registerSkillTools(registry *tools.Registry, catalog *GlobalCatalog, set *skills.Set) error {
 	if set.Len() == 0 {
-		return
+		return nil
 	}
-	builtin.RegisterSkillTools(catalogRegisterer{catalog: catalog, target: registry}, set)
+	if err := builtin.RegisterSkillTools(catalogRegisterer{catalog: catalog, target: registry}, set); err != nil {
+		return fmt.Errorf("builder: skill tools: %w", err)
+	}
 
 	for _, s := range set.Skipped() {
 		log.Printf("[gopheragent] skill skipped: %s", s)
@@ -186,6 +190,7 @@ func registerSkillTools(registry *tools.Registry, catalog *GlobalCatalog, set *s
 	// at startup instead of letting activation vanish mid-conversation.
 	log.Printf("[gopheragent] loaded %d skill(s); if you attach a tools.Selector, pin %v or skill activation will intermittently disappear",
 		set.Len(), builtin.SkillToolNames())
+	return nil
 }
 
 // validateSkillsConfig appends any problems in the skills block to issues.

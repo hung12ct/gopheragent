@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -32,6 +33,21 @@ func TestRegisterFunc_HappyPath(t *testing.T) {
 	}
 	if res.Text != "found alice" {
 		t.Fatalf("unexpected result: %q", res.Text)
+	}
+}
+
+func TestRegisterFunc_PropagatesDuplicate(t *testing.T) {
+	reg := NewRegistry()
+	fn := func(_ context.Context, _ lookupArgs) (Result, error) { return Text("ok"), nil }
+	if err := RegisterFunc(reg, "lookup", "first", fn); err != nil {
+		t.Fatalf("first RegisterFunc: %v", err)
+	}
+	if err := RegisterFunc(reg, "lookup", "second", fn); !errors.Is(err, ErrDuplicateTool) {
+		t.Fatalf("expected ErrDuplicateTool, got %v", err)
+	}
+	tool, _ := reg.Get("lookup")
+	if got := tool.Descriptor().Description; got != "first" {
+		t.Fatalf("first registration must win, got description %q", got)
 	}
 }
 

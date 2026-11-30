@@ -9,7 +9,9 @@
 //	    WithResult(`"echo result"`).
 //	    WithConfirmation(false)
 //	reg := tools.NewRegistry()
-//	reg.Register(fakeTool)
+//	if err := reg.Register(fakeTool); err != nil {
+//	    t.Fatal(err)
+//	}
 //	// ... run the loop ...
 //	if fakeTool.Calls() != 1 {
 //	    t.Fatalf("expected 1 call, got %d", fakeTool.Calls())

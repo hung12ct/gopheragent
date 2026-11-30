@@ -93,7 +93,9 @@
 //	sm := history.NewInMemSessionManager(prompt)
 //
 //	reg := tools.NewRegistry()
-//	builtin.RegisterSkillTools(reg, set)
+//	if err := builtin.RegisterSkillTools(reg, set); err != nil {
+//	    return err
+//	}
 //	loop := agent.NewAgentLoop(sm, reg, provider)
 //
 // One caveat worth knowing before it bites: a tools.Selector replaces the

@@ -45,11 +45,11 @@ type fileReadArgs struct {
 //
 // To pair this with a companion writer, gate that tool behind
 // RequiresConfirmation=true rather than extending this registration.
-func RegisterFileRead(reg tools.Registerer, cfg FileReadConfig) {
+func RegisterFileRead(reg tools.Registerer, cfg FileReadConfig) error {
 	if cfg.MaxBytes <= 0 {
 		cfg.MaxBytes = 1 << 20
 	}
-	tools.RegisterFunc(reg, fileReadName, fileReadDescription,
+	return tools.RegisterFunc(reg, fileReadName, fileReadDescription,
 		func(ctx context.Context, args fileReadArgs) (tools.Result, error) {
 			return executeFileRead(ctx, cfg, args)
 		},
