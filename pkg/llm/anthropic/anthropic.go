@@ -6,7 +6,6 @@ package anthropic
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -154,117 +153,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 
 	streamChan <- agent.Event(agent.ThoughtEvent{Message: fmt.Sprintf("Analyzing with Claude (%s)...", p.model)})
 
-	stream := p.client.Messages.NewStreaming(ctx, params)
-	defer stream.Close()
-
-	accumulated := anthropic.Message{}
-	truncated := false
-	for stream.Next() {
-		event := stream.Current()
-		if err := accumulated.Accumulate(event); err != nil {
-			// Accumulate fails when the SDK re-marshals an accumulated
-			// tool_use whose Input json.RawMessage was cut off mid-stream
-			// (typical when MaxTokens hits inside a large tool argument).
-			// If at least one content block already landed, treat this as
-			// soft truncation: emit the typed cap event so adopters can
-			// raise MaxTokens, and ship whatever's intact. Partial tool_use
-			// blocks are dropped during extraction below.
-			if len(accumulated.Content) == 0 {
-				return agent.LLMResult{}, fmt.Errorf("anthropic accumulate error: %w", classifyErr(err))
-			}
-			streamChan <- agent.Event(agent.LimitExhaustedEvent{
-				Kind:   agent.LimitKindProviderMaxTokens,
-				Limit:  int(p.MaxTokens),
-				Reason: agent.LimitReasonIncompleteToolUse,
-			})
-			truncated = true
-			break
-		}
-
-		switch variant := event.AsAny().(type) {
-		case anthropic.ContentBlockDeltaEvent:
-			switch delta := variant.Delta.AsAny().(type) {
-			case anthropic.TextDelta:
-				if delta.Text != "" {
-					streamChan <- agent.Event(agent.ContentEvent{Text: delta.Text})
-				}
-			}
-		case anthropic.ContentBlockStopEvent:
-			// A content block just finalized. If it was a tool_use block,
-			// the full {id, name, input} is available on `accumulated`
-			// right now — emit tool_call_ready so the agent loop can
-			// speculatively start safe tools while the response keeps
-			// streaming. Any downstream consumer that doesn't care simply
-			// ignores the event type.
-			idx := int(variant.Index)
-			if idx >= 0 && idx < len(accumulated.Content) {
-				if tu, ok := accumulated.Content[idx].AsAny().(anthropic.ToolUseBlock); ok {
-					if argsBytes, err := json.Marshal(tu.Input); err == nil {
-						streamChan <- agent.Event(agent.ToolCallReadyEvent{
-							ID:       tu.ID,
-							Name:     tu.Name,
-							ArgsJSON: string(argsBytes),
-						})
-					}
-				}
-			}
-		}
-	}
-
-	if !truncated && stream.Err() != nil {
-		return agent.LLMResult{}, fmt.Errorf("anthropic stream error: %w", classifyErr(stream.Err()))
-	}
-
-	// Surface the per-call MaxTokens truncation as a typed cap event so
-	// adopters can render "model truncated; raise MaxTokens" instead of
-	// silently shipping half-rendered code blocks. Skipped when soft
-	// truncation already fired the same event above. The typed error is
-	// returned after the content is extracted, below.
-	if !truncated && accumulated.StopReason == anthropic.StopReasonMaxTokens {
-		streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, int(p.MaxTokens), 0)
-	}
-
-	var finalContent string
-	var pendingCalls []agent.PendingToolCall
-	for _, block := range accumulated.Content {
-		switch v := block.AsAny().(type) {
-		case anthropic.TextBlock:
-			finalContent += v.Text
-		case anthropic.ToolUseBlock:
-			argsBytes, err := json.Marshal(v.Input)
-			if err != nil {
-				// A complete tool_use always has well-formed Input (the
-				// SDK validates at ContentBlockStopEvent), so a marshal
-				// failure here means the stream cut off before the block
-				// finalized. Drop the partial call — dispatching it would
-				// just produce a bad-args tool error.
-				continue
-			}
-			pendingCalls = append(pendingCalls, agent.PendingToolCall{
-				ID:       v.ID,
-				Name:     v.Name,
-				ArgsJSON: string(argsBytes),
-			})
-		}
-	}
-
-	usage := tokenUsage(accumulated.Usage)
-
-	result := agent.LLMResult{Content: finalContent, ToolCalls: pendingCalls, Usage: usage}
-	// A capped or refused response is a prefix, not an answer. Returning it
-	// as a success is what turns a truncation into a decode error several
-	// layers up, naming the caller's schema instead of the real cause. The
-	// partial rides on the result so a host can still show what arrived.
-	// Soft truncation reports max_tokens too: the SDK could not finalize a
-	// tool_use block precisely because the cap fired mid-JSON.
-	stopReason := accumulated.StopReason
-	if truncated {
-		stopReason = anthropic.StopReasonMaxTokens
-	}
-	if err := stopReasonErr(stopReason); err != nil {
-		return result, err
-	}
-	return result, nil
+	return p.readStream(ctx, params, streamChan)
 }
 
 // tokenUsage converts the API's usage. Anthropic's input_tokens counts only
