@@ -3,22 +3,42 @@ package anthropic
 import "testing"
 
 func TestWithMaxTokens_OverridesDefault(t *testing.T) {
-	// We can't construct a real provider in unit tests (it requires an
-	// API key), but we can verify the option function applies cleanly to
-	// a zero-value provider.
-	p := &Provider{MaxTokens: DefaultMaxTokens}
-	WithMaxTokens(32768)(p)
-	if p.MaxTokens != 32768 {
-		t.Fatalf("WithMaxTokens did not apply: got %d, want 32768", p.MaxTokens)
+	p, err := New("test-key", "claude-sonnet-4-6", WithMaxTokens(4000))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if p.MaxTokens != 4000 {
+		t.Fatalf("WithMaxTokens did not apply: got %d, want 4000", p.MaxTokens)
 	}
 }
 
-func TestDefaultAnthropicMaxTokens_IsAbove4096(t *testing.T) {
-	// Lock in the design choice: bump from the SDK-historical 4096 to a
-	// value that catches code-gen workloads without truncation. Any
-	// future change to lower the default will fail this test and force a
-	// conscious decision.
-	if DefaultMaxTokens <= 4096 {
-		t.Fatalf("DefaultMaxTokens regressed to %d — code-gen turns will truncate. Bump or document.", DefaultMaxTokens)
+// A flat default above a model's output limit fails every request on that
+// model, and a low one truncates thinking models mid-answer.
+func TestDefaultMaxTokens_PerModelFamily(t *testing.T) {
+	tests := []struct {
+		model string
+		want  int64
+	}{
+		{"claude-3-haiku-20240307", 4096},
+		{"claude-3-5-haiku-latest", 8192},
+		{"claude-3-7-sonnet-latest", 64000},
+		{"claude-opus-4-1", 32000},
+		{"claude-opus-4-20250514", 32000},
+		{"claude-opus-4-5", 64000},
+		{"claude-sonnet-4-6", 64000},
+		{"claude-haiku-4-5", 64000},
+		{"claude-some-future-model", 32000},
+	}
+	for _, tt := range tests {
+		if got := DefaultMaxTokens(tt.model); got != tt.want {
+			t.Errorf("DefaultMaxTokens(%q) = %d, want %d", tt.model, got, tt.want)
+		}
+	}
+	p, err := New("test-key", "claude-opus-4-1")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if p.MaxTokens != 32000 {
+		t.Fatalf("New must apply the model's default, got %d", p.MaxTokens)
 	}
 }

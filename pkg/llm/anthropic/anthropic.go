@@ -19,12 +19,39 @@ import (
 	"github.com/hung12ct/gopheragent/pkg/tools"
 )
 
-// DefaultMaxTokens is the per-call Anthropic MaxTokens used when
-// no override is provided. 8192 catches typical chat + tool-use turns
-// without truncating most code-gen workloads. Bump via WithMaxTokens for
-// long structured outputs (HTML5 playables, full schema dumps,
-// inline charts) — Sonnet 4.6 supports up to 64K.
-const DefaultMaxTokens int64 = 8192
+// DefaultMaxTokens returns the per-call MaxTokens used when WithMaxTokens is
+// not given: the model family's output limit, capped at 64000, or 32000 for
+// a model the table does not know (every current model allows at least that).
+//
+// The cap is set high on purpose. Thinking tokens count against max_tokens
+// and current models think by default, so a small cap cuts tool-heavy turns
+// mid-answer; the adapter always streams, so a high cap carries no request
+// timeout risk, and billing follows the tokens generated, not the cap.
+func DefaultMaxTokens(model string) int64 {
+	for _, e := range maxTokensByFamily {
+		if strings.HasPrefix(model, e.prefix) {
+			return e.max
+		}
+	}
+	return 32000
+}
+
+// maxTokensByFamily lists output limits by model-name prefix; the first match
+// wins, so a more specific prefix goes first.
+var maxTokensByFamily = []struct {
+	prefix string
+	max    int64
+}{
+	{"claude-3-5", 8192},
+	{"claude-3-7", 64000},
+	{"claude-3", 4096},
+	{"claude-opus-4-0", 32000},
+	{"claude-opus-4-1", 32000},
+	{"claude-opus-4-2025", 32000},
+	{"claude-opus-4-5", 64000},
+	{"claude-sonnet-4", 64000},
+	{"claude-haiku-4", 64000},
+}
 
 // Provider implements agent.LLMProvider using the Anthropic Messages API (Claude).
 type Provider struct {
@@ -46,9 +73,9 @@ func (*Provider) Capabilities() agent.LLMCapabilities {
 // Option configures a Provider at construction.
 type Option func(*Provider)
 
-// WithMaxTokens overrides the per-call Anthropic MaxTokens. Use for
-// code-generation, long structured output, or any workload where the
-// default truncates mid-stream.
+// WithMaxTokens overrides the per-call Anthropic MaxTokens (default:
+// DefaultMaxTokens for the model). Set it below the model's output limit to
+// bound a single reply; the API rejects a value above that limit.
 func WithMaxTokens(n int64) Option {
 	return func(p *Provider) { p.MaxTokens = n }
 }
@@ -97,7 +124,7 @@ func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 		m = anthropic.ModelClaudeSonnet4_6
 	}
 	client := anthropic.NewClient(option.WithAPIKey(apiKey))
-	p := &Provider{client: &client, model: m, MaxTokens: DefaultMaxTokens}
+	p := &Provider{client: &client, model: m, MaxTokens: DefaultMaxTokens(string(m))}
 	for _, opt := range opts {
 		opt(p)
 	}
