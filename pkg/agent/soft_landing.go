@@ -23,5 +23,6 @@ func withSoftLandingHint(iteration, maxIters int, msgs []history.Message) []hist
 			return msgs
 		}
 	}
-	return append(msgs, history.Message{Role: "system", Content: softLandingHint})
+	// Full slice expression: never write into the caller's spare capacity.
+	return append(msgs[:len(msgs):len(msgs)], history.Message{Role: "system", Content: softLandingHint})
 }

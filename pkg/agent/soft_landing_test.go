@@ -46,6 +46,17 @@ func TestWithSoftLandingHint_DoesNotMutateInput(t *testing.T) {
 	}
 }
 
+// With spare capacity, a bare append would write the hint into the
+// caller's backing array.
+func TestWithSoftLandingHint_DoesNotWriteIntoSpareCapacity(t *testing.T) {
+	backing := make([]history.Message, 1, 2)
+	backing[0] = history.Message{Role: "user", Content: "hi"}
+	_ = withSoftLandingHint(4, 5, backing)
+	if spare := backing[:2][1]; spare.Content != "" {
+		t.Fatalf("hint written into the caller's backing array: %+v", spare)
+	}
+}
+
 // TestSoftLanding_NotPersistedToHistory pins the regression: prior to the
 // fix, the soft-landing system message was append-and-SetHistory'd, so it
 // accumulated in saved history across user turns. This test runs an agent
