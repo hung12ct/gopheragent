@@ -239,18 +239,20 @@ func strayToolResult(r history.Message) history.Message {
 
 // truncateToolArguments forcefully truncates tool outputs to prevent context
 // window overflow when running tight on token budget. Non-tool messages pass
-// through unchanged. Truncation is rune-safe.
+// through unchanged, and so do the last protectedEnds messages. Truncation
+// is rune-safe.
 //
 // Like pruneContextMessages, the second return value names the messages
 // this call clipped and is nil when none were.
-func truncateToolArguments(msgs []history.Message) ([]history.Message, []ContextRef) {
+func truncateToolArguments(msgs []history.Message, protectedEnds int) ([]history.Message, []ContextRef) {
 	if len(msgs) == 0 {
 		return msgs, nil
 	}
 	result := make([]history.Message, 0, len(msgs))
 	var changes []ContextRef
+	protectStart := len(msgs) - protectedEnds
 	for i, msg := range msgs {
-		if msg.Role == "tool" && utf8.RuneCountInString(msg.Content) > toolArgTruncateLen {
+		if msg.Role == "tool" && i < protectStart && utf8.RuneCountInString(msg.Content) > toolArgTruncateLen {
 			// The marker counts toward the limit, and a clip that does not
 			// shrink the bytes sent is no truncation at all.
 			clipped := runeSlice(msg.Content, 0, toolArgTruncateLen-len(toolArgTruncateSuffix)) + toolArgTruncateSuffix

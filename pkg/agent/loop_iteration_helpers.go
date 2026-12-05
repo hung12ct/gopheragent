@@ -74,36 +74,52 @@ func deriveRequestMessages(stored []history.Message, p requestPolicy) contextDer
 
 // applyTokenBudget runs the depth prune, plus argument truncation and the
 // emergency prune when maxTokenBudget is set and the estimate crosses it.
+//
+// The passes compound: past the warn ratio tool results are truncated, and
+// if the request is still over the budget the emergency prune runs on what
+// is left, with one notice for whichever pass ran last. The trailing run of
+// tool results (the current round, which the model is about to read) is
+// spared by truncation and by the routine depth prune; only the emergency
+// prune may soft-trim it.
 func applyTokenBudget(stored []history.Message, maxTokenBudget int) contextDerivation {
+	current := len(stored) - trailingToolStart(stored)
+	depth := max(defaultProtectedEnds, current)
 	if maxTokenBudget <= 0 {
-		pruned, changes := pruneContextMessages(stored, defaultProtectedEnds)
+		pruned, changes := pruneContextMessages(stored, depth)
 		return contextDerivation{messages: pruned, policy: ContextPolicyDefault, changes: changes}
 	}
 
 	msgs := stored
-	estToks := estimateTokens(msgs)
-	thresh := int(float64(maxTokenBudget) * budgetWarnRatio)
 	d := contextDerivation{policy: ContextPolicyDefault}
-
-	if estToks > thresh && estToks <= maxTokenBudget {
-		d.notices = append(d.notices, fmt.Sprintf("Token budget near threshold (~%d >= %d). Truncating tool arguments.", estToks, thresh))
-		var truncated []ContextRef
-		msgs, truncated = truncateToolArguments(msgs)
-		d.changes = append(d.changes, truncated...)
+	var notice string
+	if estToks, thresh := estimateTokens(msgs), int(float64(maxTokenBudget)*budgetWarnRatio); estToks > thresh {
+		notice = fmt.Sprintf("Token budget near threshold (~%d >= %d). Truncating tool arguments.", estToks, thresh)
+		msgs, d.changes = truncateToolArguments(msgs, current)
 		d.policy = ContextPolicyBudgetWarn
 	}
-
-	depth := defaultProtectedEnds
 	if postTrim := estimateTokens(msgs); postTrim > maxTokenBudget {
-		d.notices = append(d.notices, fmt.Sprintf("Token budget exceeded (~%d est. tokens). Applying emergency context pruning.", postTrim))
+		notice = fmt.Sprintf("Token budget exceeded (~%d est. tokens). Applying emergency context pruning.", postTrim)
 		depth = emergencyProtectedEnds
 		d.policy = ContextPolicyBudgetEmergency
+	}
+	if notice != "" {
+		d.notices = []string{notice}
 	}
 
 	pruned, prunedRefs := pruneContextMessages(msgs, depth)
 	d.messages = pruned
 	d.changes = append(d.changes, prunedRefs...)
 	return d
+}
+
+// trailingToolStart returns the index where the trailing run of tool
+// messages begins, len(msgs) when msgs does not end with a tool result.
+func trailingToolStart(msgs []history.Message) int {
+	i := len(msgs)
+	for i > 0 && msgs[i-1].Role == "tool" {
+		i--
+	}
+	return i
 }
 
 // emitSoftLandingNudge fires the user-visible thought event marking the
