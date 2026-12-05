@@ -83,6 +83,21 @@ func TestSoftLanding_NotPersistedToHistory(t *testing.T) {
 	}
 }
 
+func TestSoftLanding_AnnouncedWhenMaxItersIsOne(t *testing.T) {
+	loop, _ := setup(&toolEverProvider{name: "noop"}, &noopTool{name: "noop"})
+	loop.MaxIters = 1
+
+	announced := 0
+	for _, ev := range drainEvents(t, loop, "s1", "go") {
+		if p, ok := ev.Payload.(ThoughtEvent); ok && strings.Contains(p.Message, "soft landing") {
+			announced++
+		}
+	}
+	if announced != 1 {
+		t.Fatalf("soft landing hint sent with MaxIters=1 must be announced once, got %d", announced)
+	}
+}
+
 type toolEverProvider struct {
 	name  string
 	calls int

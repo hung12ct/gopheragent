@@ -127,10 +127,12 @@ func trailingToolStart(msgs []history.Message) int {
 }
 
 // emitSoftLandingNudge fires the user-visible thought event marking the
-// soft-landing window. The matching system-prompt augmentation lives in
-// withSoftLandingHint; this is purely the telemetry signal.
+// soft-landing window, once, on the iteration it starts (clamped at 0 so a
+// MaxIters below the margin still announces it). The matching system-prompt
+// augmentation lives in withSoftLandingHint; this is purely the telemetry
+// signal.
 func (al *AgentLoop) emitSoftLandingNudge(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, iteration int) {
-	if iteration != al.MaxIters-softLandingMargin {
+	if al.MaxIters <= 0 || iteration != max(al.MaxIters-softLandingMargin, 0) {
 		return
 	}
 	al.emit(ctx, sessionKey, streamChan, Event(ThoughtEvent{Message: "System: Nudging Agent for a soft landing before MaxIters limit is reached."}))
