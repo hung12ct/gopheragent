@@ -21,6 +21,11 @@ type RetryAttemptHook func(ctx context.Context, attempt int, err error, nextDela
 // Only transient errors are retried; context cancellation / deadline errors are not.
 // Retry is silently skipped if any "content" event has already been streamed to the
 // client — partial responses cannot be rewound.
+//
+// When the failure carries the server's Retry-After hint (an error in its
+// chain has a `RetryAfter() time.Duration` method), the wait is the longer
+// of the backoff and that hint, still capped at MaxDelay. A custom provider
+// opts in by giving its status error that method.
 type RetryConfig struct {
 	// MaxRetries is the maximum number of additional attempts after the first failure.
 	// 0 disables retries (default).
@@ -55,10 +60,7 @@ func (r *RetryConfig) delay(attempt int) time.Duration {
 	if base <= 0 {
 		base = 500 * time.Millisecond
 	}
-	maxD := r.MaxDelay
-	if maxD <= 0 {
-		maxD = 30 * time.Second
-	}
+	maxD := r.maxDelay()
 	d := base << min(uint(attempt), 30) // 500ms, 1s, 2s, 4s…; shift bounded, overflow caught below
 	if d > maxD || d <= 0 {
 		d = maxD
@@ -82,7 +84,7 @@ func (al *AgentLoop) retryLoop(ctx context.Context, st *iterationState, source s
 		return err
 	}
 	for attempt := 0; attempt < al.Retry.MaxRetries; attempt++ {
-		delay := al.Retry.delay(attempt)
+		delay := al.Retry.retryDelay(attempt, err)
 		ev := Event(ThoughtEvent{
 			Message: fmt.Sprintf("LLM error (%v). Retrying in %s (attempt %d/%d)...", err, delay, attempt+1, al.Retry.MaxRetries),
 		})
@@ -118,6 +120,34 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// retryAfterer is the consumer-side view of a provider error that carries
+// the server's Retry-After hint (a 429 or 503 response). Providers wrap
+// their status errors in a type with this method; it is found through any
+// wrapping with errors.As.
+type retryAfterer interface {
+	RetryAfter() time.Duration
+}
+
+// retryDelay is the wait before retry attempt (0-based) after err: the
+// exponential backoff, or the server's Retry-After when longer, capped at
+// MaxDelay. Retrying before the server's hint mostly earns another 429.
+func (r *RetryConfig) retryDelay(attempt int, err error) time.Duration {
+	d := r.delay(attempt)
+	var ra retryAfterer
+	if !errors.As(err, &ra) {
+		return d
+	}
+	return min(max(d, ra.RetryAfter()), r.maxDelay())
+}
+
+// maxDelay is MaxDelay, or 30s when unset.
+func (r *RetryConfig) maxDelay() time.Duration {
+	if r.MaxDelay > 0 {
+		return r.MaxDelay
+	}
+	return 30 * time.Second
 }
 
 // isRetryable returns false for errors that fail identically on every
