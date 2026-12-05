@@ -324,6 +324,9 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 	var degraded *tools.Degradation
 	if speculated {
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Reusing speculative result for %s.", tCall.Name)}))
+		// Take ownership: this path files the degradation (below), so the
+		// iteration's discardSpeculations must not report it again.
+		st.takeSpeculation(tCall.ID)
 		toolResult, structured, degraded, execErr = awaitSpeculative(toolCtx, sm)
 	} else {
 		res, err := executeTool(toolCtx, tool, tCall.Name, tCall.ArgsJSON)

@@ -98,15 +98,8 @@ func (al *AgentLoop) emitRunCostIfConfigured(ctx context.Context, sessionKey str
 // never sees orphans from the prior attempt; cancels their ctxs so
 // well-behaved tools abort immediately.
 func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []history.Message) (string, LLMResult, bool, error) {
+	st.discardSpeculations(ctx)
 	st.specMu.Lock()
-	for k, sm := range st.specMap {
-		sm.cancel()
-		// This entry will never be awaited, so the wave executor's
-		// post-hook filing cannot happen for it. Report any degradation
-		// now — the tool already ran and its side effects are real.
-		reportOrphanedSpeculation(ctx, sm)
-		delete(st.specMap, k)
-	}
 	clear(st.permVerdicts)
 	st.specMu.Unlock()
 

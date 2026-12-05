@@ -58,10 +58,18 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		specMu:     &specMu,
 		tracker:    tracker,
 	}
+	// Catch-all: no speculation outlives the iteration. The terminal paths
+	// below discard explicitly before emitting, so a finished speculation's
+	// degradation is reported ahead of the terminal event.
+	defer st.discardSpeculations(ctx)
 
 	snap := al.snapshotRequest(*msgs)
 	finalContent, result, err := al.callLLMWithRetry(ctx, st, msgsForLLM)
 	al.checkRequestInvariant(ctx, snap, *msgs, st.sentMessages)
+	if err != nil || len(result.ToolCalls) == 0 {
+		// No wave will await this response's speculations.
+		st.discardSpeculations(ctx)
+	}
 	if err != nil {
 		saveErr := al.saveSession(ctx, sessionKey, *msgs)
 		// A cancel that lands while the provider stream is in flight surfaces
@@ -94,12 +102,14 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 	// End before running tools when the calls cannot be recorded: their side
 	// effects would happen with nothing on record to answer for them.
 	if iterErr = al.saveSession(ctx, sessionKey, *msgs); iterErr != nil {
+		st.discardSpeculations(ctx)
 		al.emit(ctx, sessionKey, streamChan, errEvent(iterErr))
 		return 0, true
 	}
 
 	ws := newWaveState(len(scheduled))
 	al.executeToolWaves(ctx, st, ws, scheduled)
+	st.discardSpeculations(ctx)
 	done, iterErr := al.recordToolTurn(ctx, st, msgs, result.ToolCalls, droppedCalls, ws)
 	return len(scheduled), done
 }
