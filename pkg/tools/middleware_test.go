@@ -464,6 +464,46 @@ func TestWithSchemaValidation_TypeMismatch(t *testing.T) {
 	}
 }
 
+// TestWithSchemaValidation_JSONTypeNames pins that mismatch errors name the
+// JSON type the model sent, never a Go type like float64 or map[string]interface {}.
+func TestWithSchemaValidation_JSONTypeNames(t *testing.T) {
+	cases := []struct{ declared, args, want string }{
+		{"integer", `{"p":"7"}`, "expected integer, got string"},
+		{"string", `{"p":1.5}`, "expected string, got number"},
+		{"string", `{"p":{"a":1}}`, "expected string, got object"},
+		{"string", `{"p":[1]}`, "expected string, got array"},
+		{"string", `{"p":true}`, "expected string, got boolean"},
+		{"object", `{"p":"x"}`, "expected object, got string"},
+	}
+	for _, tc := range cases {
+		st := &schemaTool{
+			mockTool: mockTool{name: "t"},
+			schema:   schemaObj(nil, map[string]any{"p": map[string]any{"type": tc.declared}}),
+		}
+		_, err := Chain(st, WithSchemaValidation()).Execute(context.Background(), tc.args)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: want %q, got %v", tc.args, tc.want, err)
+		}
+	}
+}
+
+// TestWithSchemaValidation_DeterministicOrder pins that with several bad
+// properties the first one by name is reported, every time.
+func TestWithSchemaValidation_DeterministicOrder(t *testing.T) {
+	props := map[string]any{}
+	for _, n := range []string{"e", "c", "a", "d", "b"} {
+		props[n] = map[string]any{"type": "string"}
+	}
+	st := &schemaTool{mockTool: mockTool{name: "t"}, schema: schemaObj(nil, props)}
+	tool := Chain(st, WithSchemaValidation())
+	for range 20 {
+		_, err := tool.Execute(context.Background(), `{"a":1,"b":1,"c":1,"d":1,"e":1}`)
+		if err == nil || !strings.Contains(err.Error(), `property "a"`) {
+			t.Fatalf("want property \"a\" reported, got %v", err)
+		}
+	}
+}
+
 func TestWithSchemaValidation_UnknownKeyAllowed(t *testing.T) {
 	st := &schemaTool{
 		mockTool: mockTool{name: "search"},
