@@ -484,10 +484,14 @@ type ContextTraceEvent struct {
 	EstTokensAfter  int           `json:"est_tokens_after"`
 
 	// WindowStart and WindowDropped report a HistoryWindow cut: the
-	// request left out stored messages [WindowStart-WindowDropped,
-	// WindowStart), keeping the leading system messages and everything from
-	// WindowStart on. Both are zero when the window dropped nothing. The
-	// cut is request-only — those messages are still in Sessions.History.
+	// request kept the leading system messages and everything from
+	// WindowStart on, and left out WindowDropped messages before it. When
+	// the cut falls inside a turn longer than the window, the turn's
+	// opening user message (the last user message before WindowStart) is
+	// kept too, right after the system messages, and the left-out range is
+	// the rest of [WindowStart-WindowDropped-1, WindowStart). Both are zero
+	// when the window dropped nothing. The cut is request-only — those
+	// messages are still in Sessions.History.
 	WindowStart   int `json:"window_start,omitempty"`
 	WindowDropped int `json:"window_dropped,omitempty"`
 

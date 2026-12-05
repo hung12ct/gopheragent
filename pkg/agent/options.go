@@ -154,12 +154,15 @@ func WithMaxTokenBudget(n int) Option {
 //
 // The cut is request-only. Sessions.History keeps every message, and the
 // memory consolidator still reads the full transcript, so durable facts
-// from dropped turns survive through WithMemoryConsolidator. It always
-// starts at a user message, so tool calls stay paired with their results,
-// and it advances in steps of n/2 to keep the request prefix stable for
-// provider prompt caching; the request holds about n/2 to n messages, more
-// when a single turn is longer than n. Each cut is reported on
-// ContextTraceEvent (WindowStart, WindowDropped).
+// from dropped turns survive through WithMemoryConsolidator. It starts at
+// a user message, or, inside a turn longer than n (an agent's own tool
+// loop), at a round that opens after a complete tool result, with the
+// turn's user message kept right after the system messages; either way
+// tool calls stay paired with their results and the request opens with
+// the user. It advances in steps of n/2 to keep the request prefix stable
+// for provider prompt caching; the request holds about n/2 to n messages,
+// plus at most one round. Each cut is reported on ContextTraceEvent
+// (WindowStart, WindowDropped).
 //
 // It composes with WithMaxTokenBudget: the window runs first, then the
 // budget passes trim payloads inside it.

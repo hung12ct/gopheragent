@@ -62,11 +62,11 @@ type contextDerivation struct {
 // onto stored history afterwards.
 func deriveRequestMessages(stored []history.Message, p requestPolicy) contextDerivation {
 	v := compactedView(stored)
-	start, sys := historyWindowStart(v.msgs, p.historyWindow)
-	d := applyTokenBudget(applyHistoryWindow(v.msgs, start, sys), p.tokenBudget)
-	rebaseRefs(d.changes, v, start, sys)
-	if start > sys {
-		d.windowStart, d.windowDropped = v.storedIndex(start), start-sys
+	c := historyWindowCut(v.msgs, p.historyWindow)
+	d := applyTokenBudget(applyHistoryWindow(v.msgs, c), p.tokenBudget)
+	rebaseRefs(d.changes, v, c)
+	if c.start > c.sys {
+		d.windowStart, d.windowDropped = v.storedIndex(c.start), c.dropped()
 	}
 	d.summaryIndex = v.record
 	return d
