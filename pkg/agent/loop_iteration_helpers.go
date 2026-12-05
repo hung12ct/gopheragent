@@ -109,6 +109,10 @@ func applyTokenBudget(stored []history.Message, maxTokenBudget int) contextDeriv
 	pruned, prunedRefs := pruneContextMessages(msgs, depth)
 	d.messages = pruned
 	d.changes = append(d.changes, prunedRefs...)
+	if d.policy == ContextPolicyBudgetEmergency && estimateTokens(pruned) > maxTokenBudget {
+		// pruned is a fresh slice, so its messages can be rewritten.
+		d.changes = append(d.changes, dropOldImages(pruned, len(pruned)-emergencyProtectedEnds)...)
+	}
 	return d
 }
 

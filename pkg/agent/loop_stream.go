@@ -562,6 +562,10 @@ type AgentLoop struct {
 	// via the caller's ctx and the iterator's range-loop exit.
 	bgWg sync.WaitGroup
 
+	// toolTokens caches the size of al.Tools' definitions, which
+	// requestPolicy subtracts from MaxTokenBudget.
+	toolTokens toolSchemaCache
+
 	// tracer, when non-nil, opens run and iteration spans (WithTracer).
 	// metrics, when non-nil, holds the instruments built once by WithMeter.
 	// Both nil (default) means zero instrumentation cost on the hot path
@@ -880,12 +884,13 @@ func latestUserMessage(msgs []history.Message) string {
 	return ""
 }
 
-// estimateTokens returns a rough token count using the 4-chars/token heuristic.
+// estimateTokens returns a rough token count using the 4-chars/token heuristic,
+// plus a flat cost per image part (see estimatePartTokens).
 // Accurate within ~20% for English text; sufficient for MaxTokenBudget enforcement.
 func estimateTokens(msgs []history.Message) int {
 	var total int
 	for _, m := range msgs {
-		total += len(m.Content) / 4
+		total += len(m.Content)/4 + estimatePartTokens(m.Parts)
 		for _, tc := range m.ToolCalls {
 			total += len(tc.Arguments) / 4
 		}

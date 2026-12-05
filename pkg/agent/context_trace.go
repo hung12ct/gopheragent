@@ -8,7 +8,7 @@ import (
 
 // ContextChangeReason classifies why the loop rewrote a message before
 // handing the conversation to the provider. It is a closed enum — the
-// pruner has exactly three ways to shrink a message.
+// pruner has exactly four ways to shrink a message.
 type ContextChangeReason string
 
 const (
@@ -23,6 +23,10 @@ const (
 	// few hundred runes because the run crossed the token-budget warn
 	// threshold.
 	ContextChangeArgsTruncated ContextChangeReason = "args-truncated"
+	// ContextChangeImagesDropped: the request was still over MaxTokenBudget
+	// after the emergency prune, so the image parts of an older message
+	// were replaced by a text note. EstTokens cover the parts only.
+	ContextChangeImagesDropped ContextChangeReason = "images-dropped"
 )
 
 // ContextPolicy names which enforceTokenBudget path produced a trace, so a

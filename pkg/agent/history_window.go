@@ -10,8 +10,16 @@ type requestPolicy struct {
 	historyWindow int
 }
 
+// requestPolicy reports the budget left for messages: the tool definitions
+// ride on every request (the full registry, an upper bound when a
+// ToolSelector narrows it), so their size comes off MaxTokenBudget. A
+// floor of 1 keeps an oversized registry from disabling the budget.
 func (al *AgentLoop) requestPolicy() requestPolicy {
-	return requestPolicy{tokenBudget: al.MaxTokenBudget, historyWindow: al.historyWindow()}
+	budget := al.MaxTokenBudget
+	if budget > 0 {
+		budget = max(budget-al.toolTokens.tokens(al.Tools), 1)
+	}
+	return requestPolicy{tokenBudget: budget, historyWindow: al.historyWindow()}
 }
 
 // historyWindowStart returns the stored index where the windowed
