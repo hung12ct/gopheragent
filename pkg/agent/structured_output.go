@@ -24,8 +24,9 @@ import (
 // Set via WithStructuredOutput before calling GenerateStream (or use the
 // GenerateJSON helper for one-shot generation outside the ReAct loop).
 //
-// Schema must be a JSON-Schema object; callers typically build it with
-// SchemaForStruct[T] or hand-write a map[string]any. The exact dialect
+// Schema must be a JSON-Schema object; callers typically hand-write a
+// map[string]any or derive it from tools.SchemaFor[T] (copy its Type,
+// Properties and Required into the map). The exact dialect
 // understood differs by provider: OpenAI and Gemini accept a generous
 // subset of JSON-Schema 2020-12; when in doubt, stick to type/properties/
 // required/items/enum and you will be fine on all three backends.
