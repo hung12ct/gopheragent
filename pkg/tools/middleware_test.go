@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -148,6 +149,28 @@ func TestWithRateLimit_ThrottlesExcessCalls(t *testing.T) {
 	}
 	if atomic.LoadInt32(&execCount) != 3 {
 		t.Fatalf("expected 3 executions, got %d", execCount)
+	}
+}
+
+// TestWithRateLimit_ConcurrentBurstIsSpaced pins slot reservation: N calls
+// arriving together must be spread over (N-1) intervals, not fire at once.
+func TestWithRateLimit_ConcurrentBurstIsSpaced(t *testing.T) {
+	tool := Chain(&mockTool{name: "rl"}, WithRateLimit(20)) // 50ms between calls
+	const n = 5
+	var wg sync.WaitGroup
+	start := time.Now()
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := tool.Execute(context.Background(), "{}"); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed < 190*time.Millisecond {
+		t.Fatalf("burst of %d calls at 20 rps finished in %s (want >= 200ms)", n, elapsed)
 	}
 }
 
