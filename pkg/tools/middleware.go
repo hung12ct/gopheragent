@@ -241,6 +241,9 @@ func WithRateLimit(rps float64) Middleware {
 // No enum, pattern, minimum, additionalProperties, $ref, or nested property
 // recursion beyond the top level.
 //
+// null is accepted for a property not listed in Required (models send it to
+// mean "absent"); a required property set to null still fails.
+//
 // Mismatches are reported with JSON type names (e.g. "expected integer, got
 // string") and properties are checked in name order, so the error text is
 // stable across runs.
@@ -270,9 +273,11 @@ func WithSchemaValidation() Middleware {
 }
 
 // propCheck is one top-level property with a declared primitive JSON type.
+// optional properties accept null: models send it to mean "absent".
 type propCheck struct {
 	name     string
 	declared string
+	optional bool
 }
 
 // schemaValidator is the wrap-time compiled form of a ToolSchema.
@@ -302,7 +307,7 @@ func compileSchemaValidator(tool string, schema ToolSchema) *schemaValidator {
 		if !knownJSONType(declared) {
 			continue
 		}
-		v.props = append(v.props, propCheck{name: name, declared: declared})
+		v.props = append(v.props, propCheck{name: name, declared: declared, optional: !slices.Contains(schema.Required, name)})
 	}
 	return v
 }
@@ -339,7 +344,11 @@ func (v *schemaValidator) validate(argsJSON string) error {
 		if !present {
 			continue
 		}
-		if got := jsonKind(raw); !matchJSONType(p.declared, got) {
+		got := jsonKind(raw)
+		if got == "null" && p.optional {
+			continue
+		}
+		if !matchJSONType(p.declared, got) {
 			return fmt.Errorf("tools: schema validation failed for %s: property %q: expected %s, got %s", v.tool, p.name, p.declared, got)
 		}
 	}

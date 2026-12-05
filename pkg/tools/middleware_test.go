@@ -504,6 +504,26 @@ func TestWithSchemaValidation_DeterministicOrder(t *testing.T) {
 	}
 }
 
+// TestWithSchemaValidation_NullOptional pins that null is accepted for an
+// optional property (models use it for "absent") but rejected for a required one.
+func TestWithSchemaValidation_NullOptional(t *testing.T) {
+	st := &schemaTool{
+		mockTool: mockTool{name: "t"},
+		schema: schemaObj([]string{"q"}, map[string]any{
+			"q":     map[string]any{"type": "string"},
+			"limit": map[string]any{"type": "integer"},
+		}),
+	}
+	tool := Chain(st, WithSchemaValidation())
+	if _, err := tool.Execute(context.Background(), `{"q":"hi","limit":null}`); err != nil {
+		t.Fatalf("null for optional property should pass, got: %v", err)
+	}
+	_, err := tool.Execute(context.Background(), `{"q":null}`)
+	if err == nil || !strings.Contains(err.Error(), `property "q": expected string, got null`) {
+		t.Fatalf("null for required property should fail, got: %v", err)
+	}
+}
+
 func TestWithSchemaValidation_UnknownKeyAllowed(t *testing.T) {
 	st := &schemaTool{
 		mockTool: mockTool{name: "search"},
