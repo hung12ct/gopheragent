@@ -24,9 +24,9 @@ import (
 //
 // Returns ErrNothingToResume when no call is pending, and ErrUnknownApproval
 // when decisions names an ID that PendingApprovals would not list, so a
-// decision can never be silently ignored. Resume does not serialize
-// callers: two concurrent Resumes for one session would both run an
-// approved call, so route a session's answers through one goroutine.
+// decision can never be silently ignored. Runs on one session are
+// serialized within an AgentLoop, so of two concurrent Resumes the second
+// re-reads the history after the first and finds ErrNothingToResume.
 func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions map[string]bool) (iter.Seq[StreamEvent], error) {
 	existing, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
@@ -88,6 +88,11 @@ func (al *AgentLoop) approvalsIn(ctx context.Context, pending []PendingToolCall)
 // then hands over to iterateMessages. Mirrors continueLogicLoop's setup.
 func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, decisions map[string]bool, streamChan chan<- StreamEvent) {
 	defer close(streamChan)
+	unlock, ok := al.lockSession(ctx, sessionKey, streamChan)
+	if !ok {
+		return
+	}
+	defer unlock()
 	ctx = WithSessionKey(ctx, sessionKey)
 
 	var emitCost func()

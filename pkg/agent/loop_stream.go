@@ -556,6 +556,9 @@ type AgentLoop struct {
 	// resolved once by WithTracer so the hot path never reads the env.
 	agentName     string
 	semconvSchema semconv.Schema
+
+	// runLocks serializes runs on one session key (see sessionLocks).
+	runLocks sessionLocks
 }
 
 // NewAgentLoop creates a new agent with the given session manager, tool registry, and LLM provider.
@@ -891,6 +894,17 @@ func (al *AgentLoop) saveSession(ctx context.Context, sessionKey string, msgs []
 // for multimodal input (image bytes, mixed parts).
 func (al *AgentLoop) runLogicLoop(ctx context.Context, sessionKey string, userMsg history.Message, streamChan chan<- StreamEvent) {
 	defer close(streamChan)
+	unlock, ok := al.lockSession(ctx, sessionKey, streamChan)
+	if !ok {
+		return
+	}
+	defer unlock()
+	al.runTurn(ctx, sessionKey, userMsg, streamChan)
+}
+
+// runTurn is runLogicLoop's body; the caller holds sessionKey's run lock
+// and closes streamChan.
+func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg history.Message, streamChan chan<- StreamEvent) {
 	ctx = WithSessionKey(ctx, sessionKey)
 
 	for _, hook := range al.BeforeHooks {

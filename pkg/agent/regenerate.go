@@ -31,28 +31,48 @@ func (al *AgentLoop) Regenerate(ctx context.Context, sessionKey string) (iter.Se
 	if err != nil {
 		return nil, fmt.Errorf("agent: regenerate: load history: %w", err)
 	}
-	userIdx := lastUserIndex(existing)
-	if userIdx < 0 {
+	if lastUserIndex(existing) < 0 {
 		return nil, ErrNothingToRegenerate
 	}
-	userMsg := existing[userIdx]
-	prevAsstIdx := lastAssistantIndex(existing)
-	truncatedAt := history.SafeTruncate(existing, userIdx)
-	truncated := append([]history.Message(nil), existing[:truncatedAt]...)
-	al.saveSession(ctx, sessionKey, truncated)
-
-	firstFrame := regeneratedEvent(prevAsstIdx, truncatedAt)
 	emitThoughts := al.EmitThoughts
 	return func(yield func(StreamEvent) bool) {
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		if !yield(firstFrame) {
-			return
-		}
 		internalChan := make(chan StreamEvent, runIterationStreamBuffer)
-		go al.runLogicLoop(runCtx, sessionKey, userMsg, internalChan)
+		go al.regenerateLogicLoop(runCtx, sessionKey, internalChan)
 		yieldEvents(internalChan, yield, emitThoughts, cancel)
 	}, nil
+}
+
+// regenerateLogicLoop rewinds and replays under the session's run lock, so
+// the rewind is computed from the history as it stands once any run in
+// flight on the key has saved, never from a snapshot it would overwrite.
+func (al *AgentLoop) regenerateLogicLoop(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent) {
+	defer close(streamChan)
+	unlock, ok := al.lockSession(ctx, sessionKey, streamChan)
+	if !ok {
+		return
+	}
+	defer unlock()
+
+	existing, err := al.Sessions.History(ctx, sessionKey)
+	if err != nil {
+		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: regenerate: load history: %w", err)))
+		return
+	}
+	userIdx := lastUserIndex(existing)
+	if userIdx < 0 {
+		al.emit(ctx, sessionKey, streamChan, errEvent(ErrNothingToRegenerate))
+		return
+	}
+	userMsg := existing[userIdx]
+	truncatedAt := history.SafeTruncate(existing, userIdx)
+	if err := al.Sessions.SaveHistory(ctx, sessionKey, existing[:truncatedAt:truncatedAt]); err != nil {
+		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: regenerate: save history: %w", err)))
+		return
+	}
+	streamChan <- regeneratedEvent(lastAssistantIndex(existing), truncatedAt)
+	al.runTurn(ctx, sessionKey, userMsg, streamChan)
 }
 
 // Continue resumes the agent loop on sessionKey's current persisted history
@@ -98,6 +118,11 @@ func (al *AgentLoop) Continue(ctx context.Context, sessionKey string) (iter.Seq[
 // history safe before the next LLM call.
 func (al *AgentLoop) continueLogicLoop(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent) {
 	defer close(streamChan)
+	unlock, ok := al.lockSession(ctx, sessionKey, streamChan)
+	if !ok {
+		return
+	}
+	defer unlock()
 	ctx = WithSessionKey(ctx, sessionKey)
 
 	// Mirror runLogicLoop: per-Run cost accumulator fires on every
