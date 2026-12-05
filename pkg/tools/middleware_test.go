@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // mockTool is a simple Tool for testing middleware.
@@ -326,6 +327,19 @@ func TestWithLogging_ArgsTruncation(t *testing.T) {
 	}
 	if strings.Count(out, "x") > 50 { // 8 prefix bytes + JSON encoding noise; never the full 200
 		t.Fatalf("truncation did not cap the args payload: %s", out)
+	}
+}
+
+// TestTruncateArgs_KeepsRuneBoundary pins that the cut never splits a
+// multi-byte UTF-8 character.
+func TestTruncateArgs_KeepsRuneBoundary(t *testing.T) {
+	args := strings.Repeat("é", 10) // 2 bytes each
+	got := truncateArgs(args, 5)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated args are not valid UTF-8: %q", got)
+	}
+	if !strings.HasPrefix(got, "éé...") {
+		t.Fatalf("want 2-rune prefix, got %q", got)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Middleware wraps a Tool to add cross-cutting behaviour (logging, timing, rate limiting…).
@@ -127,10 +128,14 @@ func WithLogging(logger *slog.Logger, opts ...LoggingOption) Middleware {
 
 // truncateArgs returns args unchanged when maxBytes is 0 or the string fits;
 // otherwise it returns the prefix plus a length marker so log scrapers can
-// see how much was elided without scanning the full payload.
+// see how much was elided without scanning the full payload. The cut backs
+// off to a rune boundary so the prefix stays valid UTF-8.
 func truncateArgs(args string, maxBytes int) string {
 	if maxBytes <= 0 || len(args) <= maxBytes {
 		return args
+	}
+	for maxBytes > 0 && !utf8.RuneStart(args[maxBytes]) {
+		maxBytes--
 	}
 	return args[:maxBytes] + fmt.Sprintf("...(truncated, %d bytes total)", len(args))
 }
