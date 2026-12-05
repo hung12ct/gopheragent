@@ -72,23 +72,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		st.discardSpeculations(ctx)
 	}
 	if err != nil {
-		saveErr := al.saveSession(ctx, sessionKey, *msgs)
-		// A cancel that lands while the provider stream is in flight surfaces
-		// as a provider error. Classify it as cancellation (not an LLM
-		// failure) so adopters' errors.Is(err, ErrContextCancelled) checks
-		// fire — mirroring the pre-call cancel path above.
-		if cause := ctx.Err(); cause != nil || errors.Is(err, context.Canceled) {
-			if cause == nil {
-				cause = err
-			}
-			// Mark the iteration span as cancelled so the WithTracer path agrees
-			// with the ErrorEvent stream (which classifies this as cancellation).
-			iterErr = fmt.Errorf("%w: %w", ErrContextCancelled, cause)
-			al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(iterErr, saveErr))
-			return 0, true
-		}
-		iterErr = err
-		al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(&LLMFailureError{Cause: err}, saveErr))
+		iterErr = al.endOnLLMError(ctx, sessionKey, streamChan, *msgs, err)
 		return 0, true
 	}
 
@@ -115,6 +99,25 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 	st.discardSpeculations(ctx)
 	done, iterErr := al.recordToolTurn(ctx, st, msgs, result.ToolCalls, droppedCalls, ws)
 	return len(scheduled), done
+}
+
+// endOnLLMError saves the history and ends the run on a failed LLM call. A
+// cancel that lands while the provider stream is in flight surfaces as a
+// provider error; it is classified as cancellation (not an LLM failure) so
+// adopters' errors.Is(err, ErrContextCancelled) checks fire, mirroring the
+// pre-call cancel path. Returns the error for the iteration span.
+func (al *AgentLoop) endOnLLMError(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs []history.Message, err error) error {
+	saveErr := al.saveSession(ctx, sessionKey, msgs)
+	if cause := ctx.Err(); cause != nil || errors.Is(err, context.Canceled) {
+		if cause == nil {
+			cause = err
+		}
+		cancelErr := fmt.Errorf("%w: %w", ErrContextCancelled, cause)
+		al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(cancelErr, saveErr))
+		return cancelErr
+	}
+	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(&LLMFailureError{Cause: err}, saveErr))
+	return err
 }
 
 // recordToolTurn appends a finished tool wave's results to *msgs in call
