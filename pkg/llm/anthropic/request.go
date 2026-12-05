@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/hung12ct/gopheragent/pkg/agent"
@@ -39,6 +40,9 @@ func (b *requestBuilder) add(m *history.Message) error {
 	}
 	switch m.Role {
 	case "system":
+		if blank(m.Content) {
+			return nil
+		}
 		block := anthropic.TextBlockParam{Text: m.Content}
 		if m.CacheHint {
 			block.CacheControl = anthropic.NewCacheControlEphemeralParam()
@@ -49,14 +53,16 @@ func (b *requestBuilder) add(m *history.Message) error {
 	case "assistant":
 		return b.addAssistant(m)
 	case "tool":
-		b.push(anthropic.MessageParamRoleUser, m.CacheHint, anthropic.NewToolResultBlock(m.ToolCallID, m.Content, m.IsError))
+		b.push(anthropic.MessageParamRoleUser, m.CacheHint, toolResultBlock(m))
 	}
 	return nil
 }
 
 func (b *requestBuilder) addUser(m *history.Message) error {
 	if len(m.Parts) == 0 {
-		b.push(anthropic.MessageParamRoleUser, m.CacheHint, anthropic.NewTextBlock(m.Content))
+		if !blank(m.Content) {
+			b.push(anthropic.MessageParamRoleUser, m.CacheHint, anthropic.NewTextBlock(m.Content))
+		}
 		return nil
 	}
 	blocks, err := blocksFromMediaParts(m.Content, m.Parts)
@@ -69,11 +75,13 @@ func (b *requestBuilder) addUser(m *history.Message) error {
 
 func (b *requestBuilder) addAssistant(m *history.Message) error {
 	if len(m.ToolCalls) == 0 {
-		b.push(anthropic.MessageParamRoleAssistant, m.CacheHint, anthropic.NewTextBlock(m.Content))
+		if !blank(m.Content) {
+			b.push(anthropic.MessageParamRoleAssistant, m.CacheHint, anthropic.NewTextBlock(m.Content))
+		}
 		return nil
 	}
 	blocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.ToolCalls)+1)
-	if m.Content != "" {
+	if !blank(m.Content) {
 		blocks = append(blocks, anthropic.NewTextBlock(m.Content))
 	}
 	for _, tc := range m.ToolCalls {
@@ -120,4 +128,23 @@ func (b *requestBuilder) push(role anthropic.MessageParamRole, cache bool, block
 		at++
 	}
 	prev.Content = slices.Insert(prev.Content, at, blocks...)
+}
+
+// blank reports whether s has no non-whitespace text. The API rejects a text
+// block without any, so such text is left out; a message left with no block
+// at all is dropped, since an empty content array is rejected too.
+func blank(s string) bool {
+	return strings.TrimSpace(s) == ""
+}
+
+// toolResultBlock renders a tool message. An empty result is sent without
+// content rather than as a rejected empty text block.
+func toolResultBlock(m *history.Message) anthropic.ContentBlockParamUnion {
+	if !blank(m.Content) {
+		return anthropic.NewToolResultBlock(m.ToolCallID, m.Content, m.IsError)
+	}
+	return anthropic.ContentBlockParamUnion{OfToolResult: &anthropic.ToolResultBlockParam{
+		ToolUseID: m.ToolCallID,
+		IsError:   anthropic.Bool(m.IsError),
+	}}
 }

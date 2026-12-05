@@ -93,3 +93,24 @@ func TestBuildRequest_ToolResultPrecedesTextInMergedTurn(t *testing.T) {
 			{"type":"text","text":"note"}]}
 	]`)
 }
+
+// The API rejects empty or whitespace-only text blocks and messages without
+// blocks, so one empty turn in history must not wedge the session.
+func TestBuildRequest_DropsEmptyText(t *testing.T) {
+	assertWire(t, []history.Message{
+		{Role: "system", Content: "  "},
+		{Role: "user", Content: "q"},
+		{Role: "assistant", Content: ""},
+		{Role: "user", Content: " \n"},
+		{Role: "assistant", Content: "\t", ToolCalls: []history.ToolCall{{ID: "a", Name: "f", Arguments: `{}`}}},
+		{Role: "tool", ToolCallID: "a", Content: ""},
+	}, `[
+		{"role":"user","content":[{"type":"text","text":"q"}]},
+		{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"f","input":{}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","is_error":false}]}
+	]`)
+	req, err := buildRequest([]history.Message{{Role: "system", Content: " "}})
+	if err != nil || len(req.system) != 0 {
+		t.Fatalf("blank system message must be dropped: %+v, %v", req.system, err)
+	}
+}

@@ -410,13 +410,13 @@ func stampCacheControl(block *anthropic.ContentBlockParamUnion) {
 // parts remain skipped — they carry nothing to lose.
 func blocksFromMediaParts(caption string, parts []history.MediaPart) ([]anthropic.ContentBlockParamUnion, error) {
 	blocks := make([]anthropic.ContentBlockParamUnion, 0, len(parts)+1)
-	if caption != "" {
+	if !blank(caption) {
 		blocks = append(blocks, anthropic.NewTextBlock(caption))
 	}
 	for i, p := range parts {
 		switch p.Type {
 		case history.PartText:
-			if p.Text == "" {
+			if blank(p.Text) {
 				continue
 			}
 			blocks = append(blocks, anthropic.NewTextBlock(p.Text))
