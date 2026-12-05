@@ -1,8 +1,15 @@
 package openai
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
+	"time"
+
+	"github.com/sashabaranov/go-openai"
 )
 
 // toolCallChunk renders one streamed tool-call delta.
@@ -24,6 +31,29 @@ func TestGenerateStream_UsageReportsCachedTokens(t *testing.T) {
 	}
 	if res.Usage.PromptTokens != 100 || res.Usage.CacheReadTokens != 64 {
 		t.Fatalf("usage = %+v, want prompt 100 with 64 cached", res.Usage)
+	}
+}
+
+func TestGenerateStream_StatusErrorCarriesRetryAfter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "2")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"error":{"message":"slow down","type":"rate_limit_exceeded"}}`)
+	}))
+	t.Cleanup(srv.Close)
+	p, err := NewCompat("test-key", "gpt-test", srv.URL+"/v1")
+	if err != nil {
+		t.Fatalf("NewCompat: %v", err)
+	}
+	_, _, err = runStream(t, p)
+	var ra interface{ RetryAfter() time.Duration }
+	if !errors.As(err, &ra) || ra.RetryAfter() != 2*time.Second {
+		t.Fatalf("want RetryAfter 2s, got %v", err)
+	}
+	var apiErr *openai.APIError
+	if !errors.As(err, &apiErr) || apiErr.HTTPStatusCode != http.StatusTooManyRequests {
+		t.Fatalf("SDK error lost: %v", err)
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
+	"github.com/hung12ct/gopheragent/pkg/llm/internal/retryafter"
 	"github.com/hung12ct/gopheragent/pkg/tools"
 	"github.com/sashabaranov/go-openai"
 )
@@ -224,9 +225,12 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	}
 	p.applySampling(&req)
 	req.ReasoningEffort = p.reasoningEffort(ctx)
-	stream, err := p.client.CreateChatCompletionStream(ctx, req)
+	// A failed status response's Retry-After lands in slot and is exposed
+	// through the error's RetryAfter() time.Duration method.
+	var slot retryafter.Slot
+	stream, err := p.client.CreateChatCompletionStream(retryafter.WithSlot(ctx, &slot), req)
 	if err != nil {
-		return agent.LLMResult{}, fmt.Errorf("openai streaming error: %w", classifyErr(err))
+		return agent.LLMResult{}, fmt.Errorf("openai streaming error: %w", retryafter.Wrap(classifyErr(err), slot.After))
 	}
 	defer stream.Close()
 

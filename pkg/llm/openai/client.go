@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/hung12ct/gopheragent/pkg/llm/internal/retryafter"
 	"github.com/sashabaranov/go-openai"
 )
 
@@ -119,6 +120,9 @@ func (c clientConfig) newClient(apiKey string) (*openai.Client, error) {
 	if len(c.headers) > 0 {
 		config.HTTPClient = headerDoer{base: config.HTTPClient, headers: c.headers}
 	}
+	// go-openai drops response headers from its errors; the doer records
+	// Retry-After for calls that ask for it (see retryafter.WithSlot).
+	config.HTTPClient = retryafter.Doer{Base: config.HTTPClient}
 	return openai.NewClientWithConfig(config), nil
 }
 

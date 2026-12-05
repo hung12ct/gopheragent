@@ -4,10 +4,30 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"google.golang.org/genai"
 )
+
+func TestClassifyErr_RetryInfoBecomesRetryAfter(t *testing.T) {
+	apiErr := genai.APIError{Code: 429, Details: []map[string]any{
+		{"@type": "type.googleapis.com/google.rpc.QuotaFailure"},
+		{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "13s"},
+	}}
+	err := classifyErr(fmt.Errorf("stream: %w", apiErr))
+	var ra interface{ RetryAfter() time.Duration }
+	if !errors.As(err, &ra) || ra.RetryAfter() != 13*time.Second {
+		t.Fatalf("want RetryAfter 13s, got %v", err)
+	}
+	var got genai.APIError
+	if !errors.As(err, &got) || got.Code != 429 {
+		t.Fatalf("SDK error lost: %v", err)
+	}
+	if plain := classifyErr(genai.APIError{Code: 500}); errors.As(plain, &ra) {
+		t.Fatal("an error without RetryInfo must not claim a delay")
+	}
+}
 
 func TestClassifyErr(t *testing.T) {
 	tests := []struct {
