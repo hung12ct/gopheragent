@@ -150,6 +150,29 @@ func TestWithDynamicContext_CachePrefixStableAcrossRotation(t *testing.T) {
 	}
 }
 
+// Critique requests are built through buildMsgsForLLM, so a Reflect round
+// carries the same per-request context the answer was written with.
+func TestDynamicContext_ReachesReflectRounds(t *testing.T) {
+	p := &capturingProvider{turns: []string{"draft", "revised"}}
+	loop, _ := setup(p)
+	loop.Reflect = 1
+	calls := 0
+	loop.DynamicContext = func(_ context.Context, _ string) string {
+		calls++
+		return "today is Tuesday"
+	}
+	if _, err := loop.RunIteration(context.Background(), "s1", "q"); err != nil {
+		t.Fatalf("RunIteration: %v", err)
+	}
+	if calls != 2 || len(p.seenMsgs) != 2 {
+		t.Fatalf("DynamicContext called %d times over %d requests, want once per request", calls, len(p.seenMsgs))
+	}
+	critique := p.seenMsgs[1]
+	if dc := critique[len(critique)-2]; !strings.Contains(dc.Content, "today is Tuesday") {
+		t.Fatalf("critique request lacks the dynamic context before its prompt: %+v", dc)
+	}
+}
+
 func TestDynamicContext_NotPersisted(t *testing.T) {
 	provider := &systemCapturingProviderPM{turns: []LLMResult{{Content: "ok"}}}
 	sm := history.NewInMemSessionManager("base prompt")

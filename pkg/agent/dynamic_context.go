@@ -14,8 +14,11 @@ import (
 // Typical use cases: today's date, per-session feature flags, dynamic RAG
 // snippets, per-org prompt variants.
 //
-// Hot-path warning: called on every LLM invocation, which includes retries,
-// Reflect rounds, and every ReAct iteration within a single turn. Do no
+// Hot-path warning: called once per LLM request — every ReAct iteration
+// within a single turn, every retry attempt of it, and every Reflect
+// critique round (whose request is built the same way, so it carries the
+// context the answer was written with; the critique prompt follows the
+// dynamic message). Do no
 // synchronous I/O here — close over pre-computed state or cache externally
 // with a TTL. A function that does a DB round trip will multiply per-turn
 // latency by the iteration count.
