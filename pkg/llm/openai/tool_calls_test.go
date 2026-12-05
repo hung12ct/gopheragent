@@ -13,6 +13,20 @@ func toolCallChunk(index int, id, name, args string) string {
 
 const toolCallsStop = `{"id":"1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`
 
+func TestGenerateStream_UsageReportsCachedTokens(t *testing.T) {
+	p := streamProvider(t,
+		`{"id":"1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}`,
+		`{"id":"1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":2,"total_tokens":102,"prompt_tokens_details":{"cached_tokens":64}}}`,
+	)
+	res, _, err := runStream(t, p)
+	if err != nil {
+		t.Fatalf("GenerateStream: %v", err)
+	}
+	if res.Usage.PromptTokens != 100 || res.Usage.CacheReadTokens != 64 {
+		t.Fatalf("usage = %+v, want prompt 100 with 64 cached", res.Usage)
+	}
+}
+
 func TestGenerateStream_EmptyToolArgsBecomeEmptyObject(t *testing.T) {
 	p := streamProvider(t, toolCallChunk(0, "call_1", "ping", ""), toolCallsStop)
 	res, _, err := runStream(t, p)

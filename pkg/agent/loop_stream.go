@@ -155,10 +155,18 @@ type PendingToolCall struct {
 // reported", never "free". A reported cost is the actual charge and beats any
 // table estimate — it already accounts for the model the gateway picked,
 // cache discounts, and per-vendor rates a static table cannot track.
+//
+// PromptTokens counts every input token, cached or not, so budgets and
+// context-window decisions see the real prompt size. CacheReadTokens and
+// CacheWriteTokens are the parts of it read from and written to the
+// provider's prompt cache, which are billed at different rates (see
+// ModelPricing); they are zero when the provider reports no split.
 type TokenUsage struct {
 	PromptTokens     int     `json:"prompt_tokens"`
 	CompletionTokens int     `json:"completion_tokens"`
 	TotalTokens      int     `json:"total_tokens"`
+	CacheReadTokens  int     `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int     `json:"cache_write_tokens,omitempty"`
 	CostUSD          float64 `json:"cost_usd,omitempty"`
 }
 

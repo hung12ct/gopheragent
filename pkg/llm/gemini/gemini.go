@@ -219,6 +219,8 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 				PromptTokens:     int(resp.UsageMetadata.PromptTokenCount),
 				CompletionTokens: int(resp.UsageMetadata.CandidatesTokenCount),
 				TotalTokens:      int(resp.UsageMetadata.TotalTokenCount),
+				// promptTokenCount already includes the cached part.
+				CacheReadTokens: int(resp.UsageMetadata.CachedContentTokenCount),
 			}
 		}
 		if len(resp.Candidates) == 0 {

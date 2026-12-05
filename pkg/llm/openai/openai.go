@@ -255,6 +255,10 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 				CompletionTokens: response.Usage.CompletionTokens,
 				TotalTokens:      response.Usage.TotalTokens,
 			}
+			// prompt_tokens already includes the cached part.
+			if d := response.Usage.PromptTokensDetails; d != nil {
+				usage.CacheReadTokens = d.CachedTokens
+			}
 		}
 
 		if len(response.Choices) == 0 {

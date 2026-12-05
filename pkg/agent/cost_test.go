@@ -20,6 +20,27 @@ func TestPriceTable_Compute(t *testing.T) {
 	}
 }
 
+func TestPriceTable_ComputePricesCacheTokens(t *testing.T) {
+	usage := TokenUsage{PromptTokens: 3_000_000, CacheReadTokens: 1_000_000, CacheWriteTokens: 1_000_000}
+	tests := []struct {
+		name    string
+		pricing ModelPricing
+		want    float64
+	}{
+		// 1M uncached * $3 + 1M read * $0.3 + 1M write * $3.75.
+		{"default multipliers", ModelPricing{InputPerMTokens: 3}, 7.05},
+		{"explicit multipliers", ModelPricing{InputPerMTokens: 3, CacheReadMultiplier: 0.5, CacheWriteMultiplier: 1}, 7.5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := PriceTable{"m": tt.pricing}.Compute("m", usage)
+			if diff := got - tt.want; diff > 1e-9 || diff < -1e-9 {
+				t.Fatalf("Compute = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestPriceTable_UnknownModelIsZero(t *testing.T) {
 	pt := PriceTable{"x": {InputPerMTokens: 1}}
 	if got := pt.Compute("missing", TokenUsage{PromptTokens: 1_000_000}); got != 0 {

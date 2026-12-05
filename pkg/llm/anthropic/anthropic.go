@@ -248,11 +248,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		}
 	}
 
-	usage := agent.TokenUsage{
-		PromptTokens:     int(accumulated.Usage.InputTokens),
-		CompletionTokens: int(accumulated.Usage.OutputTokens),
-	}
-	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	usage := tokenUsage(accumulated.Usage)
 
 	result := agent.LLMResult{Content: finalContent, ToolCalls: pendingCalls, Usage: usage}
 	// A capped or refused response is a prefix, not an answer. Returning it
@@ -269,6 +265,20 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		return result, err
 	}
 	return result, nil
+}
+
+// tokenUsage converts the API's usage. Anthropic's input_tokens counts only
+// the uncached tail of the prompt, so PromptTokens adds the cache reads and
+// writes back in: budgets and context-window decisions need the full size.
+func tokenUsage(u anthropic.Usage) agent.TokenUsage {
+	usage := agent.TokenUsage{
+		PromptTokens:     int(u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens),
+		CompletionTokens: int(u.OutputTokens),
+		CacheReadTokens:  int(u.CacheReadInputTokens),
+		CacheWriteTokens: int(u.CacheCreationInputTokens),
+	}
+	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	return usage
 }
 
 // applySampling stamps the configured temperature/top_p onto params.

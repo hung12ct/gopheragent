@@ -115,6 +115,8 @@ func (r *Runner) runTrial(ctx context.Context, s Suite, task Task, trial int) Tr
 		out.Usage.PromptTokens += tr.Usage.PromptTokens
 		out.Usage.CompletionTokens += tr.Usage.CompletionTokens
 		out.Usage.TotalTokens += tr.Usage.TotalTokens
+		out.Usage.CacheReadTokens += tr.Usage.CacheReadTokens
+		out.Usage.CacheWriteTokens += tr.Usage.CacheWriteTokens
 		out.CostUSD += tr.CostUSD
 		out.Latency += tr.Latency
 		out.TerminatedBy = tr.TerminatedBy
@@ -206,6 +208,8 @@ func summarize(tasks []TaskReport, threshold float64, dur time.Duration) Summary
 			sum.TotalUsage.PromptTokens += tr.Usage.PromptTokens
 			sum.TotalUsage.CompletionTokens += tr.Usage.CompletionTokens
 			sum.TotalUsage.TotalTokens += tr.Usage.TotalTokens
+			sum.TotalUsage.CacheReadTokens += tr.Usage.CacheReadTokens
+			sum.TotalUsage.CacheWriteTokens += tr.Usage.CacheWriteTokens
 			sum.TotalCostUSD += tr.CostUSD
 		}
 	}

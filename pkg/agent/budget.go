@@ -77,6 +77,8 @@ func (bt *BudgetTracker) Handler() EventHandler {
 		cur.PromptTokens += delta.PromptTokens
 		cur.CompletionTokens += delta.CompletionTokens
 		cur.TotalTokens += delta.TotalTokens
+		cur.CacheReadTokens += delta.CacheReadTokens
+		cur.CacheWriteTokens += delta.CacheWriteTokens
 		cur.CostUSD += cost
 		bt.usage[sessionKey] = cur
 		bt.mu.Unlock()
@@ -152,6 +154,8 @@ func (bt *BudgetTracker) Rewind(sessionKey string, refund TokenUsage) {
 	cur.PromptTokens = subFloorZero(cur.PromptTokens, refund.PromptTokens)
 	cur.CompletionTokens = subFloorZero(cur.CompletionTokens, refund.CompletionTokens)
 	cur.TotalTokens = subFloorZero(cur.TotalTokens, refund.TotalTokens)
+	cur.CacheReadTokens = subFloorZero(cur.CacheReadTokens, refund.CacheReadTokens)
+	cur.CacheWriteTokens = subFloorZero(cur.CacheWriteTokens, refund.CacheWriteTokens)
 	cur.CostUSD = subFloorZeroFloat(cur.CostUSD, refund.CostUSD)
 	bt.usage[sessionKey] = cur
 }

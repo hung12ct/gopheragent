@@ -137,6 +137,8 @@ func captureEvent(tr *Transcript, answer *strings.Builder, ev agent.StreamEvent,
 			tr.Usage.PromptTokens += p.Usage.PromptTokens
 			tr.Usage.CompletionTokens += p.Usage.CompletionTokens
 			tr.Usage.TotalTokens += p.Usage.TotalTokens
+			tr.Usage.CacheReadTokens += p.Usage.CacheReadTokens
+			tr.Usage.CacheWriteTokens += p.Usage.CacheWriteTokens
 		}
 	case agent.RunCostEvent:
 		if top {

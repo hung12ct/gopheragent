@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"sync"
 )
@@ -9,12 +10,27 @@ import (
 // populate from their provider's pricing page; the library treats the
 // numbers as opaque floats and multiplies through.
 //
-// Both fields are dollars per million tokens (e.g. Claude Sonnet at
+// Both rates are dollars per million tokens (e.g. Claude Sonnet at
 // $3 in / $15 out is ModelPricing{InputPerMTokens: 3, OutputPerMTokens: 15}).
+//
+// Prompt tokens served from or written to the provider's prompt cache
+// (TokenUsage.CacheReadTokens / CacheWriteTokens) are priced at the input
+// rate times CacheReadMultiplier / CacheWriteMultiplier. Zero selects
+// DefaultCacheReadMultiplier / DefaultCacheWriteMultiplier, Anthropic's
+// 5-minute cache rates; OpenAI and Gemini bill cache writes at the plain
+// input rate, so set CacheWriteMultiplier to 1 for them.
 type ModelPricing struct {
-	InputPerMTokens  float64
-	OutputPerMTokens float64
+	InputPerMTokens      float64
+	OutputPerMTokens     float64
+	CacheReadMultiplier  float64
+	CacheWriteMultiplier float64
 }
+
+// Default cache multipliers applied when ModelPricing leaves them zero.
+const (
+	DefaultCacheReadMultiplier  = 0.1
+	DefaultCacheWriteMultiplier = 1.25
+)
 
 // PriceTable maps a canonical model name to its pricing. Lookups are by
 // exact key; adopters use whatever string they like (the provider's
@@ -34,15 +50,14 @@ func (pt PriceTable) Compute(model string, usage TokenUsage) float64 {
 	if !ok {
 		return 0
 	}
-	in := float64(usage.PromptTokens)
-	out := float64(usage.CompletionTokens)
-	if in < 0 {
-		in = 0
-	}
-	if out < 0 {
-		out = 0
-	}
-	return (in*p.InputPerMTokens + out*p.OutputPerMTokens) / 1_000_000
+	in := max(usage.PromptTokens, 0)
+	read := min(max(usage.CacheReadTokens, 0), in)
+	write := min(max(usage.CacheWriteTokens, 0), in-read)
+	out := max(usage.CompletionTokens, 0)
+	weighted := float64(in-read-write) +
+		float64(read)*cmp.Or(p.CacheReadMultiplier, DefaultCacheReadMultiplier) +
+		float64(write)*cmp.Or(p.CacheWriteMultiplier, DefaultCacheWriteMultiplier)
+	return (weighted*p.InputPerMTokens + float64(out)*p.OutputPerMTokens) / 1_000_000
 }
 
 // runCostKey is the ctx-value key for the per-Run usage accumulator.
@@ -77,6 +92,8 @@ func (a *runCostAcc) add(u TokenUsage) {
 	a.usage.PromptTokens += u.PromptTokens
 	a.usage.CompletionTokens += u.CompletionTokens
 	a.usage.TotalTokens += u.TotalTokens
+	a.usage.CacheReadTokens += u.CacheReadTokens
+	a.usage.CacheWriteTokens += u.CacheWriteTokens
 	a.usage.CostUSD += cost
 	// Resolve dollars per call rather than once over the rollup. A Run
 	// that mixes backends — a router fanning out to a gateway that
