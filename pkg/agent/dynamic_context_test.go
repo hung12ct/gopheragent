@@ -80,20 +80,17 @@ func TestWithDynamicContext_AppendsWhenInputEmpty(t *testing.T) {
 	}
 }
 
-func TestWithDynamicContext_Idempotent(t *testing.T) {
+// Stored text that quotes the sentinel (a pasted message, a tool result)
+// must not switch the injection off.
+func TestWithDynamicContext_QuotedSentinelDoesNotSuppress(t *testing.T) {
 	al := &AgentLoop{DynamicContext: func(_ context.Context, _ string) string { return "ctx" }}
-	msgs := []history.Message{{Role: "system", Content: "base"}}
-	once := al.withDynamicContext(context.Background(), "s1", msgs)
-	twice := al.withDynamicContext(context.Background(), "s1", once)
-	if len(twice) != len(once) {
-		t.Fatalf("second call added a message: once=%d twice=%d", len(once), len(twice))
+	msgs := []history.Message{
+		{Role: "system", Content: "base"},
+		{Role: "user", Content: "what is " + dynamicContextSentinel + "?"},
 	}
-	total := 0
-	for _, m := range twice {
-		total += strings.Count(m.Content, dynamicContextSentinel)
-	}
-	if total != 1 {
-		t.Fatalf("sentinel appears %d times across all messages, want 1", total)
+	out := al.withDynamicContext(context.Background(), "s1", msgs)
+	if len(out) != len(msgs)+1 || out[len(out)-1].Content != dynamicContextSentinel+"\nctx" {
+		t.Fatalf("injection suppressed by quoted sentinel: %+v", out)
 	}
 }
 

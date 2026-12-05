@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 )
@@ -70,17 +69,22 @@ func DynamicContextFuncFromContext(ctx context.Context) DynamicContextFunc {
 	return nil
 }
 
-// dynamicContextSentinel marks an already-injected block so we never
-// double-append on retries within the same iteration. The sentinel is an
-// HTML comment so it is inert to any LLM that surfaces it verbatim.
+// dynamicContextSentinel opens the injected block, so the request
+// invariant can tell the declared injection from content no re-derivation
+// accounts for. The sentinel is an HTML comment so it is inert to any LLM
+// that surfaces it verbatim.
 const dynamicContextSentinel = "<!-- dynamic-context -->"
 
 // withDynamicContext returns msgs augmented with the dynamic context block
 // when AgentLoop.DynamicContext is set and returns a non-empty string. The
 // addition is appended as a new user-role message at the tail, which keeps
 // the historical prefix byte-identical across turns so prompt-cache hits
-// survive dynamic-text rotation. Input slice is never mutated; sentinel
-// check ensures idempotency across retries within the same iteration.
+// survive dynamic-text rotation. Input slice is never mutated.
+//
+// It injects at most once by construction: every request, retries
+// included, is built afresh from the derived history, which never carries
+// the injection. No content scan, so stored text that quotes the sentinel
+// cannot switch the injection off.
 func (al *AgentLoop) withDynamicContext(ctx context.Context, sessionKey string, msgs []history.Message) []history.Message {
 	if al.DynamicContext == nil {
 		return msgs
@@ -88,11 +92,6 @@ func (al *AgentLoop) withDynamicContext(ctx context.Context, sessionKey string, 
 	addition := al.DynamicContext(ctx, sessionKey)
 	if addition == "" {
 		return msgs
-	}
-	for _, m := range msgs {
-		if strings.Contains(m.Content, dynamicContextSentinel) {
-			return msgs
-		}
 	}
 	tagged := dynamicContextSentinel + "\n" + addition
 	out := make([]history.Message, len(msgs), len(msgs)+1)
