@@ -376,7 +376,7 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 	isInlineResult := false
 	if !isToolErr && desc.Inline {
 		isInlineResult = true
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ContentEvent{Text: "\n\n" + content + "\n\n"}))
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ContentEvent{Text: "\n\n" + content + "\n\n", Inline: true}))
 	}
 
 	// Never cache a degraded result. Its text carries a partial-success

@@ -822,9 +822,12 @@ func (al *AgentLoop) RunText(ctx context.Context, sessionKey, text string) iter.
 }
 
 // RunIteration provides a fast, blocking response interface (non-streaming).
-// Thoughts are always suppressed — only final content and errors are returned.
-// Implemented on top of Run: drains the iterator, collecting Content events
-// into the returned string and surfacing the first ErrorEvent as a Go error.
+// It returns the text of the run's final response, the one that answered
+// without calling tools (or the self-critique revision that replaced it):
+// text a response streamed before calling tools is dropped, and so is
+// inline tool output (ContentEvent.Inline), which only Run streams.
+// Implemented on top of Run: drains the iterator and surfaces the
+// terminal ErrorEvent as a Go error.
 func (al *AgentLoop) RunIteration(ctx context.Context, sessionKey string, userInput string) (string, error) {
 	return al.RunIterationMessage(ctx, sessionKey, history.Message{Role: "user", Content: userInput})
 }
@@ -841,6 +844,7 @@ func (al *AgentLoop) RunIterationMessage(ctx context.Context, sessionKey string,
 	// want them should use Run with EmitThoughts=true.
 	var buf strings.Builder
 	var lastErr error
+	afterTools := false
 	for ev := range al.run(ctx, sessionKey, msg, false) {
 		// Events forwarded from sub-agents (Source != "") are observational only;
 		// they must not be treated as the parent's own final answer or error.
@@ -848,7 +852,18 @@ func (al *AgentLoop) RunIterationMessage(ctx context.Context, sessionKey string,
 			continue
 		}
 		switch p := ev.Payload.(type) {
+		case ToolCallEvent:
+			afterTools = true
 		case ContentEvent:
+			if p.Inline {
+				continue
+			}
+			if afterTools {
+				// A new response after a tool turn: whatever streamed
+				// before belonged to that tool turn, not the answer.
+				buf.Reset()
+				afterTools = false
+			}
 			buf.WriteString(p.Text)
 		case ReflectedEvent:
 			// A reflection round produced a canonical revised answer — it

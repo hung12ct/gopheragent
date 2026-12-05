@@ -154,9 +154,12 @@ func Event(p EventPayload) StreamEvent {
 	return StreamEvent{Type: p.eventType(), Payload: p}
 }
 
-// ContentEvent is assistant-produced text shown to the user.
+// ContentEvent is text shown to the user. Inline marks the output of a
+// tools.ToolDescriptor.Inline tool (an image URL, say) streamed for direct
+// rendering; it is tool output, not the model's answer.
 type ContentEvent struct {
-	Text string `json:"text"`
+	Text   string `json:"text"`
+	Inline bool   `json:"inline,omitempty"`
 }
 
 func (ContentEvent) isEventPayload()            {}
