@@ -9,6 +9,32 @@ import (
 	"github.com/hung12ct/gopheragent/pkg/agent"
 )
 
+func TestClassifyErr_OverloadAndRateLimit(t *testing.T) {
+	tests := []struct {
+		err  error
+		want error
+	}{
+		{&anthropic.Error{StatusCode: 429}, agent.ErrLLMRateLimited},
+		{&anthropic.Error{StatusCode: 529}, agent.ErrLLMOverloaded},
+		{errors.New(streamErrPrefix + `{"type":"error","error":{"type":"overloaded_error"}}`), agent.ErrLLMOverloaded},
+		{errors.New(streamErrPrefix + `{"type":"error","error":{"type":"rate_limit_error"}}`), agent.ErrLLMRateLimited},
+	}
+	for _, tt := range tests {
+		got := classifyErr(tt.err)
+		if !errors.Is(got, tt.want) || !errors.Is(got, tt.err) {
+			t.Fatalf("classifyErr(%v) = %v, want %v wrapping the original", tt.err, got, tt.want)
+		}
+	}
+	for _, plain := range []error{
+		errors.New(streamErrPrefix + `{"type":"error","error":{"type":"api_error"}}`),
+		errors.New(streamErrPrefix + `not json`),
+	} {
+		if got := classifyErr(plain); got != plain {
+			t.Fatalf("unclassified stream error must be returned unchanged, got %v", got)
+		}
+	}
+}
+
 func TestClassifyErr(t *testing.T) {
 	tests := []struct {
 		name    string

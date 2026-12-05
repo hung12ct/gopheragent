@@ -82,6 +82,31 @@ func TestGenerateStream_StreamEndedWithoutStopReason(t *testing.T) {
 	}
 }
 
+// An error event inside a 200 stream is classified, and the usage billed in
+// message_start comes back with it.
+func TestGenerateStream_MidStreamErrorEvent(t *testing.T) {
+	tests := []struct {
+		errType string
+		want    error
+	}{
+		{"overloaded_error", agent.ErrLLMOverloaded},
+		{"rate_limit_error", agent.ErrLLMRateLimited},
+	}
+	for _, tt := range tests {
+		t.Run(tt.errType, func(t *testing.T) {
+			frames := append(textStream("par", "end_turn")[:3],
+				sse("error", `{"type":"error","error":{"type":"`+tt.errType+`","message":"busy"}}`))
+			res, _, err := runStream(t, streamProvider(t, frames...))
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("want %v, got %v", tt.want, err)
+			}
+			if res.Usage.PromptTokens != 10 || res.Content != "par" {
+				t.Fatalf("partial result must ride along, got %+v", res)
+			}
+		})
+	}
+}
+
 // max_tokens inside a tool_use input: the cut call must not be returned
 // (it would be dispatched with "{}"), and usage must be the billed total.
 func TestGenerateStream_CutToolUseIsDropped(t *testing.T) {

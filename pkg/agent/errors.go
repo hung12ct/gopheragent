@@ -66,6 +66,16 @@ var (
 	//	}
 	ErrLLMAuth = errors.New("agent: LLM provider authentication or configuration failed")
 
+	// ErrLLMOverloaded and ErrLLMRateLimited classify a provider that is
+	// temporarily refusing work: the backend is overloaded (Anthropic 529,
+	// overloaded_error), or the caller exceeded its rate limit (429,
+	// rate_limit_error). Both are transient, unlike ErrLLMAuth, and a host
+	// can route them to back off or fail over to another provider instead of
+	// treating them as a broken request. Providers wrap the original error,
+	// so its details stay reachable through errors.As.
+	ErrLLMOverloaded  = errors.New("agent: LLM provider overloaded")
+	ErrLLMRateLimited = errors.New("agent: LLM provider rate limit exceeded")
+
 	// ErrLLMTruncated is returned when the provider stopped generating
 	// before the response was finished — an output-token cap, typically.
 	//

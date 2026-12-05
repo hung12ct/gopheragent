@@ -34,8 +34,10 @@ func (p *Provider) readStream(ctx context.Context, params anthropic.MessageNewPa
 	for stream.Next() {
 		r.handle(stream.Current())
 	}
+	// The result rides along with a stream error too: the tokens billed so
+	// far are real, and a host can still show what arrived.
 	if err := stream.Err(); err != nil {
-		return agent.LLMResult{}, fmt.Errorf("anthropic: stream: %w", classifyErr(err))
+		return r.result(), fmt.Errorf("anthropic: stream: %w", classifyErr(err))
 	}
 	return r.result(), p.finish(&r)
 }
