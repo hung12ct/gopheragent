@@ -78,6 +78,10 @@ type runCostAcc struct {
 
 	pt    PriceTable
 	model string
+
+	// claimed is set once the Run's RunCostEvent has been considered,
+	// so whichever terminal path runs first is the only one to emit it.
+	claimed bool
 }
 
 func (a *runCostAcc) add(u TokenUsage) {
@@ -106,6 +110,15 @@ func (a *runCostAcc) add(u TokenUsage) {
 		a.usd += a.pt.Compute(a.model, u)
 	}
 	a.mu.Unlock()
+}
+
+// claim reports whether this is the first claim on the Run's cost event.
+func (a *runCostAcc) claim() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	first := !a.claimed
+	a.claimed = true
+	return first
 }
 
 // snapshot returns the accumulated usage and the resolved dollar total.

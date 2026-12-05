@@ -58,18 +58,18 @@ func (al *AgentLoop) regenerateLogicLoop(ctx context.Context, sessionKey string,
 
 	existing, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: regenerate: load history: %w", err)))
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: regenerate: load history: %w", err))
 		return
 	}
 	userIdx := lastUserIndex(existing)
 	if userIdx < 0 {
-		al.emit(ctx, sessionKey, streamChan, errEvent(ErrNothingToRegenerate))
+		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToRegenerate)
 		return
 	}
 	userMsg := existing[userIdx]
 	truncatedAt := history.SafeTruncate(existing, userIdx)
 	if err := al.saveSession(ctx, sessionKey, existing[:truncatedAt:truncatedAt]); err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(err))
+		al.emitTerminal(ctx, sessionKey, streamChan, err)
 		return
 	}
 	streamChan <- regeneratedEvent(lastAssistantIndex(existing), truncatedAt)
@@ -142,12 +142,12 @@ func (al *AgentLoop) continueLogicLoop(ctx context.Context, sessionKey string, s
 
 	msgs, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: continue: load history: %w", err)))
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: continue: load history: %w", err))
 		return
 	}
 	msgs = patchDanglingToolCalls(msgs)
 	if err := al.saveSession(ctx, sessionKey, msgs); err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(err))
+		al.emitTerminal(ctx, sessionKey, streamChan, err)
 		return
 	}
 

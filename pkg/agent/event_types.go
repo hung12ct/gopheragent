@@ -76,8 +76,8 @@ const (
 	// configured Compactor condensed older turns into a summary, or tried
 	// to and failed.
 	EventTypeCompacted StreamEventType = "compacted"
-	// EventTypeRunCost is emitted right before DoneEvent on Runs that
-	// produced a final answer. Carries rolled-up token usage and the
+	// EventTypeRunCost is emitted right before the terminal event
+	// (DoneEvent or ErrorEvent). Carries rolled-up token usage and the
 	// resolved dollar cost. Skipped only when neither a PriceTable is
 	// configured nor any provider reported a charge of its own.
 	EventTypeRunCost StreamEventType = "run_cost"
@@ -421,8 +421,9 @@ type CompactedEvent struct {
 func (CompactedEvent) isEventPayload()            {}
 func (CompactedEvent) eventType() StreamEventType { return EventTypeCompacted }
 
-// RunCostEvent is the typed payload of EventTypeRunCost. Emitted at
-// the end of a Run that produced any accounting, when a PriceTable is
+// RunCostEvent is the typed payload of EventTypeRunCost. Emitted just
+// before the terminal event (DoneEvent or ErrorEvent) of a Run that
+// produced any accounting, when a PriceTable is
 // configured or a provider reported a charge. Adopters surface USD on
 // the UI, push to billing telemetry, or alert on per-Run cost spikes
 // without re-aggregating UsageEvents themselves.
@@ -519,16 +520,10 @@ func (ContextTraceEvent) eventType() StreamEventType { return EventTypeContextTr
 //
 // Fires only when at least one tool returned a tools.Degradation, and
 // annotates the turn's terminal rather than replacing it, so existing
-// consumers are unaffected. Position depends on how the turn ended:
-//
-//   - Final answer: emitted immediately BEFORE DoneEvent.
-//   - Cap or fatal error (MaxIters, tool-call cap, LLM failure): emitted
-//     by a deferred Run-level sweep, so it arrives AFTER the
-//     LimitExhaustedEvent / ErrorEvent frame.
-//
-// The second case matters: a consumer that tears down on the first error
-// frame will miss it. Drain the stream to completion if you need the
-// degradation record from failed turns — which is exactly the turn whose
+// consumers are unaffected. It always arrives BEFORE the terminal event,
+// DoneEvent on a final answer and ErrorEvent on a cap or fatal error
+// (after any LimitExhaustedEvent), so a consumer that stops at the
+// terminal event still sees it — failed turns are exactly the ones whose
 // unreliable state most needs repairing.
 //
 // Units lists every degradation of the Run in the order the tools raised

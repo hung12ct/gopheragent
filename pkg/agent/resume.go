@@ -104,13 +104,13 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 
 	msgs, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: resume: load history: %w", err)))
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: resume: load history: %w", err))
 		return
 	}
 	// History may have moved between Resume and this goroutine.
 	idx, pending := pendingToolTurn(msgs)
 	if len(pending) == 0 {
-		al.emit(ctx, sessionKey, streamChan, errEvent(ErrNothingToResume))
+		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToResume)
 		return
 	}
 

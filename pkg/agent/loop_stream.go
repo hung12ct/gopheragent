@@ -748,6 +748,21 @@ func (ev *StreamEvent) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// emitTerminal ends a run. It reports the Run's degradations, then its
+// cost, then the terminal event — ErrorEvent when err is non-nil, else
+// DoneEvent — so a consumer that stops reading at the terminal event (SSE
+// UIs, eval runners) still sees which artifacts landed and what the run
+// cost. Every terminal path goes through here; nothing follows it.
+func (al *AgentLoop) emitTerminal(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, err error) {
+	al.emitDegradedIfAny(ctx, sessionKey, streamChan)
+	al.emitRunCostIfConfigured(ctx, sessionKey, streamChan)
+	if err != nil {
+		al.emit(ctx, sessionKey, streamChan, errEvent(err))
+		return
+	}
+	al.emit(ctx, sessionKey, streamChan, Event(DoneEvent{}))
+}
+
 // errEvent is a convenience constructor for ErrorEvent stream events with a
 // typed error.
 func errEvent(err error) StreamEvent {
@@ -948,25 +963,24 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg his
 		// existing string-based contract is preserved. Parts are visible
 		// in session history once SetHistory writes the message below.
 		if err := hook(ctx, sessionKey, userMsg.Content); err != nil {
-			al.emit(ctx, sessionKey, streamChan, errEvent(&HookRejectedError{Cause: err}))
+			al.emitTerminal(ctx, sessionKey, streamChan, &HookRejectedError{Cause: err})
 			return
 		}
 	}
 
 	// Per-Run cost accumulator: stashed on ctx so callLLM can bump it
-	// from any iteration without threading new params. The deferred
-	// emitCost fires on every terminal exit (final answer, MaxIters,
-	// MaxToolCallsPerRun, fatal LLM error) instead of only on the
-	// final-answer success path. Installed unconditionally so a
-	// provider that prices its own calls is recorded without a table.
+	// from any iteration without threading new params. emitTerminal
+	// reports it before every terminal event; the deferred emitCost is a
+	// catch-all that only fires if no terminal path did. Installed
+	// unconditionally so a provider that prices its own calls is recorded
+	// without a table.
 	var emitCost func()
 	ctx, emitCost = al.installRunCostAccumulator(ctx, sessionKey, streamChan)
 	defer emitCost()
 
-	// Per-Run degradation accumulator. The final-answer path drains it
-	// before DoneEvent; this deferred sweep catches Runs that degraded and
-	// then ended on a cap or fatal error, where the unreliable state most
-	// needs reporting. drain() makes the two mutually exclusive.
+	// Per-Run degradation accumulator. emitTerminal drains it before
+	// every terminal event; this deferred sweep is a catch-all, and
+	// drain() makes the two mutually exclusive.
 	var sweepDegraded func()
 	ctx, sweepDegraded = al.installDegradationAccumulator(ctx, sessionKey, streamChan)
 	defer sweepDegraded()
@@ -995,7 +1009,7 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg his
 
 	existing, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: load history: %w", err)))
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: load history: %w", err))
 		return
 	}
 	if isFreshSessionHistory(existing) {
@@ -1005,7 +1019,7 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg his
 	msgs := append(existing, userMsg)
 	msgs = patchDanglingToolCalls(msgs)
 	if err := al.saveSession(ctx, sessionKey, msgs); err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(err))
+		al.emitTerminal(ctx, sessionKey, streamChan, err)
 		return
 	}
 
@@ -1137,7 +1151,7 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 			saveErr := al.saveSession(ctx, sessionKey, msgs)
 			al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxToolCallsPerRun, al.MaxToolCallsPerRun, totalToolCalls))
 			capErr := fmt.Errorf("%w: %d/%d", ErrMaxToolCallsPerRun, totalToolCalls, al.MaxToolCallsPerRun)
-			al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(capErr, saveErr)))
+			al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(capErr, saveErr))
 			return
 		}
 	}
@@ -1145,7 +1159,7 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 	saveErr := al.saveSession(ctx, sessionKey, msgs)
 	al.emit(ctx, sessionKey, streamChan, Event(MaxItersReachedEvent{Limit: al.MaxIters}))
 	al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxIters, al.MaxIters, al.MaxIters))
-	al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(ErrMaxIterations, saveErr)))
+	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(ErrMaxIterations, saveErr))
 }
 
 // limitExhaustedEvent constructs a typed LimitExhaustedEvent stream frame.

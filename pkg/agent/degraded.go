@@ -143,9 +143,9 @@ func applyDegradation(ctx context.Context, toolName, result string, d *tools.Deg
 }
 
 // emitDegradedIfAny drains the accumulator and emits a DegradedEvent when
-// anything degraded this Run. Called immediately before DoneEvent on the
-// final-answer path, and again from the Run-level defer to catch turns
-// that ended on a cap or a fatal error.
+// anything degraded this Run. Called by emitTerminal just before the
+// terminal event (DoneEvent or ErrorEvent), and again from the Run-level
+// defer as a catch-all.
 func (al *AgentLoop) emitDegradedIfAny(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent) {
 	acc := degradedAccFromContext(ctx)
 	if acc == nil {

@@ -79,7 +79,7 @@ func (s *sessionLocks) release(sessionKey string, l *sessionLock) {
 func (al *AgentLoop) lockSession(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent) (func(), bool) {
 	l, err := al.runLocks.lock(ctx, sessionKey)
 	if err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(err))
+		al.emitTerminal(ctx, sessionKey, streamChan, err)
 		return nil, false
 	}
 	return func() { al.runLocks.unlock(sessionKey, l) }, true

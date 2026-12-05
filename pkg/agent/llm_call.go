@@ -37,35 +37,27 @@ func (a *llmAttempt) call(ctx context.Context) (bool, error) {
 }
 
 // handleFinalAnswer appends the assistant's final-answer message,
-// runs the optional Reflect rounds, persists session history, and emits
-// Done. Save precedes Done so adopters who read history on Done (auto-
-// titling, chat-list refresh) observe the assistant message rather than
-// racing the persistence write. Caller must return immediately after this.
+// runs the optional Reflect rounds, persists session history, and ends
+// the run with Done. Save precedes Done so adopters who read history on
+// Done (auto-titling, chat-list refresh) observe the assistant message
+// rather than racing the persistence write. Caller must return
+// immediately after this.
 func (al *AgentLoop) handleFinalAnswer(ctx context.Context, st *iterationState, msgs []history.Message, finalContent string) {
 	msgs = append(msgs, history.Message{Role: "assistant", Content: finalContent})
 	if al.Reflect > 0 && finalContent != "" {
 		msgs[len(msgs)-1].Content = al.runReflectRounds(ctx, st, msgs, finalContent)
 	}
-	saveErr := al.saveSession(ctx, st.sessionKey, msgs)
-	// Degraded precedes Done rather than replacing it: the answer is real
-	// and consumers that gate on Done must still see it. No-op unless a
-	// tool reported a partial success this Run.
-	al.emitDegradedIfAny(ctx, st.sessionKey, st.streamChan)
-	if saveErr != nil {
-		// The answer streamed but is not on record: the next turn will not
-		// see it, so the run ends in an error rather than Done.
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(saveErr))
-		return
-	}
-	al.emit(ctx, st.sessionKey, st.streamChan, Event(DoneEvent{}))
+	// A failed save ends the run in an error rather than Done: the answer
+	// streamed but is not on record, so the next turn will not see it.
+	al.emitTerminal(ctx, st.sessionKey, st.streamChan, al.saveSession(ctx, st.sessionKey, msgs))
 }
 
 // emitRunCostIfConfigured emits a RunCostEvent when the Run accumulated
 // any accounting AND someone can act on it — either a PriceTable is
-// configured, or a provider reported a real charge. Called from the
-// deferred cleanup installed by installRunCostAccumulator so it fires
-// on every terminal path — final answer, MaxIters cap, fatal LLM
-// error — not just the success path.
+// configured, or a provider reported a real charge. Called by
+// emitTerminal just before the terminal event, and again from the
+// deferred cleanup installed by installRunCostAccumulator as a catch-all;
+// only the first call emits.
 //
 // An adopter with neither a table nor a cost-reporting provider sees no
 // event, exactly as before: usage alone is already on the wire as
@@ -73,7 +65,7 @@ func (al *AgentLoop) handleFinalAnswer(ctx context.Context, st *iterationState, 
 // noise.
 func (al *AgentLoop) emitRunCostIfConfigured(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent) {
 	acc := runCostAccFromContext(ctx)
-	if acc == nil {
+	if acc == nil || !acc.claim() {
 		return
 	}
 	usage, usd := acc.snapshot()

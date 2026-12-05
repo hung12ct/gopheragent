@@ -30,7 +30,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		// terminal event observe the durable state, not a partial in-memory
 		// snapshot. See handleFinalAnswer for the canonical sequencing.
 		saveErr := al.saveSession(ctx, sessionKey, *msgs)
-		al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(fmt.Errorf("%w: %w", ErrContextCancelled, ctx.Err()), saveErr)))
+		al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(fmt.Errorf("%w: %w", ErrContextCancelled, ctx.Err()), saveErr))
 		return 0, true
 	}
 
@@ -84,11 +84,11 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 			// Mark the iteration span as cancelled so the WithTracer path agrees
 			// with the ErrorEvent stream (which classifies this as cancellation).
 			iterErr = fmt.Errorf("%w: %w", ErrContextCancelled, cause)
-			al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(iterErr, saveErr)))
+			al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(iterErr, saveErr))
 			return 0, true
 		}
 		iterErr = err
-		al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(&LLMFailureError{Cause: err}, saveErr)))
+		al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(&LLMFailureError{Cause: err}, saveErr))
 		return 0, true
 	}
 
@@ -104,7 +104,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 	// effects would happen with nothing on record to answer for them.
 	if iterErr = al.saveSession(ctx, sessionKey, *msgs); iterErr != nil {
 		st.discardSpeculations(ctx)
-		al.emit(ctx, sessionKey, streamChan, errEvent(iterErr))
+		al.emitTerminal(ctx, sessionKey, streamChan, iterErr)
 		return 0, true
 	}
 
@@ -133,7 +133,7 @@ func (al *AgentLoop) recordToolTurn(ctx context.Context, st *iterationState, msg
 		synthesizeMissingToolErrors(ws.toolMsgs, calls, fatalAbortToolReason)
 		*msgs = appendToolResultsInOrder(*msgs, calls, ws.toolMsgs)
 		saveErr := al.saveSession(ctx, st.sessionKey, *msgs)
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(withSaveErr(fmt.Errorf("%w: %w", ErrLoopDetected, ws.fatalErr), saveErr)))
+		al.emitTerminal(ctx, st.sessionKey, st.streamChan, withSaveErr(fmt.Errorf("%w: %w", ErrLoopDetected, ws.fatalErr), saveErr))
 		return true, ws.fatalErr
 	}
 
@@ -143,11 +143,11 @@ func (al *AgentLoop) recordToolTurn(ctx context.Context, st *iterationState, msg
 		// Persist even when ctx was cancelled: the saved turn is what Resume
 		// reads, possibly from another process.
 		saveErr := al.saveSession(ctx, st.sessionKey, *msgs)
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(withSaveErr(fmt.Errorf("%w: %d call(s)", ErrApprovalPending, len(ws.pending)), saveErr)))
+		al.emitTerminal(ctx, st.sessionKey, st.streamChan, withSaveErr(fmt.Errorf("%w: %d call(s)", ErrApprovalPending, len(ws.pending)), saveErr))
 		return true, saveErr
 	}
 	if err := al.saveSession(ctx, st.sessionKey, *msgs); err != nil {
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(err))
+		al.emitTerminal(ctx, st.sessionKey, st.streamChan, err)
 		return true, err
 	}
 	return false, nil
