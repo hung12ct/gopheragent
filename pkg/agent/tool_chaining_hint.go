@@ -35,7 +35,8 @@ func ToolChainingHint() string {
 // Injection is skipped when:
 //   - the loop has DisableToolChainingHint == true, or
 //   - fewer than two tools are registered (no reason to chain), or
-//   - any existing system message already contains toolChainingSentinel.
+//   - any existing system message already contains toolChainingSentinel
+//     in its own text (a folded compaction summary is not scanned).
 func (al *AgentLoop) withToolChainingHint(msgs []history.Message) []history.Message {
 	if al.DisableToolChainingHint {
 		return msgs
@@ -44,7 +45,7 @@ func (al *AgentLoop) withToolChainingHint(msgs []history.Message) []history.Mess
 		return msgs
 	}
 	for _, m := range msgs {
-		if m.Role == "system" && strings.Contains(m.Content, toolChainingSentinel) {
+		if m.Role == "system" && strings.Contains(withoutFoldedSummary(m.Content), toolChainingSentinel) {
 			return msgs
 		}
 	}
