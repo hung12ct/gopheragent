@@ -120,10 +120,20 @@ func TestAnthropic_RejectsPartsOnNonUserRole(t *testing.T) {
 	}
 	for _, role := range []string{"system", "assistant", "tool"} {
 		t.Run(role, func(t *testing.T) {
-			memory := []history.Message{{
+			msg := history.Message{
 				Role:  role,
 				Parts: []history.MediaPart{history.NewImagePartURL("image/png", "https://x/a")},
-			}}
+			}
+			memory := []history.Message{msg}
+			if role == "tool" {
+				// A tool message must answer an open call, or the pairing
+				// repair turns it into user text before the role check.
+				msg.ToolCallID = "c1"
+				memory = []history.Message{
+					{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "c1", Name: "t", Arguments: "{}"}}},
+					msg,
+				}
+			}
 			_, err := p.GenerateStream(context.Background(), memory, nil, make(chan agent.StreamEvent, 1))
 			if !errors.Is(err, agent.ErrUnrenderablePart) {
 				t.Fatalf("GenerateStream error = %v, want ErrUnrenderablePart", err)
