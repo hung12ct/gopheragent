@@ -521,8 +521,16 @@ func inputSchema(s tools.ToolSchema) anthropic.ToolInputSchemaParam {
 	if len(s.Raw) > 0 {
 		return param.Override[anthropic.ToolInputSchemaParam](s.Raw)
 	}
-	return anthropic.ToolInputSchemaParam{
-		Properties: s.Properties,
-		Required:   s.Required,
+	// A nil map boxed in the `any` field would go out as "properties": null,
+	// which is not a valid JSON Schema value. Leaving the field unset is no
+	// better: with Required also empty the whole schema is zero, and the
+	// SDK's omitzero drops the required input_schema key.
+	props := any(s.Properties)
+	if s.Properties == nil {
+		props = noProperties
 	}
+	return anthropic.ToolInputSchemaParam{Properties: props, Required: s.Required}
 }
+
+// noProperties is the read-only "properties": {} sent for parameterless tools.
+var noProperties = map[string]any{}
