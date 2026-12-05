@@ -759,7 +759,13 @@ func (al *AgentLoop) Run(ctx context.Context, sessionKey string, msg history.Mes
 	if msg.Role == "" {
 		msg.Role = "user"
 	}
-	emitThoughts := al.EmitThoughts
+	return al.run(ctx, sessionKey, msg, al.EmitThoughts)
+}
+
+// run is Run with the thought filter passed in rather than read from the
+// shared AgentLoop, so RunIterationMessage can suppress thoughts without
+// writing a field that concurrent runs read.
+func (al *AgentLoop) run(ctx context.Context, sessionKey string, msg history.Message, emitThoughts bool) iter.Seq[StreamEvent] {
 	return func(yield func(StreamEvent) bool) {
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -793,13 +799,9 @@ func (al *AgentLoop) RunIterationMessage(ctx context.Context, sessionKey string,
 	}
 	// Suppress thoughts unconditionally for the blocking shape — callers that
 	// want them should use Run with EmitThoughts=true.
-	prevEmitThoughts := al.EmitThoughts
-	al.EmitThoughts = false
-	defer func() { al.EmitThoughts = prevEmitThoughts }()
-
 	var buf strings.Builder
 	var lastErr error
-	for ev := range al.Run(ctx, sessionKey, msg) {
+	for ev := range al.run(ctx, sessionKey, msg, false) {
 		// Events forwarded from sub-agents (Source != "") are observational only;
 		// they must not be treated as the parent's own final answer or error.
 		if ev.Source != "" {
