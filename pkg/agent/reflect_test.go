@@ -26,6 +26,7 @@ type reflectProvider struct {
 	// asked to review, so a test can prove a rejected round was rolled
 	// back before the next round saw the conversation.
 	critiqued []string
+	usage     TokenUsage // stamped on every call's result
 }
 
 // lastAssistant returns the content of the final assistant message, or ""
@@ -55,7 +56,7 @@ func (p *reflectProvider) GenerateStream(_ context.Context, msgs []history.Messa
 	if text != "" {
 		ch <- Event(ContentEvent{Text: text})
 	}
-	return LLMResult{Content: text}, nil
+	return LLMResult{Content: text, Usage: p.usage}, nil
 }
 
 func TestReflect_DisabledByDefault(t *testing.T) {
@@ -106,6 +107,31 @@ func TestReflect_RevisesFinalAnswer(t *testing.T) {
 	last := hist[len(hist)-1]
 	if last.Role != "assistant" || last.Content != "revised twice" {
 		t.Fatalf("history last msg: %+v", last)
+	}
+}
+
+// Critique rounds are billed like any call: their usage reaches the
+// stream and the run-cost total.
+func TestReflect_RoundUsageIsRecorded(t *testing.T) {
+	p := &reflectProvider{turns: []string{"draft", "r1", "r2"}, usage: TokenUsage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10}}
+	var usageEvents, costTokens int
+	loop := New(history.NewInMemSessionManager("sys"), tools.NewRegistry(), p,
+		WithPriceTable(PriceTable{"m": {InputPerMTokens: 1}}, "m"),
+		WithOnEvent(func(_ context.Context, _ string, ev StreamEvent) {
+			switch c := ev.Payload.(type) {
+			case UsageEvent:
+				usageEvents++
+			case RunCostEvent:
+				costTokens = c.Usage.TotalTokens
+			}
+		}),
+	)
+	loop.Reflect = 2
+	if _, err := loop.RunIteration(context.Background(), "s1", "q"); err != nil {
+		t.Fatalf("RunIteration: %v", err)
+	}
+	if usageEvents != 3 || costTokens != 30 {
+		t.Fatalf("usage events = %d, run cost tokens = %d; want 3 calls (draft + 2 rounds) and 30 tokens", usageEvents, costTokens)
 	}
 }
 

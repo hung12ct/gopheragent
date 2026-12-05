@@ -145,9 +145,9 @@ func (al *AgentLoop) reflectOnce(ctx context.Context, st *iterationState, baseMs
 			if p, ok := ev.Payload.(ContentEvent); ok {
 				buf.WriteString(p.Text)
 			}
-			// Don't forward usage/done from the nested call — the outer loop
-			// owns the "done" lifecycle; nested usage can be confusing when
-			// reported multiple times per iteration.
+			// Don't forward usage/done from the nested call: the outer loop
+			// owns the "done" lifecycle, and the round's usage is recorded
+			// once from its LLMResult, like any other call.
 			if ev.Type == EventTypeUsage || ev.Type == EventTypeDone {
 				continue
 			}
@@ -173,6 +173,7 @@ func (al *AgentLoop) reflectOnce(ctx context.Context, st *iterationState, baseMs
 	res, err := al.LLM.GenerateStream(ctx, critiqueMsgs, st.reqTools, pChan)
 	close(pChan)
 	<-done
+	al.recordUsage(ctx, st, res.Usage)
 
 	if err != nil {
 		return "", fmt.Errorf("agent: reflect round %d: %w", round, err)
