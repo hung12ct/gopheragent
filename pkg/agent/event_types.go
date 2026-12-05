@@ -224,9 +224,12 @@ type UsageEvent struct {
 func (UsageEvent) isEventPayload()            {}
 func (UsageEvent) eventType() StreamEventType { return EventTypeUsage }
 
-// ErrorEvent signals a terminal failure for the current iteration. Err holds
-// the structured error (usable with errors.Is / errors.As); Message is its
-// string form for callers that only need display text.
+// ErrorEvent is terminal: it signals the failure that ends the run, and no
+// further events follow it. Recoverable problems the model is told about
+// (unknown tool, tool error, denied permission) are reported as tool results
+// plus ThoughtEvents instead. Err holds the structured error (usable with
+// errors.Is / errors.As); Message is its string form for callers that only
+// need display text.
 type ErrorEvent struct {
 	Err     error  `json:"-"`
 	Message string `json:"message"`

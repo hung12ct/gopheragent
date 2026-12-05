@@ -191,8 +191,10 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 
 	tool, ok := al.Tools.Get(tCall.Name)
 	if !ok {
+		// Observational, not terminal: the model reads the tool error and
+		// the run carries on, so ErrorEvent (which ends a run) is wrong here.
 		toolErr := &ToolNotFoundError{ToolName: tCall.Name}
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(toolErr))
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Model called unknown tool %q — answering with a tool error.", tCall.Name)}))
 		ws.recordToolMsg(tCall.ID, history.Message{
 			Role:       "tool",
 			Content:    toolErr.Error(),
