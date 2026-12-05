@@ -90,11 +90,7 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 	systemPrompt = stampPromptVersion(sm.PromptVersion, systemPrompt)
 
 	if ok {
-		result := make([]Message, len(session.Messages))
-		copy(result, session.Messages)
-		if len(result) > 0 && result[0].Role == "system" {
-			result[0].Content = systemPrompt
-		}
+		result, _ := withSystemPrompt(session.Messages, systemPrompt)
 		return result, nil
 	}
 
@@ -128,12 +124,7 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 		}
 	}
 
-	if len(stored.Session.Messages) > 0 && stored.Session.Messages[0].Role == "system" {
-		stored.Session.Messages[0].Content = systemPrompt
-	}
-
-	result := make([]Message, len(stored.Session.Messages))
-	copy(result, stored.Session.Messages)
+	result, _ := withSystemPrompt(stored.Session.Messages, systemPrompt)
 
 	sm.mu.Lock()
 	sm.sessions[sessionKey] = &stored.Session

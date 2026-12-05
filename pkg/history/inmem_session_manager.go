@@ -144,12 +144,8 @@ func (m *InMemSessionManager) History(_ context.Context, sessionKey string) ([]M
 	systemPrompt = stampPromptVersion(m.PromptVersion, systemPrompt)
 
 	if history, ok := m.sessions[sessionKey]; ok {
-		// Copy FIRST, then mutate the copy — never write to the shared backing array under RLock
-		result := make([]Message, len(history))
-		copy(result, history)
-		if len(result) > 0 && result[0].Role == "system" {
-			result[0].Content = systemPrompt
-		}
+		// withSystemPrompt copies first — never write to the shared backing array under RLock
+		result, _ := withSystemPrompt(history, systemPrompt)
 		return result, nil
 	}
 
