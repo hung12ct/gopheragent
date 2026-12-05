@@ -12,6 +12,7 @@ import (
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/tools"
+	"github.com/hung12ct/gopheragent/pkg/tools/toolsfake"
 	"google.golang.org/genai"
 )
 
@@ -51,6 +52,12 @@ type geminiPart struct {
 }
 
 type geminiRequest struct {
+	ToolConfig *struct {
+		FunctionCallingConfig struct {
+			Mode string `json:"mode"`
+		} `json:"functionCallingConfig"`
+	} `json:"toolConfig"`
+	Tools             []json.RawMessage `json:"tools"`
 	SystemInstruction struct {
 		Parts []geminiPart `json:"parts"`
 	} `json:"systemInstruction"`
@@ -103,5 +110,22 @@ func TestGenerateStream_ParallelResultsShareOneTurn(t *testing.T) {
 	last := req.Contents[2]
 	if last.Role != "user" || len(last.Parts) != 2 || last.Parts[0].FunctionResponse == nil || last.Parts[1].FunctionResponse == nil {
 		t.Fatalf("results turn = %+v, want both function responses in one user turn", last)
+	}
+}
+
+// WithNoToolCalls forbids calls with function-calling mode NONE while the
+// tools stay declared, so the cached prefix is unchanged. Verified against
+// the live API: after a round of function responses the model answers in
+// text under NONE.
+func TestGenerateStream_NoToolCalls(t *testing.T) {
+	reg := tools.NewRegistry()
+	reg.Register(toolsfake.NewTool("lookup"))
+	msgs := []history.Message{{Role: "user", Content: "hi"}}
+	req := captureRequest(t, agent.WithNoToolCalls(context.Background()), msgs, reg)
+	if req.ToolConfig == nil || req.ToolConfig.FunctionCallingConfig.Mode != "NONE" || len(req.Tools) != 1 {
+		t.Fatalf("toolConfig = %+v with %d tools, want mode NONE with the tool still declared", req.ToolConfig, len(req.Tools))
+	}
+	if req := captureRequest(t, context.Background(), msgs, reg); req.ToolConfig != nil {
+		t.Fatalf("toolConfig = %+v on a normal call, want it unset", req.ToolConfig)
 	}
 }

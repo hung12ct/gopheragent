@@ -1175,10 +1175,7 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 		}
 		totalToolCalls += scheduled
 		if al.MaxToolCallsPerRun > 0 && totalToolCalls >= al.MaxToolCallsPerRun {
-			saveErr := al.saveSession(ctx, sessionKey, msgs)
-			al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxToolCallsPerRun, al.MaxToolCallsPerRun, totalToolCalls))
-			capErr := fmt.Errorf("%w: %d/%d", ErrMaxToolCallsPerRun, totalToolCalls, al.MaxToolCallsPerRun)
-			al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(capErr, saveErr))
+			al.closeAtToolCap(ctx, sessionKey, streamChan, &msgs, iteration+1, loopTracker, totalToolCalls)
 			return
 		}
 	}
@@ -1187,6 +1184,33 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 	al.emit(ctx, sessionKey, streamChan, Event(MaxItersReachedEvent{Limit: al.MaxIters}))
 	al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxIters, al.MaxIters, al.MaxIters))
 	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(ErrMaxIterations, saveErr))
+}
+
+// closeAtToolCap ends a run whose MaxToolCallsPerRun is spent, after the
+// LimitExhaustedEvent that says why. While an iteration is left it makes
+// one closing call with tool calls forbidden (WithNoToolCalls; the tools
+// stay declared so the request prefix and its cache hold) and a transient
+// note to answer from the results, so the run ends with an answer rather
+// than an error over work that succeeded. A closing reply that is empty or
+// still calls tools stores nothing and ends with ErrMaxToolCallsPerRun, as
+// does a cap spent on the last iteration.
+func (al *AgentLoop) closeAtToolCap(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector, used int) {
+	al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxToolCallsPerRun, al.MaxToolCallsPerRun, used))
+	if iteration < al.MaxIters {
+		al.runIteration(ctx, sessionKey, streamChan, msgs, iteration, tracker, toolCallBudget{runCap: al.MaxToolCallsPerRun, closing: true})
+		return
+	}
+	saveErr := al.saveSession(ctx, sessionKey, *msgs)
+	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(toolCapErr(used, al.MaxToolCallsPerRun), saveErr))
+}
+
+// endWithoutClosingAnswer ends a run whose closing call (see closeAtToolCap)
+// gave no usable answer: the reply is not stored, and the run ends on
+// ErrMaxToolCallsPerRun. Returns the error it emitted.
+func (al *AgentLoop) endWithoutClosingAnswer(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs []history.Message, runCap int) error {
+	err := withSaveErr(toolCapErr(runCap, runCap), al.saveSession(ctx, sessionKey, msgs))
+	al.emitTerminal(ctx, sessionKey, streamChan, err)
+	return err
 }
 
 // limitExhaustedEvent constructs a typed LimitExhaustedEvent stream frame.

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 )
@@ -145,6 +146,20 @@ type toolCallBudget struct {
 	limit int
 	// runCap is MaxToolCallsPerRun when that cap sets limit, else 0.
 	runCap int
+	// closing marks the call made after MaxToolCallsPerRun is spent: tool
+	// calls are forbidden and the request carries toolCapClosingNote.
+	closing bool
+}
+
+// toolCapClosingNote is the transient instruction of the closing call made
+// once MaxToolCallsPerRun is spent. Never persisted.
+const toolCapClosingNote = "[tool-cap] The tool-call limit for this run is reached and tools can no longer be called. " +
+	"Answer the user now from the results above, and say plainly what is left unfinished."
+
+// toolCapErr is the terminal error of a run that spent MaxToolCallsPerRun
+// without a closing answer.
+func toolCapErr(used, limit int) error {
+	return fmt.Errorf("%w: %d/%d", ErrMaxToolCallsPerRun, used, limit)
 }
 
 // toolCallBudgetFor returns the budget of an iteration that starts after
@@ -157,6 +172,16 @@ func (al *AgentLoop) toolCallBudgetFor(used int) toolCallBudget {
 		}
 	}
 	return b
+}
+
+// withClosingNote appends toolCapClosingNote to a closing call's request.
+// The note is transient: msgs is clipped so the append never reaches
+// stored history.
+func (b toolCallBudget) withClosingNote(msgs []history.Message) []history.Message {
+	if !b.closing {
+		return msgs
+	}
+	return append(slices.Clip(msgs), history.Message{Role: "system", Content: toolCapClosingNote})
 }
 
 // allows reports whether a call at index idx of the response fits.

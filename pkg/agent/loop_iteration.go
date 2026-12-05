@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -47,6 +48,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 	// shrink the on-disk history forever.
 	msgsForLLM := al.enforceTokenBudget(ctx, sessionKey, streamChan, iteration, *msgs)
 	al.emitSoftLandingNudge(ctx, sessionKey, streamChan, iteration)
+	msgsForLLM = budget.withClosingNote(msgsForLLM)
 
 	specMap := newSpeculativeMap()
 	var specMu sync.Mutex
@@ -73,6 +75,10 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 	}
 	if err != nil {
 		iterErr = al.endOnLLMError(ctx, sessionKey, streamChan, *msgs, err)
+		return 0, true
+	}
+	if budget.closing && (len(result.ToolCalls) > 0 || strings.TrimSpace(finalContent) == "") {
+		iterErr = al.endWithoutClosingAnswer(ctx, sessionKey, streamChan, *msgs, budget.runCap)
 		return 0, true
 	}
 

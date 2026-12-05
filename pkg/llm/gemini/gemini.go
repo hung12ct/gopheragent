@@ -116,6 +116,10 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 				FunctionDeclarations: funcDecls,
 			})
 			config.Tools = geminiTools
+			if agent.NoToolCallsFromContext(ctx) {
+				// Tools stay declared so the cached prefix holds.
+				config.ToolConfig = &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone}}
+			}
 		}
 	}
 

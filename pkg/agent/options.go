@@ -299,8 +299,11 @@ func WithMaxParallelToolCalls(n int) Option {
 
 // WithMaxToolCallsPerRun caps cumulative tool calls across all
 // iterations of a single Run. 0 (default) means unlimited. No call runs
-// past the cap; once it is reached the loop saves history and emits
-// LimitExhaustedEvent plus ErrMaxToolCallsPerRun.
+// past the cap. Once it is reached the loop emits LimitExhaustedEvent and,
+// while an iteration is left, makes one closing LLM call with tool calls
+// forbidden so the run ends with an answer from the results it has. A
+// closing reply that is empty or still calls tools, or a cap reached on
+// the last iteration, ends the run with ErrMaxToolCallsPerRun.
 func WithMaxToolCallsPerRun(n int) Option {
 	return func(al *AgentLoop) { al.MaxToolCallsPerRun = n }
 }

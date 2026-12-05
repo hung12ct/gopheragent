@@ -118,7 +118,10 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 
 	llmCtx := ctx
 	if al.ThinkingBudget > 0 {
-		llmCtx = WithThinkingBudget(ctx, al.ThinkingBudget)
+		llmCtx = WithThinkingBudget(llmCtx, al.ThinkingBudget)
+	}
+	if st.budget.closing {
+		llmCtx = WithNoToolCalls(llmCtx)
 	}
 	res, err := al.LLM.GenerateStream(llmCtx, msgsForLLM, toolsForCall, pChan)
 	close(pChan)

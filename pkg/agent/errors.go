@@ -12,10 +12,11 @@ var (
 	// ErrMaxIterations is returned when the loop exhausts MaxIters without a final answer.
 	ErrMaxIterations = errors.New("agent: reached maximum iterations without final answer")
 
-	// ErrMaxToolCallsPerRun is returned when the cumulative number of
-	// tool calls executed across iterations of a single Run exceeds
-	// AgentLoop.MaxToolCallsPerRun. Distinct from MaxToolCallsPerTurn,
-	// which only caps the wave size within one iteration.
+	// ErrMaxToolCallsPerRun is returned when a Run spends
+	// AgentLoop.MaxToolCallsPerRun and the closing call made without tools
+	// gives no answer (or no iteration is left for it). Distinct from
+	// MaxToolCallsPerTurn, which only caps the wave size within one
+	// iteration.
 	ErrMaxToolCallsPerRun = errors.New("agent: cumulative tool-call cap exceeded")
 
 	// ErrInvalidInput is returned when Run is given a message it cannot

@@ -178,6 +178,11 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	}
 	if len(sdkTools) > 0 {
 		params.Tools = sdkTools
+		if agent.NoToolCallsFromContext(ctx) {
+			// Tools stay declared so the cached prefix holds.
+			none := anthropic.NewToolChoiceNoneParam()
+			params.ToolChoice = anthropic.ToolChoiceUnionParam{OfNone: &none}
+		}
 	}
 	if so := agent.StructuredOutputFromContext(ctx); so != nil && len(so.Schema) > 0 {
 		params.OutputConfig.Format = anthropic.JSONOutputFormatParam{Schema: structuredSchema(so.Schema)}

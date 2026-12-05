@@ -223,6 +223,9 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 			IncludeUsage: true,
 		},
 	}
+	if len(openaiTools) > 0 && agent.NoToolCallsFromContext(ctx) {
+		req.ToolChoice = "none" // tools stay declared so the cached prefix holds
+	}
 	p.applySampling(&req)
 	req.ReasoningEffort = p.reasoningEffort(ctx)
 	// A failed status response's Retry-After lands in slot and is exposed
