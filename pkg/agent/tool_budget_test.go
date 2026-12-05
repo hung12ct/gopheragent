@@ -139,9 +139,10 @@ func TestMaxToolCallsPerTurn_ExactMatch(t *testing.T) {
 	}
 }
 
-func TestMaxToolCallsPerSession_AbortsAcrossIterations(t *testing.T) {
-	// Three iterations, two tool calls each. Cap is 3 — execution must
-	// abort after iteration 2 (cumulative=4 ≥ 3) before iteration 3 runs.
+func TestMaxToolCallsPerRun_NeverRunsPastTheCap(t *testing.T) {
+	// Three iterations, two tool calls each. Cap is 3: iteration 2 may run
+	// only the one call the cap has left, its sibling is answered as
+	// dropped, and the run ends before iteration 3.
 	ct := &countingTool{name: "counter"}
 	provider := &scriptProvider{turns: []LLMResult{
 		{ToolCalls: fanoutCalls(2)},
@@ -149,22 +150,25 @@ func TestMaxToolCallsPerSession_AbortsAcrossIterations(t *testing.T) {
 		{ToolCalls: fanoutCalls(2)}, // should never run
 		{Content: "final"},
 	}}
-	loop, _ := setup(provider, ct)
-	loop.MaxToolCallsPerSession = 3
+	loop, sm := setup(provider, ct)
+	loop.MaxToolCallsPerRun = 3
 
 	_, err := loop.RunIteration(context.Background(), "s1", "go")
-	if err == nil {
-		t.Fatalf("expected ErrMaxToolCallsPerSession, got nil")
+	if !errors.Is(err, ErrMaxToolCallsPerRun) {
+		t.Fatalf("expected ErrMaxToolCallsPerRun, got %v", err)
 	}
-	if !errors.Is(err, ErrMaxToolCallsPerSession) {
-		t.Fatalf("expected ErrMaxToolCallsPerSession, got %v", err)
+	if n := ct.calls.Load(); n != 3 {
+		t.Fatalf("expected exactly 3 executions (the cap), got %d", n)
 	}
-	if n := ct.calls.Load(); n != 4 {
-		t.Fatalf("expected 4 executions before abort, got %d", n)
+	msgs, _ := sm.History(context.Background(), "s1")
+	assertToolCallsBalanced(t, msgs)
+	last := msgs[len(msgs)-1]
+	if !last.IsError || !strings.Contains(last.Content, "per-run") {
+		t.Fatalf("the call over the cap must be answered as dropped by the run budget, got %+v", last)
 	}
 }
 
-func TestMaxToolCallsPerSession_ZeroIsUnlimited(t *testing.T) {
+func TestMaxToolCallsPerRun_ZeroIsUnlimited(t *testing.T) {
 	ct := &countingTool{name: "counter"}
 	provider := &scriptProvider{turns: []LLMResult{
 		{ToolCalls: fanoutCalls(2)},
@@ -173,7 +177,7 @@ func TestMaxToolCallsPerSession_ZeroIsUnlimited(t *testing.T) {
 		{Content: "final"},
 	}}
 	loop, _ := setup(provider, ct)
-	// MaxToolCallsPerSession default 0 = unlimited
+	// MaxToolCallsPerRun default 0 = unlimited
 
 	if _, err := loop.RunIteration(context.Background(), "s1", "go"); err != nil {
 		t.Fatalf("unexpected error: %v", err)

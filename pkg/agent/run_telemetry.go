@@ -109,7 +109,7 @@ func classifyRunError(err error) string {
 		return semconv.RunOutcomeCancelled
 	case errors.Is(err, ErrMaxIterations):
 		return semconv.RunOutcomeMaxIterations
-	case errors.Is(err, ErrMaxToolCallsPerSession):
+	case errors.Is(err, ErrMaxToolCallsPerRun):
 		return semconv.RunOutcomeToolCallCap
 	case errors.Is(err, ErrLoopDetected):
 		return semconv.RunOutcomeLoopDetected

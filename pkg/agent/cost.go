@@ -143,7 +143,7 @@ func runCostAccFromContext(ctx context.Context) *runCostAcc {
 //
 // Every Run entry point that drives iterateMessages (runLogicLoop,
 // continueLogicLoop) must call this so MaxIters /
-// MaxToolCallsPerSession / fatal-error terminal paths all emit the
+// MaxToolCallsPerRun / fatal-error terminal paths all emit the
 // cost rollup, not just the final-answer success path.
 func (al *AgentLoop) installRunCostAccumulator(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent) (context.Context, func()) {
 	ctx = withRunCostAcc(ctx, &runCostAcc{pt: al.PriceTable, model: al.PriceModel})

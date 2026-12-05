@@ -17,6 +17,7 @@ func speculatedCount(t *testing.T, loop *AgentLoop, n int) int {
 		streamChan: make(chan StreamEvent, n),
 		specMap:    newSpeculativeMap(),
 		specMu:     &sync.Mutex{},
+		budget:     loop.toolCallBudgetFor(0),
 	}
 	d := newStreamDrainer(loop, st, ctx)
 	for i := range n {

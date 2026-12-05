@@ -138,18 +138,52 @@ func (al *AgentLoop) emitSoftLandingNudge(ctx context.Context, sessionKey string
 	al.emit(ctx, sessionKey, streamChan, Event(ThoughtEvent{Message: "System: Nudging Agent for a soft landing before MaxIters limit is reached."}))
 }
 
+// toolCallBudget is how many tool calls one iteration may run: the smaller
+// of MaxToolCallsPerTurn and what MaxToolCallsPerRun has left. The zero
+// value is unlimited.
+type toolCallBudget struct {
+	limit int
+	// runCap is MaxToolCallsPerRun when that cap sets limit, else 0.
+	runCap int
+}
+
+// toolCallBudgetFor returns the budget of an iteration that starts after
+// used tool calls have run this Run.
+func (al *AgentLoop) toolCallBudgetFor(used int) toolCallBudget {
+	b := toolCallBudget{limit: al.MaxToolCallsPerTurn}
+	if al.MaxToolCallsPerRun > 0 {
+		if left := max(al.MaxToolCallsPerRun-used, 0); b.limit <= 0 || left <= b.limit {
+			b = toolCallBudget{limit: left, runCap: al.MaxToolCallsPerRun}
+		}
+	}
+	return b
+}
+
+// allows reports whether a call at index idx of the response fits.
+func (b toolCallBudget) allows(idx int) bool {
+	return (b.limit <= 0 && b.runCap == 0) || idx < b.limit
+}
+
+// dropReason is the tool result recorded for a call over the budget.
+func (b toolCallBudget) dropReason() string {
+	if b.runCap > 0 {
+		return fmt.Sprintf("tools: not executed — the per-run tool-call budget (max=%d) is spent; answer from the results you have.", b.runCap)
+	}
+	return fmt.Sprintf("tools: dropped by per-turn tool-call budget (max=%d); retry fewer calls next turn.", b.limit)
+}
+
 // applyToolCallBudget splits the LLM's tool-call list into the slice
-// that will execute and the slice dropped by the per-turn cap. Emits a
-// thought event when truncation happens. When MaxToolCallsPerTurn is 0,
-// scheduled is the full list and dropped is nil.
-func (al *AgentLoop) applyToolCallBudget(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, calls []PendingToolCall) (scheduled, dropped []PendingToolCall) {
-	if al.MaxToolCallsPerTurn <= 0 || len(calls) <= al.MaxToolCallsPerTurn {
+// that will execute and the slice dropped by st's budget, so no call runs
+// past either cap. Emits a thought event when truncation happens. With an
+// unlimited budget, scheduled is the full list and dropped is nil.
+func (al *AgentLoop) applyToolCallBudget(ctx context.Context, st *iterationState, calls []PendingToolCall) (scheduled, dropped []PendingToolCall) {
+	if st.budget.allows(len(calls) - 1) {
 		return calls, nil
 	}
-	dropped = calls[al.MaxToolCallsPerTurn:]
-	scheduled = calls[:al.MaxToolCallsPerTurn]
-	al.emit(ctx, sessionKey, streamChan, Event(ThoughtEvent{
-		Message: fmt.Sprintf("Tool-call budget exceeded: executing first %d of %d; dropping %d.", al.MaxToolCallsPerTurn, len(calls), len(dropped)),
+	n := st.budget.limit
+	dropped, scheduled = calls[n:], calls[:n]
+	al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
+		Message: fmt.Sprintf("Tool-call budget exceeded: executing first %d of %d; dropping %d.", n, len(calls), len(dropped)),
 	}))
 	return scheduled, dropped
 }

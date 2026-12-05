@@ -19,8 +19,9 @@ type streamDrainer struct {
 	buf     strings.Builder
 	emitted bool
 
-	// ready counts tool_call_ready events, in call order, so calls past
-	// MaxToolCallsPerTurn (which applyToolCallBudget drops) never start.
+	// ready counts tool_call_ready events, in call order, so calls past the
+	// iteration's tool-call budget (which applyToolCallBudget drops) never
+	// start.
 	ready int
 	// specSlots bounds concurrent speculations by MaxParallelToolCalls;
 	// nil when uncapped. Allocated on the first speculation only.
@@ -78,8 +79,8 @@ func (d *streamDrainer) maybeSpeculate(ev StreamEvent) {
 	}
 	idx := d.ready
 	d.ready++
-	if limit := d.al.MaxToolCallsPerTurn; limit > 0 && idx >= limit {
-		// Past the per-turn cap: the call will be dropped, so running it
+	if !d.st.budget.allows(idx) {
+		// Past the tool-call budget: the call will be dropped, so running it
 		// would leave side effects for a result nobody reads.
 		return
 	}

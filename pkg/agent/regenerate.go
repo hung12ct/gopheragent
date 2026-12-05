@@ -19,7 +19,8 @@ import (
 // SaveHistory before the loop starts so a crash mid-replay never leaves a
 // hybrid history. BeforeHooks fire with the recovered user message's
 // Content, matching the RunIteration contract. Per-session counters
-// (BudgetTracker, MaxToolCallsPerSession) are NOT rewound automatically.
+// (BudgetTracker) are NOT rewound automatically; MaxToolCallsPerRun counts
+// per Run, so the replay starts from zero.
 //
 // Usage:
 //
@@ -77,7 +78,7 @@ func (al *AgentLoop) regenerateLogicLoop(ctx context.Context, sessionKey string,
 
 // Continue resumes the agent loop on sessionKey's current persisted history
 // without appending a new user message. Use it when the previous run hit
-// MaxIters / MaxToolCallsPerSession / a HITL timeout / a user-issued Stop
+// MaxIters / MaxToolCallsPerRun / a HITL timeout / a user-issued Stop
 // and the user wants the agent to keep going from where it left off.
 //
 // Returns ErrNothingToContinue when the session's last persisted message is

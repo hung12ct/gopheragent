@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"fmt"
 	"sync"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -20,6 +19,7 @@ type iterationState struct {
 	specMap    map[string]*speculativeExec
 	specMu     *sync.Mutex
 	tracker    *loopDetector
+	budget     toolCallBudget
 
 	// permVerdicts caches the permission verdict taken when a call was
 	// considered for speculation, keyed by call ID, so the wave executor
@@ -215,16 +215,16 @@ func appendToolResultsInOrder(msgs []history.Message, calls []PendingToolCall, t
 	return msgs
 }
 
-// synthesizeDroppedToolErrors writes a tool-error message for each
-// dropped tool call so the drain loop emits them in their original
+// synthesizeDroppedToolErrors writes a tool-error message carrying reason
+// for each dropped tool call so the drain loop emits them in their original
 // position and the model reads a clear reason next turn. Caller writes
 // directly into the per-wave map; no lock is needed because every wave
 // goroutine has returned by the time this runs.
-func synthesizeDroppedToolErrors(toolMsgs map[string]history.Message, dropped []PendingToolCall, max int) {
+func synthesizeDroppedToolErrors(toolMsgs map[string]history.Message, dropped []PendingToolCall, reason string) {
 	for _, tc := range dropped {
 		toolMsgs[tc.ID] = history.Message{
 			Role:       "tool",
-			Content:    fmt.Sprintf("tools: dropped by per-turn tool-call budget (max=%d); retry fewer calls next turn.", max),
+			Content:    reason,
 			ToolCallID: tc.ID,
 			IsError:    true,
 		}

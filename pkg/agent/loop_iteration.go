@@ -9,10 +9,10 @@ import (
 	"github.com/hung12ct/gopheragent/pkg/history"
 )
 
-// runIteration executes one iteration of the agent loop. Returns
-// scheduledToolCalls (the number of tool calls actually dispatched to
-// wave execution this iteration — used by the caller to enforce
-// MaxToolCallsPerSession) and done=true when the loop must terminate
+// runIteration executes one iteration of the agent loop, running at most
+// budget's tool calls. Returns scheduledToolCalls (the number of tool calls
+// actually dispatched to wave execution this iteration — used by the caller
+// to enforce MaxToolCallsPerRun) and done=true when the loop must terminate
 // (final answer reached, fatal error encountered, or ctx cancelled).
 // Mutates *msgs in place — caller observes the new slice header on return.
 //
@@ -24,7 +24,7 @@ import (
 //  5. tool-call budget split + assistant msg append
 //  6. tool-wave execution
 //  7. fatal-error gate / dropped-call synthesis / tool-result drain
-func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector) (int, bool) {
+func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector, budget toolCallBudget) (int, bool) {
 	if ctx.Err() != nil {
 		// Persist before signaling so adopters that read history on the
 		// terminal event observe the durable state, not a partial in-memory
@@ -57,6 +57,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		specMap:    specMap,
 		specMu:     &specMu,
 		tracker:    tracker,
+		budget:     budget,
 	}
 	// Catch-all: no speculation outlives the iteration. The terminal paths
 	// below discard explicitly before emitting, so a finished speculation's
@@ -91,7 +92,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		return 0, true
 	}
 
-	scheduled, droppedCalls := al.applyToolCallBudget(ctx, sessionKey, streamChan, result.ToolCalls)
+	scheduled, droppedCalls := al.applyToolCallBudget(ctx, st, result.ToolCalls)
 
 	if len(result.ToolCalls) == 0 {
 		al.handleFinalAnswer(ctx, st, *msgs, finalContent)
@@ -136,7 +137,7 @@ func (al *AgentLoop) recordToolTurn(ctx context.Context, st *iterationState, msg
 		return true, ws.fatalErr
 	}
 
-	synthesizeDroppedToolErrors(ws.toolMsgs, dropped, al.MaxToolCallsPerTurn)
+	synthesizeDroppedToolErrors(ws.toolMsgs, dropped, st.budget.dropReason())
 	*msgs = appendToolResultsInOrder(*msgs, calls, ws.toolMsgs)
 	if len(ws.pending) > 0 {
 		// Persist even when ctx was cancelled: the saved turn is what Resume

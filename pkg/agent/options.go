@@ -296,11 +296,12 @@ func WithMaxParallelToolCalls(n int) Option {
 	return func(al *AgentLoop) { al.MaxParallelToolCalls = n }
 }
 
-// WithMaxToolCallsPerSession caps cumulative tool calls across all
-// iterations of a single Run. 0 (default) means unlimited. When the cap
-// trips, the loop emits LimitExhaustedEvent and saves history.
-func WithMaxToolCallsPerSession(n int) Option {
-	return func(al *AgentLoop) { al.MaxToolCallsPerSession = n }
+// WithMaxToolCallsPerRun caps cumulative tool calls across all
+// iterations of a single Run. 0 (default) means unlimited. No call runs
+// past the cap; once it is reached the loop saves history and emits
+// LimitExhaustedEvent plus ErrMaxToolCallsPerRun.
+func WithMaxToolCallsPerRun(n int) Option {
+	return func(al *AgentLoop) { al.MaxToolCallsPerRun = n }
 }
 
 // WithRequestInvariant enables a per-call check at the LLM boundary that

@@ -100,8 +100,8 @@ type LimitKind string
 const (
 	// LimitKindMaxIters: AgentLoop.MaxIters reached without a final answer.
 	LimitKindMaxIters LimitKind = "max_iters"
-	// LimitKindMaxToolCallsPerSession: cumulative tool-call cap exceeded.
-	LimitKindMaxToolCallsPerSession LimitKind = "max_tool_calls_per_session"
+	// LimitKindMaxToolCallsPerRun: cumulative tool-call cap exceeded.
+	LimitKindMaxToolCallsPerRun LimitKind = "max_tool_calls_per_run"
 	// LimitKindProviderMaxTokens: the LLM provider truncated the response
 	// because its per-call MaxTokens cap fired.
 	LimitKindProviderMaxTokens LimitKind = "provider_max_tokens"

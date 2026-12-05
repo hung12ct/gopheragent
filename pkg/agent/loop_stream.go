@@ -471,15 +471,17 @@ type AgentLoop struct {
 	// subprocesses, provider rate limits) when a model emits a wide fan-out.
 	MaxParallelToolCalls int
 
-	// MaxToolCallsPerSession caps the cumulative number of tool calls
-	// scheduled across all iterations of a single Run. 0 (default) means
-	// unlimited. Distinct from MaxToolCallsPerTurn, which only bounds the
-	// wave size within one iteration — anti-loop catches identical-arg
-	// loops, but identical-tool-different-args could otherwise run
-	// unchecked across many ReAct iterations. When the cap is crossed,
-	// the loop emits an error event carrying ErrMaxToolCallsPerSession
-	// and saves the session before returning.
-	MaxToolCallsPerSession int
+	// MaxToolCallsPerRun caps the cumulative number of tool calls
+	// scheduled across all iterations of a single Run (every Run, including
+	// each chat message, starts from zero). 0 (default) means unlimited.
+	// Distinct from MaxToolCallsPerTurn, which only bounds the wave size
+	// within one iteration — anti-loop catches identical-arg loops, but
+	// identical-tool-different-args could otherwise run unchecked across
+	// many ReAct iterations. No call runs past the cap: an iteration runs
+	// only what the cap has left and answers the rest as not executed.
+	// Once the cap is reached the loop saves the session and emits
+	// LimitExhaustedEvent plus an error carrying ErrMaxToolCallsPerRun.
+	MaxToolCallsPerRun int
 
 	// RequestInvariant, when set, receives a description of any broken
 	// request-path invariant: the pipeline writing through to stored
@@ -954,7 +956,7 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg his
 	// Per-Run cost accumulator: stashed on ctx so callLLM can bump it
 	// from any iteration without threading new params. The deferred
 	// emitCost fires on every terminal exit (final answer, MaxIters,
-	// MaxToolCallsPerSession, fatal LLM error) instead of only on the
+	// MaxToolCallsPerRun, fatal LLM error) instead of only on the
 	// final-answer success path. Installed unconditionally so a
 	// provider that prices its own calls is recorded without a table.
 	var emitCost func()
@@ -1126,15 +1128,15 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 	loopTracker := loopDetectorFromHistory(msgs)
 	totalToolCalls := 0
 	for iteration := 0; iteration < al.MaxIters; iteration++ {
-		scheduled, done := al.runIteration(ctx, sessionKey, streamChan, &msgs, iteration, loopTracker)
+		scheduled, done := al.runIteration(ctx, sessionKey, streamChan, &msgs, iteration, loopTracker, al.toolCallBudgetFor(totalToolCalls))
 		if done {
 			return
 		}
 		totalToolCalls += scheduled
-		if al.MaxToolCallsPerSession > 0 && totalToolCalls >= al.MaxToolCallsPerSession {
+		if al.MaxToolCallsPerRun > 0 && totalToolCalls >= al.MaxToolCallsPerRun {
 			saveErr := al.saveSession(ctx, sessionKey, msgs)
-			al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxToolCallsPerSession, al.MaxToolCallsPerSession, totalToolCalls))
-			capErr := fmt.Errorf("%w: %d/%d", ErrMaxToolCallsPerSession, totalToolCalls, al.MaxToolCallsPerSession)
+			al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxToolCallsPerRun, al.MaxToolCallsPerRun, totalToolCalls))
+			capErr := fmt.Errorf("%w: %d/%d", ErrMaxToolCallsPerRun, totalToolCalls, al.MaxToolCallsPerRun)
 			al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(capErr, saveErr)))
 			return
 		}
