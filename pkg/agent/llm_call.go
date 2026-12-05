@@ -160,15 +160,23 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 	if content == "" {
 		content = res.Content
 	}
-	// A gateway can bill a call it reports no token counts for, so cost
-	// alone is enough to make the usage worth recording.
-	if err == nil && (res.Usage.TotalTokens > 0 || res.Usage.CostUSD > 0) {
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(UsageEvent{Usage: res.Usage}))
-		if acc := runCostAccFromContext(ctx); acc != nil {
-			acc.add(res.Usage)
-		}
-	}
+	al.recordUsage(ctx, st, res.Usage)
 	return content, res, drainer.contentEmitted(), err
+}
+
+// recordUsage emits a UsageEvent and feeds the run-cost accumulator for one
+// provider call. It runs whether or not the call failed: a call cut short
+// by truncation or a mid-stream error was still billed for what it
+// produced. A gateway can bill a call it reports no token counts for, so
+// cost alone is enough to make the usage worth recording.
+func (al *AgentLoop) recordUsage(ctx context.Context, st *iterationState, u TokenUsage) {
+	if u.TotalTokens <= 0 && u.CostUSD <= 0 {
+		return
+	}
+	al.emit(ctx, st.sessionKey, st.streamChan, Event(UsageEvent{Usage: u}))
+	if acc := runCostAccFromContext(ctx); acc != nil {
+		acc.add(u)
+	}
 }
 
 // selectToolsForCall picks the tool registry presented to the LLM for
