@@ -130,10 +130,14 @@ func (al *AgentLoop) recordToolTurn(ctx context.Context, st *iterationState, msg
 		// results that completed before the abort (real work, and the looping
 		// call's own result is what the detector tripped on) and account for
 		// the rest, so the saved history needs no downstream repair.
-		synthesizeMissingToolErrors(ws.toolMsgs, calls, fatalAbortToolReason)
+		reason := fatalAbortToolReason
+		if errors.Is(ws.fatalErr, ErrSaveHistory) {
+			reason = saveAbortToolReason
+		}
+		synthesizeMissingToolErrors(ws.toolMsgs, calls, reason)
 		*msgs = appendToolResultsInOrder(*msgs, calls, ws.toolMsgs)
 		saveErr := al.saveSession(ctx, st.sessionKey, *msgs)
-		al.emitTerminal(ctx, st.sessionKey, st.streamChan, withSaveErr(fmt.Errorf("%w: %w", ErrLoopDetected, ws.fatalErr), saveErr))
+		al.emitTerminal(ctx, st.sessionKey, st.streamChan, withSaveErr(ws.fatalErr, saveErr))
 		return true, ws.fatalErr
 	}
 

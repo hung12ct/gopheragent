@@ -67,3 +67,26 @@ func TestSaveFailure_FinalAnswerIsNotDone(t *testing.T) {
 		t.Fatalf("err = %v, want ErrSaveHistory", gotErr)
 	}
 }
+
+// A failed checkpoint between dependent waves ends the turn before the
+// next wave runs: that wave's side effects would have nothing on record.
+func TestSaveFailure_CheckpointStopsNextWave(t *testing.T) {
+	second := &countingTool{name: "counter"}
+	provider := &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{
+			{ID: "c1", Name: "echo", ArgsJSON: `{"q":"a"}`},
+			{ID: "c2", Name: "counter", ArgsJSON: `{"prev":"<output_of:c1>"}`},
+		}},
+		{Content: "final"},
+	}}
+	loop, sm := setup(provider, &echoTool{name: "echo"}, second)
+	loop.Sessions = &failingSaves{InMemSessionManager: sm, okSaves: 2} // user msg + tool-call msg
+
+	_, err := loop.RunIteration(context.Background(), "s1", "go")
+	if !errors.Is(err, ErrSaveHistory) {
+		t.Fatalf("err = %v, want ErrSaveHistory", err)
+	}
+	if n := second.calls.Load(); n != 0 {
+		t.Fatalf("second wave ran %d time(s) after its checkpoint failed", n)
+	}
+}

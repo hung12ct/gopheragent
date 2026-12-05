@@ -91,8 +91,9 @@ type waveState struct {
 	base  []history.Message
 	calls []PendingToolCall
 
-	// fatalErr is the anti-loop kill, set by detectLoops between waves on
-	// the loop goroutine; it ends the wave loop.
+	// fatalErr ends the wave loop and the run: an anti-loop kill
+	// (ErrLoopDetected) or a failed checkpoint save (ErrSaveHistory). Set
+	// between waves on the loop goroutine; it is the terminal error as is.
 	fatalErr error
 
 	// pending holds calls whose approval was deferred (DeferApprovals); they
@@ -236,6 +237,10 @@ func synthesizeDroppedToolErrors(toolMsgs map[string]history.Message, dropped []
 // model the call never ran, so a resumed session does not read the gap as
 // a silent success.
 const fatalAbortToolReason = "tools: not executed — the turn was aborted mid-wave after a repeated-call loop was detected; do not repeat the same call."
+
+// saveAbortToolReason answers the calls a failed checkpoint save kept
+// from running.
+const saveAbortToolReason = "tools: not executed — the turn ended early because the session could not be saved."
 
 // synthesizeMissingToolErrors fills every call in calls that has no
 // recorded result with a tool-error message naming reason, leaving

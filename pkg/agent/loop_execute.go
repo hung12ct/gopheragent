@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -87,8 +88,8 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 		if ws.fatalErr != nil || len(ws.pending) > 0 {
 			break
 		}
-		if i < len(waves)-1 {
-			al.checkpointWave(ctx, st, ws)
+		if i < len(waves)-1 && !al.checkpointWave(ctx, st, ws) {
+			break
 		}
 	}
 }
@@ -96,18 +97,20 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 // checkpointWave saves the turn with the results recorded so far before the
 // next wave runs, so a crash in a later wave does not lose work that already
 // happened. The last wave is not checkpointed: recordToolTurn saves the whole
-// turn right after. A failed checkpoint is reported as a thought and the
-// waves go on: the assistant message is already on record, and the turn's
-// final save reports a persistent failure. Saves per wave rather than per
-// call because File and MySQL backends rewrite the whole session.
-func (al *AgentLoop) checkpointWave(ctx context.Context, st *iterationState, ws *waveState) {
+// turn right after. A failed checkpoint ends the turn (reported false, with
+// ws.fatalErr set) like any failed save: the next wave's side effects would
+// have nothing on record. Saves per wave rather than per call because File
+// and MySQL backends rewrite the whole session.
+func (al *AgentLoop) checkpointWave(ctx context.Context, st *iterationState, ws *waveState) bool {
 	if ws.base == nil {
-		return
+		return true
 	}
-	msgs := appendToolResultsInOrder(ws.base[:len(ws.base):len(ws.base)], ws.calls, ws.toolMsgs)
+	msgs := appendToolResultsInOrder(slices.Clip(ws.base), ws.calls, ws.toolMsgs)
 	if err := al.saveSession(ctx, st.sessionKey, msgs); err != nil {
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Could not checkpoint tool results: %v", err)}))
+		ws.fatalErr = err
+		return false
 	}
+	return true
 }
 
 // gatedDuplicate is a confirmation-gated call that repeats an earlier call
@@ -414,7 +417,7 @@ func (al *AgentLoop) detectLoops(ctx context.Context, st *iterationState, ws *wa
 		}
 		warn, err := st.tracker.AddAndDetect(tc.Name, tc.ArgsJSON, msg.Content)
 		if err != nil {
-			ws.fatalErr = err
+			ws.fatalErr = fmt.Errorf("%w: %w", ErrLoopDetected, err)
 			return
 		}
 		if warn != "" {
