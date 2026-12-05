@@ -24,6 +24,10 @@ const outlierTrimThreshold = 50000
 // tool result is force-truncated as a last-resort token-budget defense.
 const toolArgTruncateLen = 500
 
+// toolArgTruncateSuffix marks a clipped tool result. ASCII, so its byte
+// length is its rune length.
+const toolArgTruncateSuffix = "\n... (output truncated by system to save tokens)"
+
 // runeSlice returns s[start:end] measured in runes, safe for multi-byte UTF-8.
 // Returns "" when the range is empty, inverted, or entirely out of bounds.
 // When end exceeds the rune count the slice is clamped to the string's end.
@@ -246,11 +250,13 @@ func truncateToolArguments(msgs []history.Message) ([]history.Message, []Context
 	result := make([]history.Message, 0, len(msgs))
 	var changes []ContextRef
 	for i, msg := range msgs {
-		if msg.Role == "tool" {
-			runeLen := utf8.RuneCountInString(msg.Content)
-			if runeLen > toolArgTruncateLen {
+		if msg.Role == "tool" && utf8.RuneCountInString(msg.Content) > toolArgTruncateLen {
+			// The marker counts toward the limit, and a clip that does not
+			// shrink the bytes sent is no truncation at all.
+			clipped := runeSlice(msg.Content, 0, toolArgTruncateLen-len(toolArgTruncateSuffix)) + toolArgTruncateSuffix
+			if len(clipped) < len(msg.Content) {
 				estBefore := len(msg.Content) / 4
-				msg.Content = runeSlice(msg.Content, 0, toolArgTruncateLen) + "\n... (output truncated by system to save tokens)"
+				msg.Content = clipped
 				changes = append(changes, contextRefFor(i, msg, ContextChangeArgsTruncated, estBefore, len(msg.Content)/4))
 			}
 		}

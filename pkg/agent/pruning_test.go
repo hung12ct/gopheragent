@@ -3,6 +3,7 @@ package agent
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 )
@@ -238,6 +239,22 @@ func TestTruncateToolArguments_LongContent(t *testing.T) {
 	}
 	if !strings.Contains(got[0].Content, "truncated by system") {
 		t.Fatalf("expected truncation marker, got %q", got[0].Content)
+	}
+}
+
+// A result just over the limit in multi-byte runes must shrink, and the
+// clipped form (marker included) must stay within the rune limit.
+func TestTruncateToolArguments_NeverGrows(t *testing.T) {
+	cjk := strings.Repeat("漢", toolArgTruncateLen+1)
+	got, refs := truncateToolArguments([]history.Message{{Role: "tool", Content: cjk}})
+	if len(got[0].Content) >= len(cjk) {
+		t.Fatalf("truncation grew the result: %d bytes -> %d", len(cjk), len(got[0].Content))
+	}
+	if n := utf8.RuneCountInString(got[0].Content); n > toolArgTruncateLen {
+		t.Fatalf("clipped result is %d runes, want <= %d", n, toolArgTruncateLen)
+	}
+	if len(refs) != 1 || refs[0].EstTokensAfter >= refs[0].EstTokensBefore {
+		t.Fatalf("refs = %+v, want one shrinking args-truncated change", refs)
 	}
 }
 
