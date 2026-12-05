@@ -791,6 +791,10 @@ func isFreshSessionHistory(msgs []history.Message) bool {
 //	    if userStopped { break }   // library cancels the loop, drains
 //	}
 //
+// msg.Role defaults to "user"; "system" and "tool" (a host delivering the
+// result of a call it ran itself) are accepted too. Any other role, notably
+// "assistant", ends the run with ErrInvalidInput and stores nothing.
+//
 // Thought events are filtered when AgentLoop.EmitThoughts is false (default).
 // Errors are surfaced as ErrorEvent payloads in-stream; callers that want a
 // terminal Go error type-assert on the payload. For the blocking "return the
@@ -969,6 +973,12 @@ func (al *AgentLoop) runLogicLoop(ctx context.Context, sessionKey string, userMs
 // and closes streamChan.
 func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg history.Message, streamChan chan<- StreamEvent) {
 	ctx = WithSessionKey(ctx, sessionKey)
+	switch userMsg.Role {
+	case "user", "system", "tool":
+	default:
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("%w: role %q (want user, system or tool)", ErrInvalidInput, userMsg.Role))
+		return
+	}
 
 	for _, hook := range al.BeforeHooks {
 		if hook == nil {

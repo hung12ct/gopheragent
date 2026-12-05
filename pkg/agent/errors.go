@@ -18,6 +18,12 @@ var (
 	// which only caps the wave size within one iteration.
 	ErrMaxToolCallsPerRun = errors.New("agent: cumulative tool-call cap exceeded")
 
+	// ErrInvalidInput is returned when Run is given a message it cannot
+	// store: a role other than user, system or tool. An assistant input
+	// would forge a model turn (and break providers that reject two
+	// assistant turns in a row). Nothing is stored on refusal.
+	ErrInvalidInput = errors.New("agent: invalid input")
+
 	// ErrLoopDetected is returned when the anti-loop detector terminates the cycle.
 	ErrLoopDetected = errors.New("agent: infinite loop detected")
 
