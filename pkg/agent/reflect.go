@@ -46,7 +46,7 @@ func (al *AgentLoop) runReflectRounds(ctx context.Context, st *iterationState, m
 			}))
 			break
 		}
-		if revised == "" || revised == best {
+		if revised == "" || revised == strings.TrimSpace(best) {
 			continue
 		}
 

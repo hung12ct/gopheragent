@@ -136,6 +136,20 @@ func TestReflect_RoundUsageIsRecorded(t *testing.T) {
 	}
 }
 
+func TestReflect_TrailingWhitespaceIsNotARevision(t *testing.T) {
+	// The revision is trimmed; the draft is compared trimmed too, so a model
+	// repeating an answer that ended in a newline revises nothing.
+	p := &reflectProvider{turns: []string{"stable\n", "stable"}}
+	loop := NewAgentLoop(history.NewInMemSessionManager("sys"), tools.NewRegistry(), p)
+	loop.Reflect = 1
+
+	for _, ev := range drainEvents(t, loop, "s1", "hi") {
+		if _, ok := ev.Payload.(ReflectedEvent); ok {
+			t.Fatal("a verbatim repeat of the draft must not emit ReflectedEvent")
+		}
+	}
+}
+
 func TestReflect_NoOpRoundLeavesAnswerIntact(t *testing.T) {
 	// Model reaffirms the same answer — no ReflectedEvent should be emitted
 	// because there's nothing to replace.

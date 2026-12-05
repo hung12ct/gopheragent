@@ -254,6 +254,18 @@ func TestStripLoopWarning(t *testing.T) {
 	}
 }
 
+func TestStripLoopWarning_OnlyCutsTheTrailingWarning(t *testing.T) {
+	const warning = "\n\n[SYSTEM WARNING: You have called t with the exact same arguments 3 times consecutively. STOP doing this and try a different approach.]"
+	// A result that itself contains the marker (a log the tool returned).
+	logResult := "line 1\n\n[SYSTEM WARNING: disk almost full]\nline 3"
+	if got := stripLoopWarning(logResult); got != logResult {
+		t.Fatalf("marker inside the result must not truncate it; got %q", got)
+	}
+	if got := stripLoopWarning(logResult + warning); got != logResult {
+		t.Fatalf("only the appended warning must be cut; got %q", got)
+	}
+}
+
 func TestStripLoopWarning_MatchesRealDetectOutput(t *testing.T) {
 	// Drift guard: the strip marker must remove a warning Detect actually
 	// emits, not just a hardcoded literal. If the warning format is reworded

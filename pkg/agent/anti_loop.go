@@ -37,9 +37,19 @@ const loopWarnMarker = "\n\n" + loopWarnPrefix
 
 // stripLoopWarning removes the anti-loop warning suffix appended to a persisted
 // tool result so its hash matches the live raw result the model first saw.
+// The detector appends at most one warning, at the very end, so only a final
+// marker followed by exactly one closed, single-line warning is cut; a result
+// that merely contains the marker text (a log, a transcript) is left intact.
 func stripLoopWarning(content string) string {
-	before, _, _ := strings.Cut(content, loopWarnMarker)
-	return before
+	i := strings.LastIndex(content, loopWarnMarker)
+	if i < 0 {
+		return content
+	}
+	tail := content[i+len(loopWarnMarker):]
+	if strings.IndexByte(tail, '\n') >= 0 || strings.IndexByte(tail, ']') != len(tail)-1 {
+		return content
+	}
+	return content[:i]
 }
 
 // callEntry records a single tool invocation for loop detection. Hashes are
