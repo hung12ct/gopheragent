@@ -125,7 +125,7 @@ func (al *AgentLoop) spawnSpeculative(
 		// Run with the speculation-scoped ctx — no progress reporter, no
 		// sub-agent emitter. The wave executor owns user-visible emissions
 		// for this call when it processes the result.
-		res, err := tool.Execute(specCtx, argsJSON)
+		res, err := executeTool(specCtx, tool, name, argsJSON)
 		sm.result, sm.structured, sm.err, sm.degraded = res.Text, res.Structured, err, res.Degraded
 	}()
 }

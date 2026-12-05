@@ -324,7 +324,7 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Reusing speculative result for %s.", tCall.Name)}))
 		toolResult, structured, degraded, execErr = awaitSpeculative(toolCtx, sm)
 	} else {
-		res, err := tool.Execute(toolCtx, tCall.ArgsJSON)
+		res, err := executeTool(toolCtx, tool, tCall.Name, tCall.ArgsJSON)
 		toolResult, structured, degraded, execErr = res.Text, res.Structured, res.Degraded, err
 	}
 	if al.OnToolResult != nil {
