@@ -164,6 +164,11 @@ func WithMaxTokenBudget(n int) Option {
 // plus at most one round. Each cut is reported on ContextTraceEvent
 // (WindowStart, WindowDropped).
 //
+// A system message stored mid-conversation is a standing instruction: when
+// its turn is cut, the request still carries it, verbatim, right after the
+// system prompt (the newest 8 distinct ones). Put information true only at
+// one moment in WithDynamicContext instead, which is never stored.
+//
 // It composes with WithMaxTokenBudget: the window runs first, then the
 // budget passes trim payloads inside it.
 func WithHistoryWindow(n int) Option {
@@ -178,6 +183,9 @@ func WithHistoryWindow(n int) Option {
 // history.Message.Compaction set) right before the first kept message.
 // Requests then carry the summary in the system prompt in place of
 // everything before the record; the summarized messages stay in history.
+// Standing instructions (system messages stored mid-conversation, the
+// newest 8 distinct ones) are not summarized: they are copied verbatim
+// after the record, so requests keep them as instructions.
 //
 // It costs one LLM call per ~n/2 messages, made before the turn's first
 // LLM call and reported on CompactedEvent. A failed call never fails the

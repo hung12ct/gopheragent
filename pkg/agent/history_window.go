@@ -23,24 +23,40 @@ func (al *AgentLoop) requestPolicy() requestPolicy {
 }
 
 // windowCut is where the history window cuts stored history. The request
-// keeps the leading system block, then stored[turn] when the cut falls
-// inside a turn, then stored[start:]. start == sys means nothing is
-// dropped.
+// keeps the leading system block, then the standing instructions of the
+// dropped range (stored[carried[i]], see standingSystem), then
+// stored[turn] when the cut falls inside a turn, then stored[start:].
+// start == sys means nothing is dropped.
 type windowCut struct {
-	start int // first kept message after the head (and the spliced turn)
-	sys   int // length of the leading system block, always kept
-	turn  int // the spliced user message opening the cut turn, -1 for none
+	start   int   // first kept message after the head (and the spliced turn)
+	sys     int   // length of the leading system block, always kept
+	turn    int   // the spliced user message opening the cut turn, -1 for none
+	carried []int // standing instructions kept from stored[sys:start], ascending
 }
 
 // dropped counts the messages the request leaves out.
 func (c windowCut) dropped() int {
+	n := c.start - c.sys - len(c.carried)
 	if c.turn >= 0 {
-		return c.start - c.sys - 1
+		n--
 	}
-	return c.start - c.sys
+	return n
 }
 
-// historyWindowCut decides where the window cuts stored.
+// historyWindowCut decides where the window cuts stored, keeping the
+// standing instructions of the range it drops.
+func historyWindowCut(stored []history.Message, window int) windowCut {
+	c := windowCutAt(stored, window)
+	if c.start > c.sys {
+		c.carried = standingSystem(stored[c.sys:c.start])
+		for i := range c.carried {
+			c.carried[i] += c.sys
+		}
+	}
+	return c
+}
+
+// windowCutAt decides where the window cuts stored.
 //
 // The cut moves in steps of window/2 rather than one message per turn, so
 // the request prefix stays byte-identical for many turns and provider
@@ -55,7 +71,7 @@ func (c windowCut) dropped() int {
 // is spliced in after the system block, so the request still opens with
 // the task. Window stays a soft cap by at most one round. When no user
 // message lies in range the window drops nothing.
-func historyWindowCut(stored []history.Message, window int) windowCut {
+func windowCutAt(stored []history.Message, window int) windowCut {
 	sys := leadingSystem(stored)
 	none := windowCut{start: sys, sys: sys, turn: -1}
 	if window <= 0 || len(stored)-sys <= window {
@@ -91,11 +107,14 @@ func applyHistoryWindow(stored []history.Message, c windowCut) []history.Message
 	if c.start == c.sys {
 		return stored
 	}
-	if c.sys == 0 && c.turn < 0 {
+	if c.sys == 0 && c.turn < 0 && c.carried == nil {
 		return stored[c.start:]
 	}
 	out := make([]history.Message, 0, len(stored)-c.dropped())
 	out = append(out, stored[:c.sys]...)
+	for _, i := range c.carried {
+		out = append(out, stored[i])
+	}
 	if c.turn >= 0 {
 		out = append(out, stored[c.turn])
 	}
@@ -107,9 +126,12 @@ func applyHistoryWindow(stored []history.Message, c windowCut) []history.Message
 func rebaseRefs(refs []ContextRef, v requestView, c windowCut) {
 	for i := range refs {
 		idx := refs[i].Index
+		kept := c.sys + len(c.carried)
 		switch {
 		case idx < c.sys:
-		case c.turn >= 0 && idx == c.sys:
+		case idx < kept:
+			idx = c.carried[idx-c.sys]
+		case c.turn >= 0 && idx == kept:
 			idx = c.turn
 		default:
 			idx += c.dropped()

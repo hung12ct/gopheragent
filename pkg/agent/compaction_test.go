@@ -390,14 +390,14 @@ func TestCompactor_CarriesMidConversationSystemMessages(t *testing.T) {
 
 func TestSplitCarriedSystem_CapsAndKeepsNewest(t *testing.T) {
 	var span []history.Message
-	for i := range compactionCarriedSystem + 2 {
+	for i := range maxStandingSystem + 2 {
 		span = append(span, history.Message{Role: "user", Content: "q"}, history.Message{Role: "system", Content: string(rune('a' + i))})
 	}
 	rest, carried := splitCarriedSystem(span)
-	if len(carried) != compactionCarriedSystem || carried[0].Content != "c" {
-		t.Fatalf("carried %d starting at %q, want the newest %d starting at c", len(carried), carried[0].Content, compactionCarriedSystem)
+	if len(carried) != maxStandingSystem || carried[0].Content != "c" {
+		t.Fatalf("carried %d starting at %q, want the newest %d starting at c", len(carried), carried[0].Content, maxStandingSystem)
 	}
-	if len(rest) != len(span)-compactionCarriedSystem || rest[1].Content != "a" {
+	if len(rest) != len(span)-maxStandingSystem || rest[1].Content != "a" {
 		t.Fatalf("rest = %d messages, want the older system messages left to the summary", len(rest))
 	}
 	plain := []history.Message{{Role: "user"}, {Role: "assistant"}}

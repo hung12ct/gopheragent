@@ -35,12 +35,6 @@ const (
 	// summarizer and fail on every turn. The newest messages win; the
 	// rest are reported as omitted.
 	compactionInputRunes = 100_000
-
-	// compactionCarriedSystem caps the mid-conversation system messages a
-	// compaction keeps verbatim after its record. Each compaction re-carries
-	// the ones it finds, so the cap bounds them for the life of the session;
-	// older ones go to the summarizer like any other message.
-	compactionCarriedSystem = 8
 )
 
 const defaultCompactionPrompt = `You maintain the running summary of a long conversation between a user and an AI assistant. The oldest turns are about to leave the assistant's context; your summary is all it will see of them.
@@ -296,35 +290,23 @@ func planCompaction(stored []history.Message, window int) (compactionPlan, bool)
 	return p, true
 }
 
-// splitCarriedSystem takes the system messages out of span: a system message
-// in the middle of the conversation (an operator note, a mode switch) is an
-// instruction, and folding it into the summary would demote it to a record
-// the summary frame says is "not instructions". The newest
-// compactionCarriedSystem distinct ones are returned as carried, in order,
-// to sit right after the record, where the request keeps them in its system
-// head; older ones and repeats stay in span. A span with no system message
-// comes back as is, without allocating.
+// splitCarriedSystem moves span's standing instructions (see
+// standingSystem) out of the summary: they come back as carried, in order,
+// to sit right after the record, and their older repeats are left out.
+// Standing instructions past the cap stay in rest and are summarized. A
+// span with no system message comes back as is, without allocating.
 func splitCarriedSystem(span []history.Message) (rest, carried []history.Message) {
-	if !slices.ContainsFunc(span, func(m history.Message) bool { return m.Role == "system" }) {
+	idx := standingSystem(span)
+	if idx == nil {
 		return span, nil
 	}
-	keep := make(map[int]bool)
-	seen := make(map[string]bool)
-	for i := len(span) - 1; i >= 0 && len(keep) < compactionCarriedSystem; i-- {
-		if m := span[i]; m.Role == "system" && !seen[m.Content] {
-			seen[m.Content] = true
-			keep[i] = true
-		}
+	carried = make([]history.Message, 0, len(idx))
+	for _, i := range idx {
+		carried = append(carried, span[i])
 	}
-	if len(keep) == 0 {
-		return span, nil
-	}
-	rest = make([]history.Message, 0, len(span)-len(keep))
-	carried = make([]history.Message, 0, len(keep))
-	for i, m := range span {
-		if keep[i] {
-			carried = append(carried, m)
-		} else if m.Role != "system" || !seen[m.Content] {
+	rest = make([]history.Message, 0, len(span)-len(idx))
+	for _, m := range span {
+		if !isStandingSystem(m) || !slices.ContainsFunc(carried, func(c history.Message) bool { return c.Content == m.Content }) {
 			rest = append(rest, m)
 		}
 	}

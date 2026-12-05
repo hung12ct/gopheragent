@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -213,5 +214,31 @@ func TestHistoryWindow_RequestOnlyStoredHistoryKept(t *testing.T) {
 	stored, _ := sm.History(context.Background(), "s1")
 	if want := len(seed) + 2; len(stored) != want {
 		t.Fatalf("stored history has %d messages, want %d (window must not persist)", len(stored), want)
+	}
+}
+
+// A standing instruction in the range the window drops stays in the
+// request, right after the system prompt, and refs map back to it.
+func TestHistoryWindow_KeepsStandingInstructions(t *testing.T) {
+	note := history.Message{Role: "system", Content: "Answer in English from now on."}
+	stored := slices.Insert(chatHistory(10), 4, note) // dropped by a window of 4
+	p := requestPolicy{historyWindow: 4}
+	d := deriveRequestMessages(stored, p)
+	got := d.messages
+	if leadingSystem(got) != 2 || got[1].Content != note.Content || got[2].Role != "user" {
+		t.Fatalf("request head = %+v, want the prompt, then the note, then the kept turns", got[:3])
+	}
+	if kept := len(got) - 2; d.windowDropped != len(stored)-2-kept {
+		t.Fatalf("windowDropped = %d, want the dropped conversation only", d.windowDropped)
+	}
+	if err := derivationReproduces(stored, p, got); err != nil {
+		t.Fatalf("derivation must reproduce: %v", err)
+	}
+
+	c := historyWindowCut(stored, 4)
+	refs := []ContextRef{{Index: 1}, {Index: 2}}
+	rebaseRefs(refs, requestView{msgs: stored, head: c.sys, record: -1}, c)
+	if refs[0].Index != 4 || refs[1].Index != c.start {
+		t.Fatalf("refs = %+v, want the note at 4 and the first kept message at %d", refs, c.start)
 	}
 }
