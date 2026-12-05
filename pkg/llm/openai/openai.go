@@ -11,9 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
@@ -232,11 +233,6 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	var finishReason openai.FinishReason
 
 	// Accumulate parallel tool calls by index (OpenAI streams them split across chunks)
-	type toolCallAccum struct {
-		id   string
-		name string
-		args string
-	}
 	toolCallMap := map[int]*toolCallAccum{}
 
 	streamChan <- agent.Event(agent.ThoughtEvent{Message: "Analyzing with OpenAI..."})
@@ -292,24 +288,9 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		}
 	}
 
-	var pendingCalls []agent.PendingToolCall
-	indices := make([]int, 0, len(toolCallMap))
-	for k := range toolCallMap {
-		indices = append(indices, k)
-	}
-	sort.Ints(indices)
-	for _, idx := range indices {
-		tc := toolCallMap[idx]
-		pendingCalls = append(pendingCalls, agent.PendingToolCall{
-			ID:       tc.id,
-			Name:     tc.name,
-			ArgsJSON: tc.args,
-		})
-	}
-
 	result := agent.LLMResult{
 		Content:   finalContent,
-		ToolCalls: pendingCalls,
+		ToolCalls: pendingToolCalls(toolCallMap),
 		Usage:     usage,
 	}
 	// A response cut by the token cap or stopped by a content filter is a
@@ -324,6 +305,35 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		return result, err
 	}
 	return result, nil
+}
+
+// toolCallAccum gathers one streamed tool call; OpenAI splits a call's
+// fields across chunks keyed by index.
+type toolCallAccum struct {
+	id   string
+	name string
+	args string
+}
+
+// pendingToolCalls returns the accumulated calls in stream index order.
+// Arguments that are empty or whitespace-only (some compatible servers send
+// "" for a call without parameters) become "{}", so history stores a value
+// every provider can decode.
+func pendingToolCalls(acc map[int]*toolCallAccum) []agent.PendingToolCall {
+	if len(acc) == 0 {
+		return nil
+	}
+	indices := slices.Sorted(maps.Keys(acc))
+	calls := make([]agent.PendingToolCall, 0, len(indices))
+	for _, idx := range indices {
+		tc := acc[idx]
+		args := tc.args
+		if strings.TrimSpace(args) == "" {
+			args = "{}"
+		}
+		calls = append(calls, agent.PendingToolCall{ID: tc.id, Name: tc.name, ArgsJSON: args})
+	}
+	return calls
 }
 
 // applySampling stamps the configured temperature/top_p/seed onto req.

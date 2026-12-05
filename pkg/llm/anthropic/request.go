@@ -85,8 +85,8 @@ func (b *requestBuilder) addAssistant(m *history.Message) error {
 		blocks = append(blocks, anthropic.NewTextBlock(m.Content))
 	}
 	for _, tc := range m.ToolCalls {
-		var input map[string]any
-		if err := json.Unmarshal([]byte(tc.Arguments), &input); err != nil {
+		input, err := toolInput(tc.Arguments)
+		if err != nil {
 			return fmt.Errorf("anthropic: corrupt tool call args for %s: %w", tc.Name, err)
 		}
 		blocks = append(blocks, anthropic.ContentBlockParamUnion{
@@ -147,4 +147,22 @@ func toolResultBlock(m *history.Message) anthropic.ContentBlockParamUnion {
 		ToolUseID: m.ToolCallID,
 		IsError:   anthropic.Bool(m.IsError),
 	}}
+}
+
+// toolInput decodes stored tool-call arguments into the object tool_use
+// requires. Empty or whitespace-only arguments (written by some providers
+// and older stores for a call without parameters) and JSON null mean no
+// arguments; anything else must be a JSON object.
+func toolInput(args string) (map[string]any, error) {
+	if blank(args) {
+		return map[string]any{}, nil
+	}
+	var input map[string]any
+	if err := json.Unmarshal([]byte(args), &input); err != nil {
+		return nil, err
+	}
+	if input == nil {
+		input = map[string]any{}
+	}
+	return input, nil
 }

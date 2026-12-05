@@ -114,3 +114,21 @@ func TestBuildRequest_DropsEmptyText(t *testing.T) {
 		t.Fatalf("blank system message must be dropped: %+v, %v", req.system, err)
 	}
 }
+
+func TestBuildRequest_EmptyToolArgsBecomeEmptyObject(t *testing.T) {
+	assertWire(t, []history.Message{
+		{Role: "assistant", ToolCalls: []history.ToolCall{
+			{ID: "a", Name: "f", Arguments: ""},
+			{ID: "b", Name: "f", Arguments: " "},
+			{ID: "c", Name: "f", Arguments: "null"},
+		}},
+	}, `[
+		{"role":"assistant","content":[
+			{"type":"tool_use","id":"a","name":"f","input":{}},
+			{"type":"tool_use","id":"b","name":"f","input":{}},
+			{"type":"tool_use","id":"c","name":"f","input":{}}]}
+	]`)
+	if _, err := buildRequest([]history.Message{{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "a", Name: "f", Arguments: "[1]"}}}}); err == nil {
+		t.Fatal("non-object arguments must still be rejected")
+	}
+}
