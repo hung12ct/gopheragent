@@ -58,7 +58,7 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 		waves = [][]PendingToolCall{scheduled}
 	}
 
-	for _, wave := range waves {
+	for i, wave := range waves {
 		wave = ws.unfinished(wave)
 		substitutedWave := substituteWaveArgs(ws, wave, func(toolName string, subErr error) {
 			al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
@@ -87,6 +87,26 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 		if ws.fatalErr != nil || len(ws.pending) > 0 {
 			break
 		}
+		if i < len(waves)-1 {
+			al.checkpointWave(ctx, st, ws)
+		}
+	}
+}
+
+// checkpointWave saves the turn with the results recorded so far before the
+// next wave runs, so a crash in a later wave does not lose work that already
+// happened. The last wave is not checkpointed: recordToolTurn saves the whole
+// turn right after. A failed checkpoint is reported as a thought and the
+// waves go on: the assistant message is already on record, and the turn's
+// final save reports a persistent failure. Saves per wave rather than per
+// call because File and MySQL backends rewrite the whole session.
+func (al *AgentLoop) checkpointWave(ctx context.Context, st *iterationState, ws *waveState) {
+	if ws.base == nil {
+		return
+	}
+	msgs := appendToolResultsInOrder(ws.base[:len(ws.base):len(ws.base)], ws.calls, ws.toolMsgs)
+	if err := al.saveSession(ctx, st.sessionKey, msgs); err != nil {
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Could not checkpoint tool results: %v", err)}))
 	}
 }
 

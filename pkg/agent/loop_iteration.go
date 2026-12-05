@@ -109,6 +109,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 
 	st.tracker.BeginTurn()
 	ws := newWaveState(len(scheduled))
+	ws.base, ws.calls = *msgs, result.ToolCalls
 	al.executeToolWaves(ctx, st, ws, scheduled)
 	st.discardSpeculations(ctx)
 	done, iterErr := al.recordToolTurn(ctx, st, msgs, result.ToolCalls, droppedCalls, ws)

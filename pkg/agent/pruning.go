@@ -217,7 +217,7 @@ func patchDanglingToolCalls(msgs []history.Message) []history.Message {
 			if !answered(block, tc.ID) {
 				patched = append(patched, history.Message{
 					Role:       "tool",
-					Content:    "[System] Tool call cancelled due to system interruption.",
+					Content:    "[System] Tool call interrupted before its result was recorded: result unknown; the call may have run — verify before repeating it.",
 					ToolCallID: tc.ID,
 					IsError:    true,
 				})

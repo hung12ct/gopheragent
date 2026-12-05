@@ -163,8 +163,8 @@ func TestPatchDanglingToolCalls_PartialDangling(t *testing.T) {
 	if injected.Role != "tool" || injected.ToolCallID != "t2" || !injected.IsError {
 		t.Fatalf("expected synthetic tool msg for t2 with IsError=true, got %+v", injected)
 	}
-	if !strings.Contains(injected.Content, "cancelled") {
-		t.Fatalf("expected 'cancelled' in injected content, got %q", injected.Content)
+	if !strings.Contains(injected.Content, "interrupted") {
+		t.Fatalf("expected 'interrupted' in injected content, got %q", injected.Content)
 	}
 }
 

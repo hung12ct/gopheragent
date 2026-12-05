@@ -84,6 +84,13 @@ type waveState struct {
 	completedMu sync.Mutex
 	hitlMu      sync.Mutex
 
+	// base is the history through the assistant message that issued calls,
+	// and calls every call of that message. When base is set, each wave
+	// that another follows is saved (see checkpointWave). Read-only once
+	// the waves start.
+	base  []history.Message
+	calls []PendingToolCall
+
 	// fatalErr is the anti-loop kill, set by detectLoops between waves on
 	// the loop goroutine; it ends the wave loop.
 	fatalErr error

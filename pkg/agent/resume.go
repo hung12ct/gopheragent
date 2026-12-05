@@ -124,6 +124,7 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 	}
 	calls := pendingCallsOf(msgs[idx])
 	ws := seededWaveState(msgs[idx+1:], len(calls))
+	ws.base, ws.calls = msgs[:idx+1], calls
 	al.executeToolWaves(ctx, st, ws, calls)
 
 	// Rebuild the tool block in call order: answers recorded before the
