@@ -25,14 +25,14 @@ const maxRecentCalls = 30
 // drift apart — editing the wording can't silently break the strip.
 const loopWarnPrefix = "[SYSTEM WARNING:"
 
-// loopWarnMarker is the boundary at which runToolCall's appended warning begins
-// in a persisted tool result (loop_execute.go appends "\n\n" + warning). The
-// live AddCall path hashes the raw result (the warning is appended afterwards),
-// but loopDetectorFromHistory re-reads the persisted content, which carries the
-// warning. Because the warning embeds the consecutive count ("3 times" vs
-// "4 times"), each persisted result would otherwise hash differently, so the
-// kill threshold could never be reached across turns. Stripping at this marker
-// restores byte-identity with the live path.
+// loopWarnMarker is the boundary at which detectLoops' appended warning begins
+// in a persisted tool result ("\n\n" + warning). The live path hashes the raw
+// result (the warning is appended afterwards), but loopDetectorFromHistory
+// re-reads the persisted content, which carries the warning. Because the
+// warning embeds the consecutive count ("3 times" vs "4 times"), each
+// persisted result would otherwise hash differently, so the kill threshold
+// could never be reached across turns. Stripping it restores byte-identity
+// with the live path.
 const loopWarnMarker = "\n\n" + loopWarnPrefix
 
 // stripLoopWarning removes the anti-loop warning suffix appended to a persisted
@@ -59,6 +59,14 @@ type callEntry struct {
 	ToolName   string
 	ArgsHash   uint64
 	ResultHash uint64
+	// Turn identifies the assistant message (one model decision) the call
+	// came from. Calls of one turn never count toward each other's streak,
+	// so a parallel fan-out is one decision, not a loop.
+	Turn uint32
+	// Prior marks a call seeded from before the latest user message. It
+	// counts toward the warning but never toward the kill: a user asking
+	// the same question again is not the model being stuck.
+	Prior bool
 }
 
 func hashStr(s string) uint64 {
@@ -68,13 +76,14 @@ func hashStr(s string) uint64 {
 }
 
 // loopDetector acts as an Agent Supervisor watching for infinite spirals.
-// Safe for concurrent use. The ring buffer is fixed-size so AddCall never
+// Safe for concurrent use. The ring buffer is fixed-size so recording never
 // allocates; eviction is implicit (newest write overwrites oldest entry).
 type loopDetector struct {
 	mu    sync.Mutex
 	ring  [maxRecentCalls]callEntry
 	head  int // index of the next write
 	count int // number of valid entries (capped at maxRecentCalls)
+	turn  uint32
 }
 
 // newLoopDetector creates a fresh loop detector. Create one per agent run.
@@ -82,71 +91,136 @@ func newLoopDetector() *loopDetector {
 	return &loopDetector{}
 }
 
-// loopDetectorFromHistory builds a loop detector pre-seeded with every paired
-// assistant tool_call + tool_result found in msgs. Without this, a fresh
-// detector resets on every iterateMessages entry (StartChat / Regenerate /
-// Continue) and misses cross-turn loops — Phin observed Claude Sonnet 4.6
-// calling mongo_sample on the same empty collection across four separate
-// turns without ever tripping the per-turn detector.
+// loopDetectorFromHistory builds a loop detector pre-seeded with the tool
+// calls in msgs, so loops that span StartChat / Regenerate / Continue / Resume
+// entries are caught — Phin observed Claude Sonnet 4.6 calling mongo_sample
+// on the same empty collection across four separate turns without ever
+// tripping the per-turn detector.
 //
-// False positives are prevented by Detect()'s own break-on-different-name
-// logic: even if the ring holds calls to many tools, only the contiguous
-// trailing run of the same tool counts against the current call. Cap the
-// seed work at maxRecentCalls — anything older would be overwritten by the
-// ring anyway.
+// Seeding mirrors the live path exactly (see detectLoops): each assistant
+// message is one turn, its calls pair with the contiguous tool messages after
+// it (the k-th call of an ID with the k-th result for it, so providers that
+// reuse IDs within a turn pair correctly), and only results carrying a
+// CorrelationID count — those are the calls that ran or hit the cache.
+// Refusals, budget drops, abort seals and dangling-call patches never ran
+// and are skipped. Calls before the latest user message are marked Prior.
 func loopDetectorFromHistory(msgs []history.Message) *loopDetector {
 	ld := newLoopDetector()
-	if len(msgs) == 0 {
-		return ld
-	}
-	// Pre-index tool results by ID so paired lookup is O(1) per ToolCall.
-	results := make(map[string]string, len(msgs)/2+1)
-	for i := range msgs {
-		if msgs[i].Role == "tool" && msgs[i].ToolCallID != "" {
-			results[msgs[i].ToolCallID] = stripLoopWarning(msgs[i].Content)
+	lastUser := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			lastUser = i
+			break
 		}
 	}
-	// Collect entries in chronological order. We cap at maxRecentCalls
-	// before hashing — older calls would be evicted by the ring on AddCall,
-	// so hashing them is wasted FNV work. Use a small dynamically-grown
-	// slice and trim the head once it exceeds capacity.
-	type pair struct{ name, args, result string }
-	seeded := make([]pair, 0, maxRecentCalls)
-	for i := range msgs {
+	for i := seedStart(msgs); i < len(msgs); i++ {
 		if msgs[i].Role != "assistant" || len(msgs[i].ToolCalls) == 0 {
 			continue
 		}
-		for _, tc := range msgs[i].ToolCalls {
-			r, ok := results[tc.ID]
-			if !ok {
-				continue
-			}
-			seeded = append(seeded, pair{name: tc.Name, args: tc.Arguments, result: r})
-			if len(seeded) > maxRecentCalls {
-				seeded = seeded[len(seeded)-maxRecentCalls:]
-			}
-		}
-	}
-	for _, p := range seeded {
-		ld.AddCall(p.name, p.args, p.result)
+		ld.BeginTurn()
+		ld.seedTurn(msgs[i].ToolCalls, toolBlockAfter(msgs, i), i < lastUser)
 	}
 	return ld
 }
 
-// AddCall records a tool invocation with hashed args and result for pattern detection.
-func (ld *loopDetector) AddCall(toolName, argsJSON, result string) {
-	entry := callEntry{
-		ToolName:   toolName,
-		ArgsHash:   hashStr(argsJSON),
-		ResultHash: hashStr(result),
+// seedStart returns the index of the oldest assistant message whose calls
+// can still be in the ring once every later one is seeded. Older calls
+// would be evicted anyway, so hashing them is wasted work.
+func seedStart(msgs []history.Message) int {
+	n := 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		n += len(msgs[i].ToolCalls)
+		if n >= maxRecentCalls {
+			return i
+		}
 	}
+	return 0
+}
+
+// toolBlockAfter returns the contiguous tool messages following msgs[i].
+func toolBlockAfter(msgs []history.Message, i int) []history.Message {
+	j := i + 1
+	for j < len(msgs) && msgs[j].Role == "tool" {
+		j++
+	}
+	return msgs[i+1 : j]
+}
+
+// seedTurn records one assistant turn's executed calls in call order.
+func (ld *loopDetector) seedTurn(calls []history.ToolCall, block []history.Message, prior bool) {
+	for j, tc := range calls {
+		occ := 0
+		for _, prev := range calls[:j] {
+			if prev.ID == tc.ID {
+				occ++
+			}
+		}
+		res, ok := nthResult(block, tc.ID, occ)
+		if !ok || res.CorrelationID == "" {
+			continue
+		}
+		ld.record(newCallEntry(tc.Name, tc.Arguments, stripLoopWarning(res.Content)), prior)
+	}
+}
+
+// nthResult returns the n-th (0-based) tool message in block answering id.
+func nthResult(block []history.Message, id string, n int) (history.Message, bool) {
+	for _, m := range block {
+		if m.ToolCallID != id {
+			continue
+		}
+		if n == 0 {
+			return m, true
+		}
+		n--
+	}
+	return history.Message{}, false
+}
+
+func newCallEntry(toolName, argsJSON, result string) callEntry {
+	return callEntry{ToolName: toolName, ArgsHash: hashStr(argsJSON), ResultHash: hashStr(result)}
+}
+
+// BeginTurn starts a new model decision: calls recorded from now on belong
+// to it. Call once per assistant message, before recording its calls.
+func (ld *loopDetector) BeginTurn() {
 	ld.mu.Lock()
-	ld.ring[ld.head] = entry
+	ld.turn++
+	ld.mu.Unlock()
+}
+
+// record stamps e with the current turn and writes it to the ring.
+func (ld *loopDetector) record(e callEntry, prior bool) {
+	ld.mu.Lock()
+	ld.recordLocked(e, prior)
+	ld.mu.Unlock()
+}
+
+func (ld *loopDetector) recordLocked(e callEntry, prior bool) {
+	e.Turn, e.Prior = ld.turn, prior
+	ld.ring[ld.head] = e
 	ld.head = (ld.head + 1) % maxRecentCalls
 	if ld.count < maxRecentCalls {
 		ld.count++
 	}
-	ld.mu.Unlock()
+}
+
+// AddAndDetect records an executed call of the current turn and reports, in
+// the same critical section, a warning to inject or an error that should
+// kill the run. argsJSON is the model's own (unsubstituted) arguments.
+func (ld *loopDetector) AddAndDetect(toolName, argsJSON, result string) (warning string, killErr error) {
+	e := newCallEntry(toolName, argsJSON, result)
+	ld.mu.Lock()
+	defer ld.mu.Unlock()
+	ld.recordLocked(e, false)
+	return ld.detectLocked()
+}
+
+// Detect evaluates the newest entry without recording anything.
+func (ld *loopDetector) Detect() (warning string, killErr error) {
+	ld.mu.Lock()
+	defer ld.mu.Unlock()
+	return ld.detectLocked()
 }
 
 // Len returns the number of entries currently held by the ring buffer.
@@ -164,23 +238,45 @@ func (ld *loopDetector) at(k int) callEntry {
 	return ld.ring[idx]
 }
 
-// Detect returns a warning string to inject to the LLM, or an error if it should kill the run.
-func (ld *loopDetector) Detect() (warning string, killErr error) {
-	ld.mu.Lock()
-	defer ld.mu.Unlock()
+// loopStreak counts matching turns: each turn adds at most one, and only
+// non-Prior turns count toward current (the kill).
+type loopStreak struct {
+	all, current int
+	lastTurn     uint32
+}
 
-	n := ld.count
-	if n < loopWarnThreshold {
+func (s *loopStreak) credit(e callEntry) {
+	if e.Turn == s.lastTurn {
+		return
+	}
+	s.lastTurn = e.Turn
+	s.all++
+	if !e.Prior {
+		s.current++
+	}
+}
+
+// detectLocked walks back from the newest entry over the contiguous run of
+// calls to the same tool. Caller must hold ld.mu.
+func (ld *loopDetector) detectLocked() (warning string, killErr error) {
+	if ld.count == 0 {
 		return "", nil
 	}
+	last := ld.at(0)
+	// The newest call is itself one same-args turn; same-result counts
+	// only other-args calls.
+	sameArgs := loopStreak{lastTurn: last.Turn, all: 1}
+	if !last.Prior {
+		sameArgs.current = 1
+	}
+	sameResult := loopStreak{lastTurn: last.Turn}
 
-	lastCall := ld.at(0)
-	sameArgsCount := 0
-	sameResultCount := 0
-
-	for k := range n {
+	for k := 1; k < ld.count; k++ {
 		prev := ld.at(k)
-		if prev.ToolName != lastCall.ToolName {
+		if prev.Turn == last.Turn {
+			continue // a sibling of the newest call: same decision
+		}
+		if prev.ToolName != last.ToolName {
 			break
 		}
 		// Same tool + same args, regardless of result. The result is
@@ -192,27 +288,27 @@ func (ld *loopDetector) Detect() (warning string, killErr error) {
 		// that case matching neither branch, so the kill threshold was
 		// unreachable — Phin saw call_sql_agent fire 7x with identical args
 		// without the detector ever warning.
-		if prev.ArgsHash == lastCall.ArgsHash {
-			sameArgsCount++
+		if prev.ArgsHash == last.ArgsHash {
+			sameArgs.credit(prev)
 			continue
 		}
 		// Different args but an identically-unhelpful result: flailing with
 		// varied inputs against the same brick wall.
-		if prev.ResultHash == lastCall.ResultHash {
-			sameResultCount++
+		if prev.ResultHash == last.ResultHash {
+			sameResult.credit(prev)
 		}
 	}
 
-	if sameArgsCount >= loopKillThreshold {
-		return "", fmt.Errorf("agent stuck in identical loop calling %s with same args", lastCall.ToolName)
-	} else if sameArgsCount >= loopWarnThreshold {
-		return fmt.Sprintf(loopWarnPrefix+" You have called %s with the exact same arguments %d times consecutively. STOP doing this and try a different approach.]", lastCall.ToolName, sameArgsCount), nil
+	if sameArgs.current >= loopKillThreshold {
+		return "", fmt.Errorf("agent stuck in identical loop calling %s with same args", last.ToolName)
+	} else if sameArgs.all >= loopWarnThreshold {
+		return fmt.Sprintf(loopWarnPrefix+" You have called %s with the exact same arguments %d times consecutively. STOP doing this and try a different approach.]", last.ToolName, sameArgs.all), nil
 	}
 
-	if sameResultCount >= loopKillThreshold {
-		return "", fmt.Errorf("agent stuck in identical-result loop calling %s", lastCall.ToolName)
-	} else if sameResultCount >= loopWarnThreshold {
-		return fmt.Sprintf(loopWarnPrefix+" You have called %s with different arguments, but the outcome is identically unhelpful %d times in a row. Re-evaluate your overall strategy.]", lastCall.ToolName, sameResultCount), nil
+	if sameResult.current >= loopKillThreshold {
+		return "", fmt.Errorf("agent stuck in identical-result loop calling %s", last.ToolName)
+	} else if sameResult.all >= loopWarnThreshold {
+		return fmt.Sprintf(loopWarnPrefix+" You have called %s with different arguments, but the outcome is identically unhelpful %d times in a row. Re-evaluate your overall strategy.]", last.ToolName, sameResult.all), nil
 	}
 
 	return "", nil

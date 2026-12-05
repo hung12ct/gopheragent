@@ -107,6 +107,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		return 0, true
 	}
 
+	st.tracker.BeginTurn()
 	ws := newWaveState(len(scheduled))
 	al.executeToolWaves(ctx, st, ws, scheduled)
 	st.discardSpeculations(ctx)

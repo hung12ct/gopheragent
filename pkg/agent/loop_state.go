@@ -82,9 +82,11 @@ type waveState struct {
 	toolMsgs    map[string]history.Message
 	resultsByID map[string]string
 	completedMu sync.Mutex
-	fatalErr    error
-	fatalMu     sync.Mutex
 	hitlMu      sync.Mutex
+
+	// fatalErr is the anti-loop kill, set by detectLoops between waves on
+	// the loop goroutine; it ends the wave loop.
+	fatalErr error
 
 	// pending holds calls whose approval was deferred (DeferApprovals); they
 	// get no tool message this run. Guarded by completedMu.
@@ -144,16 +146,6 @@ func (ws *waveState) unfinished(wave []PendingToolCall) []PendingToolCall {
 		return wave
 	}
 	return out
-}
-
-// setFatal records the first fatal error seen by any wave goroutine.
-// First-writer-wins: subsequent calls are no-ops.
-func (ws *waveState) setFatal(err error) {
-	ws.fatalMu.Lock()
-	if ws.fatalErr == nil {
-		ws.fatalErr = err
-	}
-	ws.fatalMu.Unlock()
 }
 
 // substituteWaveArgs resolves <output_of:...> references in each call's

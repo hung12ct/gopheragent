@@ -20,12 +20,6 @@ func newToolCallID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// executeToolWaves runs the scheduled tool calls in dependency waves
-// using a fresh waveState. Substitution of <output_of:...> references
-// happens just-in-time at the start of each wave; failed substitutions
-// short-circuit with a synthesized tool-error result. A fatal error
-// recorded by any goroutine (e.g. anti-loop detector) breaks out of
-// the wave loop.
 // defaultMaxParallelToolCalls bounds concurrent tool execution within one
 // dependency wave. Wide fan-outs are the pathological case this exists for:
 // a model asking for 40 calls at once would otherwise open 40 sockets or
@@ -44,6 +38,12 @@ func (al *AgentLoop) toolCallSemaphore(waveSize int) chan struct{} {
 	return make(chan struct{}, n)
 }
 
+// executeToolWaves runs the scheduled tool calls in dependency waves.
+// Substitution of <output_of:...> references happens just-in-time at the
+// start of each wave; failed substitutions short-circuit with a synthesized
+// tool-error result. After each wave the anti-loop detector checks its calls
+// in call order (detectLoops); a kill ends the wave loop.
+//
 // ws may arrive seeded with results from an earlier run (see Resume); calls
 // that already have a result are skipped, and scheduling still sees the
 // whole turn so references to those results keep their order. A wave that
@@ -82,6 +82,7 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 		}
 		wg.Wait()
 		ws.copyDuplicateResults(dups)
+		al.detectLoops(ctx, st, ws, wave)
 
 		if ws.fatalErr != nil || len(ws.pending) > 0 {
 			break
@@ -175,13 +176,6 @@ func (al *AgentLoop) permissionFor(ctx context.Context, st *iterationState, tCal
 // targets, same emit ordering. Refactor cardinal rule: do not change
 // behavior here.
 func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws *waveState, tCall PendingToolCall) {
-	ws.fatalMu.Lock()
-	hasFatal := ws.fatalErr != nil
-	ws.fatalMu.Unlock()
-	if hasFatal {
-		return
-	}
-
 	// Plan-mode gate runs before the tool-registry lookup so
 	// exit_plan_mode can be a loop-level sentinel even when the caller
 	// did not register a concrete tool for it.
@@ -374,17 +368,6 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 		al.Cache.Put(cacheKey, content)
 	}
 
-	st.tracker.AddCall(tCall.Name, tCall.ArgsJSON, content)
-	warnMessage, loopErr := st.tracker.Detect()
-	if loopErr != nil {
-		ws.setFatal(loopErr)
-		return
-	}
-	if warnMessage != "" {
-		content += "\n\n" + warnMessage
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: "System inserted an anti-loop warning into context window."}))
-	}
-
 	ws.recordToolMsg(tCall.ID, history.Message{
 		Role:           "tool",
 		Content:        content,
@@ -393,4 +376,31 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 		IsError:        isToolErr,
 		IsInlineResult: isInlineResult,
 	}, !isToolErr)
+}
+
+// detectLoops feeds the wave's calls to the anti-loop detector in call order,
+// once every call has returned, so the outcome never depends on goroutine
+// scheduling. wave carries the model's own (unsubstituted) arguments, which
+// is what loopDetectorFromHistory hashes too. Only results with a
+// CorrelationID count: the calls that ran or hit the cache, never refusals.
+// A warning is appended to the stored result; a kill keeps the tripping
+// call's real result (it ran) and records the fatal error, which ends the
+// wave loop. Runs on the loop goroutine after wg.Wait, so ws needs no lock.
+func (al *AgentLoop) detectLoops(ctx context.Context, st *iterationState, ws *waveState, wave []PendingToolCall) {
+	for _, tc := range wave {
+		msg, ok := ws.toolMsgs[tc.ID]
+		if !ok || msg.CorrelationID == "" {
+			continue
+		}
+		warn, err := st.tracker.AddAndDetect(tc.Name, tc.ArgsJSON, msg.Content)
+		if err != nil {
+			ws.fatalErr = err
+			return
+		}
+		if warn != "" {
+			msg.Content += "\n\n" + warn
+			ws.toolMsgs[tc.ID] = msg
+			al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: "System inserted an anti-loop warning into context window."}))
+		}
+	}
 }
