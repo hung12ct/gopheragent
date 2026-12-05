@@ -496,7 +496,7 @@ func blocksFromMediaParts(caption string, parts []history.MediaPart) ([]anthropi
 			case len(p.Data) > 0:
 				mime := p.MIME
 				if mime == "" {
-					mime = "image/png"
+					mime = history.SniffImageMIME(p.Data)
 				}
 				blocks = append(blocks, anthropic.NewImageBlockBase64(mime, base64.StdEncoding.EncodeToString(p.Data)))
 			case p.URL != "":

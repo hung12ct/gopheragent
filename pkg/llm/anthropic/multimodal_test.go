@@ -141,3 +141,14 @@ func TestAnthropic_RejectsPartsOnNonUserRole(t *testing.T) {
 		})
 	}
 }
+
+func TestAnthropic_EmptyMIMEIsSniffed(t *testing.T) {
+	jpeg := []byte("\xff\xd8\xff\xe0\x00\x10JFIF")
+	blocks, err := blocksFromMediaParts("", []history.MediaPart{history.NewImagePartBytes("", jpeg)})
+	if err != nil {
+		t.Fatalf("blocksFromMediaParts: %v", err)
+	}
+	if got := string(blocks[0].OfImage.Source.OfBase64.MediaType); got != "image/jpeg" {
+		t.Fatalf("expected sniffed image/jpeg, got %q", got)
+	}
+}

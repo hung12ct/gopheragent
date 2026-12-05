@@ -429,7 +429,7 @@ func partsFromMediaParts(caption string, parts []history.MediaPart) ([]openai.Ch
 			if url == "" && len(p.Data) > 0 {
 				mime := p.MIME
 				if mime == "" {
-					mime = "image/png"
+					mime = history.SniffImageMIME(p.Data)
 				}
 				url = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(p.Data)
 			}

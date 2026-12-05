@@ -120,3 +120,14 @@ func TestGemini_RejectsPartsOnNonUserRole(t *testing.T) {
 		})
 	}
 }
+
+func TestGemini_EmptyMIMEIsSniffed(t *testing.T) {
+	jpeg := []byte("\xff\xd8\xff\xe0\x00\x10JFIF")
+	parts, err := partsFromMediaParts("", []history.MediaPart{history.NewImagePartBytes("", jpeg)})
+	if err != nil {
+		t.Fatalf("partsFromMediaParts: %v", err)
+	}
+	if got := parts[0].InlineData.MIMEType; got != "image/jpeg" {
+		t.Fatalf("expected sniffed image/jpeg, got %q", got)
+	}
+}

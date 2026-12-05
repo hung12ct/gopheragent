@@ -340,7 +340,7 @@ func (p *Provider) applySampling(config *genai.GenerateContentConfig) {
 // gemini-2.5-flash and newer).
 //
 // A non-empty caption is prepended as a text part so prompts travel
-// alongside the media. MIME defaults to image/png when unspecified.
+// alongside the media. An empty MIME is sniffed from Data (image/png for a URL).
 //
 // A part this adapter cannot render fails the whole message with
 // agent.ErrUnrenderablePart rather than being skipped; see that error's doc
@@ -361,7 +361,7 @@ func partsFromMediaParts(caption string, parts []history.MediaPart) ([]*genai.Pa
 		case history.PartImage:
 			mime := p.MIME
 			if mime == "" {
-				mime = "image/png"
+				mime = history.SniffImageMIME(p.Data)
 			}
 			switch {
 			case len(p.Data) > 0:

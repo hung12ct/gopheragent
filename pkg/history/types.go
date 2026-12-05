@@ -111,7 +111,8 @@ const (
 	// PartText is a plain-text fragment. Equivalent to the Content string when
 	// used alone; useful when interleaved with image parts.
 	PartText PartType = "text"
-	// PartImage is an image. MIME must be set (e.g. "image/png", "image/jpeg").
+	// PartImage is an image. MIME should be set (e.g. "image/png"); adapters
+	// sniff it from Data when empty (see SniffImageMIME).
 	// Exactly one of URL or Data should be populated.
 	PartImage PartType = "image"
 )
