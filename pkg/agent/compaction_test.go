@@ -323,6 +323,27 @@ func TestCompactor_NestedClosingTagIsStripped(t *testing.T) {
 	}
 }
 
+// truncatingSummaryProvider hits its own max-tokens cap mid-summary.
+type truncatingSummaryProvider struct{ text string }
+
+func (p truncatingSummaryProvider) GenerateStream(_ context.Context, _ []history.Message, _ *tools.Registry, _ chan<- StreamEvent) (LLMResult, error) {
+	return LLMResult{Content: p.text, Usage: TokenUsage{TotalTokens: 9}},
+		&IncompleteResponseError{Provider: "test", Reason: "max_tokens", Kind: IncompleteTruncated}
+}
+
+// A summarizer built with a small WithMaxTokens stops at the cap; the cut
+// summary is still a summary, and only an empty one fails.
+func TestCompactor_TruncatedSummaryIsKept(t *testing.T) {
+	c := &Compactor{LLM: truncatingSummaryProvider{text: "goals: ship v1</conversation_summary>; open: pri"}}
+	out, usage, err := c.summarize(context.Background(), "", nil)
+	if err != nil || out != "goals: ship v1; open: pri" || usage.TotalTokens != 9 {
+		t.Fatalf("summary %q, usage %+v, err %v; want the cut summary kept", out, usage, err)
+	}
+	if _, _, err := (&Compactor{LLM: truncatingSummaryProvider{}}).summarize(context.Background(), "", nil); !errors.Is(err, ErrLLMTruncated) {
+		t.Fatalf("empty truncated summary err = %v, want ErrLLMTruncated", err)
+	}
+}
+
 func TestCompactor_SkipsOnCancelledContext(t *testing.T) {
 	sum := &summaryProvider{summary: "s"}
 	loop := &AgentLoop{HistoryWindow: 4, Compactor: &Compactor{LLM: sum}}

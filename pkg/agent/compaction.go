@@ -74,7 +74,13 @@ const (
 // previous summary plus the messages being folded in. A cheaper model
 // than the agent's own is usually the right choice.
 type Compactor struct {
-	// LLM writes the summary. Required.
+	// LLM writes the summary. Required. Build it with a small output cap
+	// (the provider's WithMaxTokens; about MaxSummaryRunes/2 tokens leaves
+	// headroom at ~4 characters per token):
+	// MaxSummaryRunes only cuts the returned text, so without a cap a model
+	// that ignores the length instruction writes, and bills, a summary many
+	// times longer than what is kept. A summary the cap cuts short is kept
+	// as is, not treated as a failure.
 	LLM LLMProvider
 	// Prompt overrides the default instruction. "{MAX_RUNES}" is replaced
 	// with the summary cap.
@@ -120,7 +126,9 @@ func (c *Compactor) summarize(ctx context.Context, previous string, span []histo
 		{Role: "system", Content: prompt},
 		{Role: "user", Content: b.String()},
 	})
-	if err != nil {
+	// A summary cut by the summarizer's own max-tokens cap is still a
+	// summary, the same as one cut to MaxSummaryRunes below.
+	if err != nil && (!errors.Is(err, ErrLLMTruncated) || strings.TrimSpace(res.Content) == "") {
 		return "", res.Usage, fmt.Errorf("agent: compactor: %w", err)
 	}
 	out := strings.TrimSpace(stripSummaryClose(res.Content))
