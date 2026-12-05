@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"time"
 )
 
@@ -44,14 +45,25 @@ func DefaultRetryConfig() *RetryConfig {
 	}
 }
 
-// delay returns the backoff duration for the given attempt index (0-based).
+// delay returns the backoff duration for the given attempt index (0-based):
+// BaseDelay doubled per attempt, capped at MaxDelay, minus up to 25% random
+// jitter so sessions that failed on the same provider hiccup do not retry
+// in lockstep. It only reads r: one RetryConfig is shared by concurrent runs.
 func (r *RetryConfig) delay(attempt int) time.Duration {
-	if r.BaseDelay <= 0 {
-		r.BaseDelay = 500 * time.Millisecond
+	base := r.BaseDelay
+	if base <= 0 {
+		base = 500 * time.Millisecond
 	}
-	d := r.BaseDelay * (1 << uint(attempt)) // 500ms, 1s, 2s, 4s…
-	if r.MaxDelay > 0 && d > r.MaxDelay {
-		d = r.MaxDelay
+	maxD := r.MaxDelay
+	if maxD <= 0 {
+		maxD = 30 * time.Second
+	}
+	d := base << min(uint(attempt), 30) // 500ms, 1s, 2s, 4s…; shift bounded, overflow caught below
+	if d > maxD || d <= 0 {
+		d = maxD
+	}
+	if j := d / 4; j > 0 {
+		d -= rand.N(j)
 	}
 	return d
 }
@@ -59,7 +71,8 @@ func (r *RetryConfig) delay(attempt int) time.Duration {
 // isRetryable returns false for errors that fail identically on every
 // attempt: context-level cancellation, a provider content-policy stop
 // (deterministic for a given prompt — retrying only burns the budget), and a
-// message the adapter cannot render (the same bytes fail the same way).
+// message the adapter cannot render (the same bytes fail the same way), and
+// an auth or configuration rejection (a bad key fails every attempt).
 func isRetryable(err error) bool {
 	if err == nil {
 		return false
@@ -67,5 +80,6 @@ func isRetryable(err error) bool {
 	return !errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded) &&
 		!errors.Is(err, ErrLLMContentBlocked) &&
-		!errors.Is(err, ErrUnrenderablePart)
+		!errors.Is(err, ErrUnrenderablePart) &&
+		!errors.Is(err, ErrLLMAuth)
 }

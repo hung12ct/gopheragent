@@ -170,6 +170,8 @@ func TestIsRetryable_ProviderStopClassification(t *testing.T) {
 		// A policy stop is deterministic: every retry reproduces it.
 		{"content blocked", ErrLLMContentBlocked, false},
 		{"wrapped content blocked", fmt.Errorf("gemini: %w", ErrLLMContentBlocked), false},
+		// A rejected key fails identically on every attempt.
+		{"auth", fmt.Errorf("anthropic: %w: 401", ErrLLMAuth), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -177,5 +179,24 @@ func TestIsRetryable_ProviderStopClassification(t *testing.T) {
 				t.Fatalf("isRetryable(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
+	}
+}
+
+// delay must stay within [75%, 100%] of the capped exponential value and
+// must not write to the config: one RetryConfig is shared by every run.
+func TestRetryDelay_JitterBoundsAndNoMutation(t *testing.T) {
+	r := &RetryConfig{MaxDelay: 3 * time.Second} // BaseDelay unset: default 500ms
+	for attempt, want := range []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 3 * time.Second, 3 * time.Second} {
+		for range 50 {
+			if d := r.delay(attempt); d < want*3/4 || d > want {
+				t.Fatalf("delay(%d) = %v, want within [%v, %v]", attempt, d, want*3/4, want)
+			}
+		}
+	}
+	if r.BaseDelay != 0 {
+		t.Fatalf("delay mutated the shared config: BaseDelay = %v", r.BaseDelay)
+	}
+	if d := r.delay(200); d < 0 || d > r.MaxDelay {
+		t.Fatalf("delay(200) = %v, want capped at %v", d, r.MaxDelay)
 	}
 }
