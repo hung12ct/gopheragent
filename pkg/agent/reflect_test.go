@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -365,6 +366,27 @@ func TestReflect_ScorerErrorDiscardsRevision(t *testing.T) {
 	}
 	if got != "original" {
 		t.Fatalf("answer = %q — an unrankable revision cannot be shown to be better", got)
+	}
+}
+
+// A non-finite score is unranked: a NaN revision must not be adopted, and
+// must not poison later comparisons (score <= NaN is always false).
+func TestReflect_ScorerNaNIsUnranked(t *testing.T) {
+	provider := &reflectProvider{turns: []string{"original", "nan", "worse"}}
+	loop, _ := setup(provider)
+	loop.Reflect = 2
+	loop.Scorer = scoreByAnswer(map[string]float64{
+		"original": 50,
+		"nan":      math.NaN(),
+		"worse":    10,
+	})
+
+	got, err := loop.RunIteration(context.Background(), "s1", "q")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "original" {
+		t.Fatalf("answer = %q, want the incumbent: NaN and lower scores must both lose", got)
 	}
 }
 

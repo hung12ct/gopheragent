@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -77,13 +78,18 @@ func (al *AgentLoop) runReflectRounds(ctx context.Context, st *iterationState, m
 }
 
 // scoreCandidate ranks one candidate answer. Reports ok=false when no
-// Scorer is configured or the Scorer failed — a scorer error degrades the
-// round to unranked rather than failing the turn.
+// Scorer is configured, the Scorer failed, or it returned NaN or ±Inf — a
+// scorer error degrades the round to unranked rather than failing the
+// turn, and a non-finite score cannot be ordered (every comparison with
+// NaN is false, so it would win every later round).
 func (al *AgentLoop) scoreCandidate(ctx context.Context, st *iterationState, msgs []history.Message, answer string, round int) (float64, bool) {
 	if al.Scorer == nil {
 		return 0, false
 	}
 	score, err := al.Scorer.Score(ctx, RunResult{Answer: answer, Messages: msgs, Round: round})
+	if err == nil && (math.IsNaN(score) || math.IsInf(score, 0)) {
+		err = fmt.Errorf("non-finite score %v", score)
+	}
 	if err != nil {
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 			Message: fmt.Sprintf("Scorer failed on round %d: %v", round, err),
