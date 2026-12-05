@@ -3,54 +3,36 @@ package agent
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/tools"
 )
 
-// callLLMWithRetry runs callLLM and retries transient errors per the
-// configured RetryConfig. Retries are skipped once content has started
-// streaming (consumer has already seen partial output). Returns the
-// final content, result, and (possibly retry-exhausted) error.
+// callLLMWithRetry runs callLLM through retryLoop. Returns the final
+// content (the last non-empty attempt's), result, and (possibly
+// retry-exhausted) error.
 func (al *AgentLoop) callLLMWithRetry(ctx context.Context, st *iterationState, msgs []history.Message) (string, LLMResult, error) {
-	finalContent, result, contentEmitted, err := al.callLLM(ctx, st, msgs)
-	// The content gate applies to the first attempt too, not just to
-	// retries: once a partial answer has reached the consumer, a retry
-	// replays the whole answer into the same stream. Truncation errors
-	// always arrive this way, so without the gate every capped response
-	// would both duplicate itself and pay for a second full generation.
-	if err == nil || al.Retry == nil || contentEmitted || !isRetryable(err) {
-		return finalContent, result, err
+	a := &llmAttempt{al: al, st: st, msgs: msgs}
+	err := al.retryLoop(ctx, st, "", a.call)
+	return a.content, a.res, err
+}
+
+// llmAttempt carries one main-loop LLM call across retry attempts.
+type llmAttempt struct {
+	al      *AgentLoop
+	st      *iterationState
+	msgs    []history.Message
+	content string
+	res     LLMResult
+}
+
+func (a *llmAttempt) call(ctx context.Context) (bool, error) {
+	content, res, emitted, err := a.al.callLLM(ctx, a.st, a.msgs)
+	if content != "" {
+		a.content = content
 	}
-	for attempt := 0; attempt < al.Retry.MaxRetries; attempt++ {
-		delay := al.Retry.delay(attempt)
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
-			Message: fmt.Sprintf("LLM error (%v). Retrying in %s (attempt %d/%d)...", err, delay, attempt+1, al.Retry.MaxRetries),
-		}))
-		if al.Retry.OnAttempt != nil {
-			// 1-indexed: the user-visible "attempt 1/3" matches the loop's
-			// retry semantics ("first retry"). Hook runs synchronously so
-			// span events / metric increments stay associated with the loop
-			// goroutine.
-			al.Retry.OnAttempt(ctx, attempt+1, err, delay)
-		}
-		select {
-		case <-time.After(delay):
-		case <-ctx.Done():
-			return finalContent, result, ctx.Err()
-		}
-		var retryContent string
-		var contentEmitted bool
-		retryContent, result, contentEmitted, err = al.callLLM(ctx, st, msgs)
-		if retryContent != "" {
-			finalContent = retryContent
-		}
-		if err == nil || contentEmitted || !isRetryable(err) {
-			break
-		}
-	}
-	return finalContent, result, err
+	a.res = res
+	return emitted, err
 }
 
 // handleFinalAnswer appends the assistant's final-answer message,

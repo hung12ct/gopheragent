@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/tools"
@@ -239,6 +240,57 @@ func TestReflect_ErrorAbortsButKeepsDraft(t *testing.T) {
 	}
 	if resp != "draft answer" {
 		t.Fatalf("want 'draft answer' after failed critique, got %q", resp)
+	}
+}
+
+// flakyCritiqueProvider answers "draft", fails the first critique call
+// with a transient error, then answers "revised".
+type flakyCritiqueProvider struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (p *flakyCritiqueProvider) GenerateStream(_ context.Context, _ []history.Message, _ *tools.Registry, ch chan<- StreamEvent) (LLMResult, error) {
+	p.mu.Lock()
+	n := p.calls
+	p.calls++
+	p.mu.Unlock()
+	text := "revised"
+	switch n {
+	case 0:
+		text = "draft"
+	case 1:
+		return LLMResult{}, errors.New("529 overloaded")
+	}
+	ch <- Event(ContentEvent{Text: text})
+	return LLMResult{Content: text}, nil
+}
+
+// A critique round goes through the same retry path as the main call, so
+// one transient failure does not ship the unreviewed answer.
+func TestReflect_RoundRetriesTransientFailure(t *testing.T) {
+	p := &flakyCritiqueProvider{}
+	loop, _ := setup(p)
+	loop.Reflect = 1
+	loop.Retry = &RetryConfig{MaxRetries: 2, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}
+
+	var answer string
+	var retrySource string
+	for ev := range loop.RunText(context.Background(), "s1", "q") {
+		switch c := ev.Payload.(type) {
+		case ReflectedEvent:
+			answer = c.Text
+		case ThoughtEvent:
+			if strings.Contains(c.Message, "Retrying") {
+				retrySource = ev.Source
+			}
+		}
+	}
+	if answer != "revised" {
+		t.Fatalf("adopted %q, want the retried round's revision", answer)
+	}
+	if retrySource != "reflect:1" {
+		t.Fatalf("retry thought source = %q, want the round's source", retrySource)
 	}
 }
 

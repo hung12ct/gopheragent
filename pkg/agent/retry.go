@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"time"
 )
@@ -66,6 +67,57 @@ func (r *RetryConfig) delay(attempt int) time.Duration {
 		d -= rand.N(j)
 	}
 	return d
+}
+
+// retryLoop runs call and retries transient errors per al.Retry. call
+// reports whether it streamed content to the consumer; once it has, no
+// retry follows. The gate applies to the first attempt too: a retry would
+// replay the whole answer into the same stream, and truncation errors
+// always arrive after content, so without it every capped response would
+// duplicate itself and pay for a second full generation. source tags the
+// retry thoughts ("" for the main call, "reflect:<n>" for a critique).
+func (al *AgentLoop) retryLoop(ctx context.Context, st *iterationState, source string, call func(context.Context) (bool, error)) error {
+	emitted, err := call(ctx)
+	if err == nil || al.Retry == nil || emitted || !isRetryable(err) {
+		return err
+	}
+	for attempt := 0; attempt < al.Retry.MaxRetries; attempt++ {
+		delay := al.Retry.delay(attempt)
+		ev := Event(ThoughtEvent{
+			Message: fmt.Sprintf("LLM error (%v). Retrying in %s (attempt %d/%d)...", err, delay, attempt+1, al.Retry.MaxRetries),
+		})
+		ev.Source = source
+		al.emit(ctx, st.sessionKey, st.streamChan, ev)
+		if al.Retry.OnAttempt != nil {
+			// 1-indexed: the user-visible "attempt 1/3" matches the loop's
+			// retry semantics ("first retry"). Hook runs synchronously so
+			// span events / metric increments stay associated with the loop
+			// goroutine.
+			al.Retry.OnAttempt(ctx, attempt+1, err, delay)
+		}
+		if werr := sleepCtx(ctx, delay); werr != nil {
+			return werr
+		}
+		emitted, err = call(ctx)
+		if err == nil || emitted || !isRetryable(err) {
+			break
+		}
+	}
+	return err
+}
+
+// sleepCtx waits d or until ctx is done, returning ctx.Err() in the
+// latter case. The timer is stopped on cancel so it never outlives the
+// wait.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // isRetryable returns false for errors that fail identically on every

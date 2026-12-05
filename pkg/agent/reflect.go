@@ -121,67 +121,93 @@ func rejectionDetail(score float64, scored bool, best float64) string {
 // duration of this call so prompt cost scales linearly with rounds instead of
 // ballooning the saved history.
 //
-// Content events emitted by the provider are forwarded to streamChan tagged
-// with Source="reflect:<round>" so streaming UIs can render / filter critique
-// passes distinctly from the canonical answer. The final accumulated text is
-// returned to the caller, which is responsible for emitting the canonical
-// ReflectedEvent and deciding whether to update history.
+// The call goes through retryLoop like the main call, so a transient
+// failure is retried under RetryConfig until the round has streamed
+// content. Content events emitted by the provider are forwarded to
+// streamChan tagged with Source="reflect:<round>" so streaming UIs can
+// render / filter critique passes distinctly from the canonical answer. The
+// final accumulated text is returned to the caller, which is responsible for
+// emitting the canonical ReflectedEvent and deciding whether to update
+// history.
 func (al *AgentLoop) reflectOnce(ctx context.Context, st *iterationState, baseMsgs []history.Message, round int) (string, error) {
-	sessionKey, streamChan := st.sessionKey, st.streamChan
 	prompt := al.ReflectPrompt
 	if prompt == "" {
 		prompt = defaultReflectPrompt
 	}
-	critiqueMsgs := al.critiqueRequest(ctx, st, baseMsgs, prompt)
-
-	source := fmt.Sprintf("reflect:%d", round)
-
-	pChan := make(chan StreamEvent, 32)
-	done := make(chan struct{})
-	var buf strings.Builder
-	go func() {
-		defer close(done)
-		for ev := range pChan {
-			if p, ok := ev.Payload.(ContentEvent); ok {
-				buf.WriteString(p.Text)
-			}
-			// Don't forward usage/done from the nested call: the outer loop
-			// owns the "done" lifecycle, and the round's usage is recorded
-			// once from its LLMResult, like any other call.
-			if ev.Type == EventTypeUsage || ev.Type == EventTypeDone {
-				continue
-			}
-			tagged := ev
-			if tagged.Source == "" {
-				tagged.Source = source
-			} else {
-				tagged.Source = source + ">" + tagged.Source
-			}
-			select {
-			case streamChan <- tagged:
-				for _, h := range al.EventHandlers {
-					h(ctx, sessionKey, tagged)
-				}
-			case <-ctx.Done():
-				for range pChan {
-				}
-				return
-			}
-		}
-	}()
-
-	res, err := al.LLM.GenerateStream(ctx, critiqueMsgs, st.reqTools, pChan)
-	close(pChan)
-	<-done
-	al.recordUsage(ctx, st, res.Usage)
-
-	if err != nil {
+	a := &reflectAttempt{
+		al:     al,
+		st:     st,
+		msgs:   al.critiqueRequest(ctx, st, baseMsgs, prompt),
+		source: fmt.Sprintf("reflect:%d", round),
+	}
+	if err := al.retryLoop(ctx, st, a.source, a.call); err != nil {
 		return "", fmt.Errorf("agent: reflect round %d: %w", round, err)
 	}
-	if len(res.ToolCalls) > 0 {
+	if len(a.res.ToolCalls) > 0 {
 		return "", nil
 	}
-	return strings.TrimSpace(buf.String()), nil
+	return strings.TrimSpace(a.buf.String()), nil
+}
+
+// reflectAttempt carries one critique round across retry attempts. buf
+// and emitted are written by forward and read only after it has finished.
+type reflectAttempt struct {
+	al      *AgentLoop
+	st      *iterationState
+	msgs    []history.Message
+	source  string
+	buf     strings.Builder
+	emitted bool
+	res     LLMResult
+}
+
+// call runs one provider attempt for the round and records its usage.
+func (a *reflectAttempt) call(ctx context.Context) (bool, error) {
+	a.buf.Reset()
+	a.emitted = false
+	pChan := make(chan StreamEvent, 32)
+	done := make(chan struct{})
+	go a.forward(ctx, pChan, done)
+	res, err := a.al.LLM.GenerateStream(ctx, a.msgs, a.st.reqTools, pChan)
+	close(pChan)
+	<-done
+	a.al.recordUsage(ctx, a.st, res.Usage)
+	a.res = res
+	return a.emitted, err
+}
+
+// forward accumulates the round's content and forwards its events tagged
+// with the round's source, until pChan closes or ctx is done.
+func (a *reflectAttempt) forward(ctx context.Context, pChan <-chan StreamEvent, done chan<- struct{}) {
+	defer close(done)
+	for ev := range pChan {
+		if p, ok := ev.Payload.(ContentEvent); ok {
+			a.buf.WriteString(p.Text)
+			a.emitted = true
+		}
+		// Don't forward usage/done from the nested call: the outer loop
+		// owns the "done" lifecycle, and the round's usage is recorded
+		// once from its LLMResult, like any other call.
+		if ev.Type == EventTypeUsage || ev.Type == EventTypeDone {
+			continue
+		}
+		tagged := ev
+		if tagged.Source == "" {
+			tagged.Source = a.source
+		} else {
+			tagged.Source = a.source + ">" + tagged.Source
+		}
+		select {
+		case a.st.streamChan <- tagged:
+			for _, h := range a.al.EventHandlers {
+				h(ctx, a.st.sessionKey, tagged)
+			}
+		case <-ctx.Done():
+			for range pChan {
+			}
+			return
+		}
+	}
 }
 
 // critiqueRequest builds one critique round's request: the iteration's
