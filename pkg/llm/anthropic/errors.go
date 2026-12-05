@@ -50,8 +50,8 @@ const stopReasonContextWindow anthropic.StopReason = "model_context_window_excee
 // "end_turn", "stop_sequence", and "tool_use" are complete responses.
 // "pause_turn" is also complete — a long-running server tool asked the
 // caller to continue the turn, and the content so far is intact. An empty
-// reason means the API never reported one, treated as a clean stop so the
-// default path is unchanged.
+// reason returns nil here; the stream reader reports a stream that ended
+// without one as io.ErrUnexpectedEOF before calling this.
 func stopReasonErr(r anthropic.StopReason) error {
 	var kind agent.IncompleteKind
 	switch r {

@@ -3,6 +3,7 @@ package anthropic
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -132,6 +133,13 @@ func (p *Provider) finish(r *streamReader) error {
 			ev.Reason = agent.LimitReasonIncompleteToolUse
 		}
 		r.out <- agent.Event(ev)
+	}
+	if reason == "" {
+		// The SDK ends a stream the server closed cleanly mid-response (proxy
+		// idle timeout, load-balancer drain) without an error, so a missing
+		// stop reason is the only sign the answer is cut. Transport-class,
+		// so the retry layer treats it as transient.
+		return fmt.Errorf("anthropic: stream ended without stop_reason: %w", io.ErrUnexpectedEOF)
 	}
 	if err := stopReasonErr(reason); err != nil {
 		return err

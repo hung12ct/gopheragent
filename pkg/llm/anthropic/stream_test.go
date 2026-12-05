@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
@@ -65,6 +66,19 @@ func TestGenerateStream_ContextWindowStop(t *testing.T) {
 		if _, ok := ev.Payload.(agent.LimitExhaustedEvent); ok {
 			t.Fatal("a context-window stop must not emit a MaxTokens limit event")
 		}
+	}
+}
+
+// A stream closed cleanly before message_delta carries no stop reason; the
+// partial must not pass for a complete answer.
+func TestGenerateStream_StreamEndedWithoutStopReason(t *testing.T) {
+	frames := textStream("half an ans", "end_turn")[:4]
+	res, _, err := runStream(t, streamProvider(t, frames...))
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("want io.ErrUnexpectedEOF, got %v", err)
+	}
+	if res.Content != "half an ans" || res.Usage.PromptTokens != 10 {
+		t.Fatalf("partial result must ride along, got %+v", res)
 	}
 }
 
