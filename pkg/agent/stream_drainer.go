@@ -50,8 +50,11 @@ func (d *streamDrainer) drain(pChan <-chan StreamEvent, done chan<- struct{}) {
 // handleEvent processes one event and forwards it. Returns false when
 // ctx has cancelled and the caller should stop forwarding.
 func (d *streamDrainer) handleEvent(ev StreamEvent) bool {
-	if p, ok := ev.Payload.(ContentEvent); ok {
+	switch p := ev.Payload.(type) {
+	case ContentEvent:
 		d.buf.WriteString(p.Text)
+		d.emitted = true
+	case ToolCallReadyEvent:
 		d.emitted = true
 	}
 	d.maybeSpeculate(ev)
@@ -141,7 +144,8 @@ func (d *streamDrainer) permitSpeculation(p ToolCallReadyEvent) bool {
 // drain has signalled done.
 func (d *streamDrainer) content() string { return d.buf.String() }
 
-// contentEmitted reports whether at least one content event was
-// observed (used to decide retry safety: retries with content already
-// streamed cannot be retried without confusing the caller).
+// contentEmitted reports whether the consumer has seen any part of the
+// answer: a content event or an announced tool call (ToolCallReadyEvent).
+// Used to decide retry safety: a retry would replay that output, or
+// announce calls that never run next to the retry's own.
 func (d *streamDrainer) contentEmitted() bool { return d.emitted }

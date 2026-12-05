@@ -347,13 +347,11 @@ func TestSpeculative_OffRunsToolOnceNormally(t *testing.T) {
 	}
 }
 
-func TestSpeculative_RetryClearsStaleMap(t *testing.T) {
-	// Attempt 1 emits tool_call_ready (spawning a speculation), then the
-	// provider returns a transient error. Attempt 2 (retry) re-emits the
-	// same tool call and must NOT inherit attempt 1's speculative entry —
-	// if it did, the wave executor would reuse a result tied to a failed
-	// LLM turn. We assert count==2: attempt 1's orphaned speculation ran
-	// plus attempt 2's fresh speculation (which the wave executor reuses).
+func TestSpeculative_NoRetryAfterAnnouncedToolCall(t *testing.T) {
+	// Attempt 1 announces a tool call (spawning a speculation), then the
+	// provider fails transiently. The consumer has already been told about
+	// the call, so a retry would announce calls that never run next to the
+	// retry's own: the failure is final.
 	var count int64
 	tool := &slowCountingTool{name: "slow", delay: 2 * time.Millisecond, counter: &count}
 
@@ -362,15 +360,12 @@ func TestSpeculative_RetryClearsStaleMap(t *testing.T) {
 	loop.SpeculativeTools = true
 	loop.Retry = &RetryConfig{MaxRetries: 2, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond}
 
-	resp, err := loop.RunIteration(context.Background(), "s1", "go")
-	if err != nil {
-		t.Fatalf("unexpected error after retry: %v", err)
+	_, err := loop.RunIteration(context.Background(), "s1", "go")
+	if !errors.Is(err, ErrLLMFailure) {
+		t.Fatalf("expected ErrLLMFailure without a retry, got %v", err)
 	}
-	if resp != "final answer" {
-		t.Fatalf("expected 'final answer', got %q", resp)
-	}
-	if got := atomic.LoadInt64(&count); got != 2 {
-		t.Fatalf("expected 2 invocations (attempt-1 orphaned speculation + attempt-2 fresh), got %d", got)
+	if provider.calls != 1 {
+		t.Fatalf("expected 1 provider call (no retry after an announced tool call), got %d", provider.calls)
 	}
 }
 
