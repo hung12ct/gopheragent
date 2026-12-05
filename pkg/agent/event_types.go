@@ -576,50 +576,71 @@ type ContinuedEvent struct {
 func (ContinuedEvent) isEventPayload()            {}
 func (ContinuedEvent) eventType() StreamEventType { return EventTypeContinued }
 
-// UnknownEvent wraps an event whose Type was not recognized. It preserves
-// the raw wire bytes so forward-compatible consumers can still inspect
-// events produced by a newer version of the framework.
+// UnknownEvent wraps an event whose payload this version cannot decode: a
+// Type it does not recognize (an event from a newer framework version) or a
+// known Type whose payload does not match its schema. RawJSON holds the
+// payload bytes verbatim, and MarshalJSON writes them back unchanged, so a
+// relay that decodes and re-emits events forwards them losslessly.
 type UnknownEvent struct {
-	OriginalType StreamEventType `json:"type"`
-	RawJSON      string          `json:"raw"`
+	OriginalType StreamEventType
+	RawJSON      json.RawMessage
 }
 
 func (UnknownEvent) isEventPayload()              {}
 func (u UnknownEvent) eventType() StreamEventType { return u.OriginalType }
 
+// MarshalJSON writes the original payload bytes back verbatim (null when
+// there were none), so the wire shape survives a decode/encode round trip.
+func (u UnknownEvent) MarshalJSON() ([]byte, error) {
+	if len(u.RawJSON) == 0 {
+		return []byte("null"), nil
+	}
+	return u.RawJSON, nil
+}
+
+// decodeAs decodes raw into a T. An absent payload yields the zero value;
+// a payload that does not match T's schema reports ok=false.
+func decodeAs[T EventPayload](raw []byte) (p T, ok bool) {
+	if len(raw) == 0 {
+		return p, true
+	}
+	return p, json.Unmarshal(raw, &p) == nil
+}
+
+// decodeOrUnknown decodes raw into a T, falling back to an UnknownEvent
+// carrying the raw bytes when they do not match T's schema.
+func decodeOrUnknown[T EventPayload](t StreamEventType, raw []byte) EventPayload {
+	if p, ok := decodeAs[T](raw); ok {
+		return p
+	}
+	return UnknownEvent{OriginalType: t, RawJSON: raw}
+}
+
 // decodePayload constructs a typed payload from a JSON-encoded blob and the
-// declared event type. Errors during inner decoding fall through to an
-// UnknownEvent carrying the raw bytes, so adopters using a forward-compatible
-// reader never crash on an unfamiliar type.
+// declared event type. An unrecognized type, or a payload that fails to
+// decode into its type, yields an UnknownEvent carrying the raw bytes, so a
+// forward-compatible reader never crashes and never sees a plausible-looking
+// event with silently zeroed fields. An absent payload decodes to the
+// type's zero value.
 func decodePayload(t StreamEventType, raw []byte) EventPayload {
 	switch t {
 	case EventTypeContent:
-		var p ContentEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ContentEvent](t, raw)
 	case EventTypeThought:
-		var p ThoughtEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ThoughtEvent](t, raw)
 	case EventTypeToolCall:
-		var p ToolCallEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ToolCallEvent](t, raw)
 	case EventTypeToolProgress:
-		var p ToolProgressEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ToolProgressEvent](t, raw)
 	case EventTypeActionRequired:
-		var p ActionRequiredEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ActionRequiredEvent](t, raw)
 	case EventTypeUsage:
-		var p UsageEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[UsageEvent](t, raw)
 	case EventTypeError:
-		var p ErrorEvent
-		_ = json.Unmarshal(raw, &p)
+		p, ok := decodeAs[ErrorEvent](raw)
+		if !ok {
+			return UnknownEvent{OriginalType: t, RawJSON: raw}
+		}
 		if p.Err == nil && p.Message != "" {
 			p.Err = fmt.Errorf("agent: %s", p.Message)
 		}
@@ -627,74 +648,46 @@ func decodePayload(t StreamEventType, raw []byte) EventPayload {
 	case EventTypeDone:
 		return DoneEvent{}
 	case EventTypeReflected:
-		var p ReflectedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ReflectedEvent](t, raw)
 	case EventTypeToolCallReady:
-		var p ToolCallReadyEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ToolCallReadyEvent](t, raw)
 	case EventTypeTaskList:
-		var p TaskListEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[TaskListEvent](t, raw)
 	case EventTypeMaxItersReached:
-		var p MaxItersReachedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[MaxItersReachedEvent](t, raw)
 	case EventTypeSessionCreated:
-		var p SessionCreatedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[SessionCreatedEvent](t, raw)
 	case EventTypeLimitExhausted:
-		var p LimitExhaustedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[LimitExhaustedEvent](t, raw)
 	case EventTypeHITLDenied:
-		var p HITLDeniedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[HITLDeniedEvent](t, raw)
 	case EventTypeHITLTimedOut:
-		var p HITLTimedOutEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[HITLTimedOutEvent](t, raw)
 	case EventTypeRegenerated:
-		var p RegeneratedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[RegeneratedEvent](t, raw)
 	case EventTypeContinued:
-		var p ContinuedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ContinuedEvent](t, raw)
 	case EventTypeMemoryLoaded:
-		var p MemoryLoadedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[MemoryLoadedEvent](t, raw)
 	case EventTypeMemoryConsolidated:
-		var p MemoryConsolidatedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[MemoryConsolidatedEvent](t, raw)
 	case EventTypeCompacted:
-		var p CompactedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[CompactedEvent](t, raw)
 	case EventTypeRunCost:
-		var p RunCostEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[RunCostEvent](t, raw)
 	case EventTypeContextTrace:
-		var p ContextTraceEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ContextTraceEvent](t, raw)
 	case EventTypeDegraded:
-		var p DegradedEvent
-		_ = json.Unmarshal(raw, &p)
+		p, ok := decodeAs[DegradedEvent](raw)
+		if !ok {
+			return UnknownEvent{OriginalType: t, RawJSON: raw}
+		}
 		if p.Err == nil && len(p.Units) > 0 {
 			p.Err = &DegradedError{Units: p.Units}
 		}
 		return p
 	default:
-		return UnknownEvent{OriginalType: t, RawJSON: string(raw)}
+		return UnknownEvent{OriginalType: t, RawJSON: raw}
 	}
 }
 

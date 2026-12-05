@@ -106,6 +106,53 @@ func TestStreamEvent_RoundTripsThroughJSON(t *testing.T) {
 	}
 }
 
+func TestStreamEvent_UnknownEventReMarshalsVerbatim(t *testing.T) {
+	wire := `{"type":"future_kind","payload":{"x":1}}`
+	var ev StreamEvent
+	if err := json.Unmarshal([]byte(wire), &ev); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	out, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(out) != wire {
+		t.Fatalf("round-trip changed the event:\n got %s\nwant %s", out, wire)
+	}
+	if b, _ := json.Marshal(UnknownEvent{OriginalType: "x"}); string(b) != "null" {
+		t.Fatalf("empty UnknownEvent should marshal as null, got %s", b)
+	}
+}
+
+func TestStreamEvent_MalformedPayloadFallsBackToUnknownEvent(t *testing.T) {
+	wire := `{"type":"tool_call","payload":{"id":5,"name":"x"}}`
+	var ev StreamEvent
+	if err := json.Unmarshal([]byte(wire), &ev); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	u, ok := ev.Payload.(UnknownEvent)
+	if !ok {
+		t.Fatalf("malformed tool_call payload should decode to UnknownEvent, got %T", ev.Payload)
+	}
+	if u.OriginalType != EventTypeToolCall || string(u.RawJSON) != `{"id":5,"name":"x"}` {
+		t.Fatalf("UnknownEvent lost data: %+v", u)
+	}
+	out, _ := json.Marshal(ev)
+	if string(out) != wire {
+		t.Fatalf("malformed payload did not round-trip: %s", out)
+	}
+}
+
+func TestStreamEvent_MissingPayloadDecodesToZeroValue(t *testing.T) {
+	var ev StreamEvent
+	if err := json.Unmarshal([]byte(`{"type":"content"}`), &ev); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, ok := ev.Payload.(ContentEvent); !ok {
+		t.Fatalf("missing payload should decode to the zero ContentEvent, got %T", ev.Payload)
+	}
+}
+
 func TestStreamEvent_UnknownTypeRoundTripsThroughUnknownEvent(t *testing.T) {
 	wire := []byte(`{"type":"future_event","payload":{"foo":42}}`)
 	var got StreamEvent
