@@ -142,6 +142,7 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 	go drainer.drain(pChan, done)
 
 	toolsForCall := al.selectToolsForCall(ctx, st.sessionKey, st.streamChan, msgs)
+	st.reqMsgs, st.reqTools = msgs, toolsForCall
 	msgsForLLM := al.buildMsgsForLLM(ctx, st.sessionKey, st.iteration, msgs)
 	if al.RequestInvariant != nil {
 		st.sentMessages = msgsForLLM

@@ -38,7 +38,7 @@ func (al *AgentLoop) runReflectRounds(ctx context.Context, st *iterationState, m
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 			Message: fmt.Sprintf("Self-critique pass %d/%d...", r, al.Reflect),
 		}))
-		revised, rerr := al.reflectOnce(ctx, st.sessionKey, msgs, r, st.streamChan)
+		revised, rerr := al.reflectOnce(ctx, st, msgs, r)
 		if rerr != nil {
 			al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 				Message: fmt.Sprintf("Self-critique aborted: %v", rerr),
@@ -103,35 +103,30 @@ func rejectionDetail(score float64, scored bool, best float64) string {
 	return fmt.Sprintf("scored %.4g, not better than the kept %.4g", score, best)
 }
 
-// reflectOnce runs a single self-critique round against the conversation in
-// baseMsgs (which must already include the assistant's current answer).
+// reflectOnce runs a single self-critique round. baseMsgs is the stored
+// history ending with the assistant's current answer; the request is built
+// from the iteration's own request (st.reqMsgs: windowed, compacted and
+// pruned) plus that answer, through buildMsgsForLLM, so a critique round
+// never sends more than the call it reviews. It offers the same tools as
+// that call: the request prefix, tools included, stays byte-identical and
+// keeps the prompt cache. A reply that calls a tool is no revision.
 //
 // The synthetic critique user message is NOT persisted; it lives only for the
 // duration of this call so prompt cost scales linearly with rounds instead of
-// ballooning the saved history. Reflection is always text-only — the tool
-// registry passed to the provider is nil, so even if the model were inclined
-// to call a tool it has nothing to call.
+// ballooning the saved history.
 //
 // Content events emitted by the provider are forwarded to streamChan tagged
 // with Source="reflect:<round>" so streaming UIs can render / filter critique
 // passes distinctly from the canonical answer. The final accumulated text is
 // returned to the caller, which is responsible for emitting the canonical
 // ReflectedEvent and deciding whether to update history.
-func (al *AgentLoop) reflectOnce(
-	ctx context.Context,
-	sessionKey string,
-	baseMsgs []history.Message,
-	round int,
-	streamChan chan<- StreamEvent,
-) (string, error) {
+func (al *AgentLoop) reflectOnce(ctx context.Context, st *iterationState, baseMsgs []history.Message, round int) (string, error) {
+	sessionKey, streamChan := st.sessionKey, st.streamChan
 	prompt := al.ReflectPrompt
 	if prompt == "" {
 		prompt = defaultReflectPrompt
 	}
-
-	critiqueMsgs := make([]history.Message, 0, len(baseMsgs)+1)
-	critiqueMsgs = append(critiqueMsgs, baseMsgs...)
-	critiqueMsgs = append(critiqueMsgs, history.Message{Role: "user", Content: prompt})
+	critiqueMsgs := al.critiqueRequest(ctx, st, baseMsgs, prompt)
 
 	source := fmt.Sprintf("reflect:%d", round)
 
@@ -169,12 +164,32 @@ func (al *AgentLoop) reflectOnce(
 		}
 	}()
 
-	_, err := al.LLM.GenerateStream(ctx, critiqueMsgs, nil, pChan)
+	res, err := al.LLM.GenerateStream(ctx, critiqueMsgs, st.reqTools, pChan)
 	close(pChan)
 	<-done
 
 	if err != nil {
 		return "", fmt.Errorf("agent: reflect round %d: %w", round, err)
 	}
+	if len(res.ToolCalls) > 0 {
+		return "", nil
+	}
 	return strings.TrimSpace(buf.String()), nil
+}
+
+// critiqueRequest builds one critique round's request: the iteration's
+// request plus the current answer, augmented like any LLM call, then the
+// critique prompt. Falls back to the stored history when no LLM call
+// recorded a request (not reachable from the loop).
+func (al *AgentLoop) critiqueRequest(ctx context.Context, st *iterationState, baseMsgs []history.Message, prompt string) []history.Message {
+	if st.reqMsgs == nil {
+		out := make([]history.Message, 0, len(baseMsgs)+1)
+		out = append(out, baseMsgs...)
+		return append(out, history.Message{Role: "user", Content: prompt})
+	}
+	req := make([]history.Message, 0, len(st.reqMsgs)+1)
+	req = append(req, st.reqMsgs...)
+	req = append(req, baseMsgs[len(baseMsgs)-1])
+	req = al.buildMsgsForLLM(ctx, st.sessionKey, st.iteration, req)
+	return append(req[:len(req):len(req)], history.Message{Role: "user", Content: prompt})
 }

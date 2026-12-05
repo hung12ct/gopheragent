@@ -93,10 +93,11 @@ func TestReflect_RevisesFinalAnswer(t *testing.T) {
 	if got := len(p.capturedTools); got != 3 {
 		t.Fatalf("want 3 LLM calls (1 draft + 2 critiques), got %d", got)
 	}
-	// Reflection rounds must be invoked without a tool registry.
+	// Critique rounds offer the draft call's tools so the request prefix,
+	// tools included, stays cacheable.
 	for i := 1; i < len(p.capturedTools); i++ {
-		if p.capturedTools[i] {
-			t.Fatalf("critique call %d received tool registry; expected nil", i)
+		if p.capturedTools[i] != p.capturedTools[0] {
+			t.Fatalf("critique call %d tools = %v, draft call = %v", i, p.capturedTools[i], p.capturedTools[0])
 		}
 	}
 	// History should carry the revised answer, not the draft.
@@ -398,5 +399,34 @@ func TestReflect_AdoptedRoundCarriesItsScore(t *testing.T) {
 	}
 	if reflected[0].Score == nil || *reflected[0].Score != 7 || reflected[0].Round != 1 {
 		t.Fatalf("event = %+v, want round 1 scored 7", reflected[0])
+	}
+}
+
+// A critique round must stay inside the history window of the call it
+// reviews: sending the whole stored history overflows the context on
+// exactly the sessions the window exists for.
+func TestReflect_CritiqueRespectsHistoryWindow(t *testing.T) {
+	p := &reflectProvider{turns: []string{"draft", "revised"}}
+	sm := history.NewInMemSessionManager("sys")
+	ctx := context.Background()
+	var seed []history.Message
+	seed = append(seed, history.Message{Role: "system", Content: "sys"})
+	for i := range 20 {
+		seed = append(seed,
+			history.Message{Role: "user", Content: fmt.Sprintf("q%d", i)},
+			history.Message{Role: "assistant", Content: fmt.Sprintf("a%d", i)})
+	}
+	_ = sm.SaveHistory(ctx, "s1", seed)
+	loop := NewAgentLoop(sm, tools.NewRegistry(), p)
+	loop.Reflect = 1
+	loop.HistoryWindow = 4
+
+	if _, err := loop.RunIteration(ctx, "s1", "last"); err != nil {
+		t.Fatalf("RunIteration: %v", err)
+	}
+	draft, critique := p.lastMsgLens[0], p.lastMsgLens[1]
+	// The critique adds the answer and the prompt to the draft request.
+	if critique != draft+2 {
+		t.Fatalf("critique sent %d messages, want draft request %d + 2 (stored history is %d)", critique, draft, len(seed)+2)
 	}
 }

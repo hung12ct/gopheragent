@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
+	"github.com/hung12ct/gopheragent/pkg/tools"
 )
 
 // iterationState carries the per-iteration data shared across the
@@ -30,6 +31,14 @@ type iterationState struct {
 	// against. Only populated when RequestInvariant is set. Written and
 	// read on the loop goroutine, between which no tool goroutine runs.
 	sentMessages []history.Message
+
+	// reqMsgs and reqTools are the request the latest LLM call was built
+	// from: history after windowing, compaction and budget pruning, before
+	// buildMsgsForLLM, and the tool set offered. Self-critique rounds
+	// extend this request instead of the stored history, so they stay
+	// inside the same window and budget and reuse its prompt-cache prefix.
+	reqMsgs  []history.Message
+	reqTools *tools.Registry
 
 	// decisions holds approvals answered through Resume, keyed by tool
 	// call ID. Read-only once the waves start; nil outside Resume.
