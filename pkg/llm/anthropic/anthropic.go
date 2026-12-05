@@ -106,9 +106,6 @@ func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 }
 
 func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message, availableTools *tools.Registry, streamChan chan<- agent.StreamEvent) (agent.LLMResult, error) {
-	var systemBlocks []anthropic.TextBlockParam
-	var messages []anthropic.MessageParam
-
 	// Anthropic rejects requests where an assistant tool_use isn't
 	// immediately followed by its matching tool_result (400: "tool_use ids
 	// were found without tool_result blocks immediately after"). Adopters
@@ -120,77 +117,9 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	// per-turn history before invoking the provider.
 	memory = agent.PatchDanglingToolCalls(memory)
 
-	for _, m := range memory {
-		// Only user messages render media. Parts on any other role are
-		// rejected rather than dropped: the branches below read Content
-		// alone, so passing them through would answer from media the model
-		// never received.
-		if len(m.Parts) > 0 && m.Role != "user" {
-			return agent.LLMResult{}, fmt.Errorf("anthropic: %w: %s message carries %d media parts, which this API accepts only on user messages",
-				agent.ErrUnrenderablePart, m.Role, len(m.Parts))
-		}
-		switch m.Role {
-		case "system":
-			block := anthropic.TextBlockParam{Text: m.Content}
-			if m.CacheHint {
-				block.CacheControl = anthropic.NewCacheControlEphemeralParam()
-			}
-			systemBlocks = append(systemBlocks, block)
-		case "user":
-			var blocks []anthropic.ContentBlockParamUnion
-			if len(m.Parts) > 0 {
-				rendered, err := blocksFromMediaParts(m.Content, m.Parts)
-				if err != nil {
-					return agent.LLMResult{}, err
-				}
-				blocks = rendered
-			} else {
-				blocks = []anthropic.ContentBlockParamUnion{anthropic.NewTextBlock(m.Content)}
-			}
-			if m.CacheHint && len(blocks) > 0 {
-				stampCacheControl(&blocks[len(blocks)-1])
-			}
-			messages = append(messages, anthropic.NewUserMessage(blocks...))
-		case "assistant":
-			if len(m.ToolCalls) > 0 {
-				var blocks []anthropic.ContentBlockParamUnion
-				if m.Content != "" {
-					blocks = append(blocks, anthropic.NewTextBlock(m.Content))
-				}
-				for _, tc := range m.ToolCalls {
-					var input map[string]any
-					if err := json.Unmarshal([]byte(tc.Arguments), &input); err != nil {
-						return agent.LLMResult{}, fmt.Errorf("corrupt tool call args for %s: %w", tc.Name, err)
-					}
-					blocks = append(blocks, anthropic.ContentBlockParamUnion{
-						OfToolUse: &anthropic.ToolUseBlockParam{
-							ID:    tc.ID,
-							Name:  tc.Name,
-							Input: input,
-						},
-					})
-				}
-				if m.CacheHint && len(blocks) > 0 {
-					stampCacheControl(&blocks[len(blocks)-1])
-				}
-				messages = append(messages, anthropic.MessageParam{Role: anthropic.MessageParamRoleAssistant, Content: blocks})
-			} else {
-				blocks := []anthropic.ContentBlockParamUnion{anthropic.NewTextBlock(m.Content)}
-				if m.CacheHint {
-					stampCacheControl(&blocks[0])
-				}
-				messages = append(messages, anthropic.MessageParam{
-					Role:    anthropic.MessageParamRoleAssistant,
-					Content: blocks,
-				})
-			}
-		case "tool":
-			block := anthropic.NewToolResultBlock(m.ToolCallID, m.Content, m.IsError)
-			if m.CacheHint {
-				stampCacheControl(&block)
-			}
-			messages = append(messages, anthropic.NewUserMessage(block))
-		}
+	req, err := buildRequest(memory)
+	if err != nil {
+		return agent.LLMResult{}, err
 	}
 
 	var sdkTools []anthropic.ToolUnionParam
@@ -210,10 +139,10 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	params := anthropic.MessageNewParams{
 		Model:     p.model,
 		MaxTokens: p.MaxTokens,
-		Messages:  messages,
+		Messages:  req.messages,
 	}
-	if len(systemBlocks) > 0 {
-		params.System = systemBlocks
+	if len(req.system) > 0 {
+		params.System = req.system
 	}
 	if len(sdkTools) > 0 {
 		params.Tools = sdkTools
