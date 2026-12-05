@@ -109,6 +109,13 @@ var (
 	// supports it.
 	ErrUnrenderablePart = errors.New("agent: message carries a media part this provider cannot render")
 
+	// ErrSaveHistory wraps a SessionManager.SaveHistory failure. Every failed
+	// save ends the run: tools must not run with side effects that will not
+	// be on record, and a final answer the next turn cannot see must not be
+	// reported as done. On a run already ending with another error the two
+	// are joined, so errors.Is matches both.
+	ErrSaveHistory = errors.New("agent: save history")
+
 	// ErrContextCancelled is returned when the request context is cancelled mid-loop.
 	ErrContextCancelled = errors.New("agent: operation cancelled")
 

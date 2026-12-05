@@ -29,8 +29,8 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		// Persist before signaling so adopters that read history on the
 		// terminal event observe the durable state, not a partial in-memory
 		// snapshot. See handleFinalAnswer for the canonical sequencing.
-		al.saveSession(ctx, sessionKey, *msgs)
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("%w: %w", ErrContextCancelled, ctx.Err())))
+		saveErr := al.saveSession(ctx, sessionKey, *msgs)
+		al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(fmt.Errorf("%w: %w", ErrContextCancelled, ctx.Err()), saveErr)))
 		return 0, true
 	}
 
@@ -63,7 +63,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 	finalContent, result, err := al.callLLMWithRetry(ctx, st, msgsForLLM)
 	al.checkRequestInvariant(ctx, snap, *msgs, st.sentMessages)
 	if err != nil {
-		al.saveSession(ctx, sessionKey, *msgs)
+		saveErr := al.saveSession(ctx, sessionKey, *msgs)
 		// A cancel that lands while the provider stream is in flight surfaces
 		// as a provider error. Classify it as cancellation (not an LLM
 		// failure) so adopters' errors.Is(err, ErrContextCancelled) checks
@@ -75,11 +75,11 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 			// Mark the iteration span as cancelled so the WithTracer path agrees
 			// with the ErrorEvent stream (which classifies this as cancellation).
 			iterErr = fmt.Errorf("%w: %w", ErrContextCancelled, cause)
-			al.emit(ctx, sessionKey, streamChan, errEvent(iterErr))
+			al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(iterErr, saveErr)))
 			return 0, true
 		}
 		iterErr = err
-		al.emit(ctx, sessionKey, streamChan, errEvent(&LLMFailureError{Cause: err}))
+		al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(&LLMFailureError{Cause: err}, saveErr)))
 		return 0, true
 	}
 
@@ -91,8 +91,11 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 	}
 
 	*msgs = appendAssistantToolCallMsg(*msgs, finalContent, result.ToolCalls)
-	if err := al.Sessions.SaveHistory(ctx, sessionKey, *msgs); err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: save history: %w", err)))
+	// End before running tools when the calls cannot be recorded: their side
+	// effects would happen with nothing on record to answer for them.
+	if iterErr = al.saveSession(ctx, sessionKey, *msgs); iterErr != nil {
+		al.emit(ctx, sessionKey, streamChan, errEvent(iterErr))
+		return 0, true
 	}
 
 	ws := newWaveState(len(scheduled))
@@ -116,8 +119,8 @@ func (al *AgentLoop) recordToolTurn(ctx context.Context, st *iterationState, msg
 		// the rest, so the saved history needs no downstream repair.
 		synthesizeMissingToolErrors(ws.toolMsgs, calls, fatalAbortToolReason)
 		*msgs = appendToolResultsInOrder(*msgs, calls, ws.toolMsgs)
-		al.saveSession(ctx, st.sessionKey, *msgs)
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(fmt.Errorf("%w: %w", ErrLoopDetected, ws.fatalErr)))
+		saveErr := al.saveSession(ctx, st.sessionKey, *msgs)
+		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(withSaveErr(fmt.Errorf("%w: %w", ErrLoopDetected, ws.fatalErr), saveErr)))
 		return true, ws.fatalErr
 	}
 
@@ -126,12 +129,13 @@ func (al *AgentLoop) recordToolTurn(ctx context.Context, st *iterationState, msg
 	if len(ws.pending) > 0 {
 		// Persist even when ctx was cancelled: the saved turn is what Resume
 		// reads, possibly from another process.
-		al.saveSession(ctx, st.sessionKey, *msgs)
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(fmt.Errorf("%w: %d call(s)", ErrApprovalPending, len(ws.pending))))
-		return true, nil
+		saveErr := al.saveSession(ctx, st.sessionKey, *msgs)
+		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(withSaveErr(fmt.Errorf("%w: %d call(s)", ErrApprovalPending, len(ws.pending)), saveErr)))
+		return true, saveErr
 	}
-	if err := al.Sessions.SaveHistory(ctx, st.sessionKey, *msgs); err != nil {
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(fmt.Errorf("agent: save history: %w", err)))
+	if err := al.saveSession(ctx, st.sessionKey, *msgs); err != nil {
+		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(err))
+		return true, err
 	}
 	return false, nil
 }

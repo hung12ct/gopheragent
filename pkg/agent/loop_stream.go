@@ -4,6 +4,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"log"
@@ -879,12 +880,22 @@ func estimateTokens(msgs []history.Message) int {
 
 // saveSession persists history using the caller's ctx with cancellation
 // stripped — values (trace IDs, user IDs) propagate to value-aware session
-// backends but a cancelled request ctx will not abort persistence.
-func (al *AgentLoop) saveSession(ctx context.Context, sessionKey string, msgs []history.Message) {
-	saveCtx := context.WithoutCancel(ctx)
-	if err := al.Sessions.SaveHistory(saveCtx, sessionKey, msgs); err != nil {
-		log.Printf("[gopheragent] session save error for %q: %v", sessionKey, err)
+// backends but a cancelled request ctx will not abort persistence. A failure
+// comes back wrapping ErrSaveHistory; every caller ends the run on it.
+func (al *AgentLoop) saveSession(ctx context.Context, sessionKey string, msgs []history.Message) error {
+	if err := al.Sessions.SaveHistory(context.WithoutCancel(ctx), sessionKey, msgs); err != nil {
+		return fmt.Errorf("%w %q: %w", ErrSaveHistory, sessionKey, err)
 	}
+	return nil
+}
+
+// withSaveErr joins a failed save into the error a run is already ending
+// with, so the terminal event reports both causes.
+func withSaveErr(err, saveErr error) error {
+	if saveErr == nil {
+		return err
+	}
+	return errors.Join(err, saveErr)
 }
 
 // runLogicLoop holds the actual execution context separated from the stream proxy.
@@ -971,8 +982,8 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg his
 	existing = al.compactHistory(ctx, sessionKey, streamChan, existing)
 	msgs := append(existing, userMsg)
 	msgs = patchDanglingToolCalls(msgs)
-	if err := al.Sessions.SaveHistory(ctx, sessionKey, msgs); err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: save history: %w", err)))
+	if err := al.saveSession(ctx, sessionKey, msgs); err != nil {
+		al.emit(ctx, sessionKey, streamChan, errEvent(err))
 		return
 	}
 
@@ -1101,17 +1112,18 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 		}
 		totalToolCalls += scheduled
 		if al.MaxToolCallsPerSession > 0 && totalToolCalls >= al.MaxToolCallsPerSession {
-			al.saveSession(ctx, sessionKey, msgs)
+			saveErr := al.saveSession(ctx, sessionKey, msgs)
 			al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxToolCallsPerSession, al.MaxToolCallsPerSession, totalToolCalls))
-			al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("%w: %d/%d", ErrMaxToolCallsPerSession, totalToolCalls, al.MaxToolCallsPerSession)))
+			capErr := fmt.Errorf("%w: %d/%d", ErrMaxToolCallsPerSession, totalToolCalls, al.MaxToolCallsPerSession)
+			al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(capErr, saveErr)))
 			return
 		}
 	}
 
-	al.saveSession(ctx, sessionKey, msgs)
+	saveErr := al.saveSession(ctx, sessionKey, msgs)
 	al.emit(ctx, sessionKey, streamChan, Event(MaxItersReachedEvent{Limit: al.MaxIters}))
 	al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxIters, al.MaxIters, al.MaxIters))
-	al.emit(ctx, sessionKey, streamChan, errEvent(ErrMaxIterations))
+	al.emit(ctx, sessionKey, streamChan, errEvent(withSaveErr(ErrMaxIterations, saveErr)))
 }
 
 // limitExhaustedEvent constructs a typed LimitExhaustedEvent stream frame.

@@ -67,8 +67,8 @@ func (al *AgentLoop) regenerateLogicLoop(ctx context.Context, sessionKey string,
 	}
 	userMsg := existing[userIdx]
 	truncatedAt := history.SafeTruncate(existing, userIdx)
-	if err := al.Sessions.SaveHistory(ctx, sessionKey, existing[:truncatedAt:truncatedAt]); err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: regenerate: save history: %w", err)))
+	if err := al.saveSession(ctx, sessionKey, existing[:truncatedAt:truncatedAt]); err != nil {
+		al.emit(ctx, sessionKey, streamChan, errEvent(err))
 		return
 	}
 	streamChan <- regeneratedEvent(lastAssistantIndex(existing), truncatedAt)
@@ -145,8 +145,8 @@ func (al *AgentLoop) continueLogicLoop(ctx context.Context, sessionKey string, s
 		return
 	}
 	msgs = patchDanglingToolCalls(msgs)
-	if err := al.Sessions.SaveHistory(ctx, sessionKey, msgs); err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: continue: save history: %w", err)))
+	if err := al.saveSession(ctx, sessionKey, msgs); err != nil {
+		al.emit(ctx, sessionKey, streamChan, errEvent(err))
 		return
 	}
 

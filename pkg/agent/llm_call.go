@@ -63,11 +63,17 @@ func (al *AgentLoop) handleFinalAnswer(ctx context.Context, st *iterationState, 
 	if al.Reflect > 0 && finalContent != "" {
 		msgs[len(msgs)-1].Content = al.runReflectRounds(ctx, st, msgs, finalContent)
 	}
-	al.saveSession(ctx, st.sessionKey, msgs)
+	saveErr := al.saveSession(ctx, st.sessionKey, msgs)
 	// Degraded precedes Done rather than replacing it: the answer is real
 	// and consumers that gate on Done must still see it. No-op unless a
 	// tool reported a partial success this Run.
 	al.emitDegradedIfAny(ctx, st.sessionKey, st.streamChan)
+	if saveErr != nil {
+		// The answer streamed but is not on record: the next turn will not
+		// see it, so the run ends in an error rather than Done.
+		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(saveErr))
+		return
+	}
 	al.emit(ctx, st.sessionKey, st.streamChan, Event(DoneEvent{}))
 }
 
