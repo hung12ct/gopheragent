@@ -43,6 +43,16 @@ func (b *requestBuilder) add(m *history.Message) error {
 		if blank(m.Content) {
 			return nil
 		}
+		if len(b.messages) > 0 {
+			// A system message after the conversation started (a soft-landing
+			// nudge, a host's mid-run instruction) stays where it is, as user
+			// text: hoisting it would move it before the turns it follows and
+			// change the system prompt, the head of the prompt-cache prefix,
+			// so the call would re-write the whole cache. push puts it after
+			// the round's tool_result blocks.
+			b.push(anthropic.MessageParamRoleUser, m.CacheHint, anthropic.NewTextBlock("<system>\n"+m.Content+"\n</system>"))
+			return nil
+		}
 		block := anthropic.TextBlockParam{Text: m.Content}
 		if m.CacheHint {
 			block.CacheControl = anthropic.NewCacheControlEphemeralParam()

@@ -132,3 +132,30 @@ func TestBuildRequest_EmptyToolArgsBecomeEmptyObject(t *testing.T) {
 		t.Fatal("non-object arguments must still be rejected")
 	}
 }
+
+// A system message after the conversation started is sent in place as user
+// text, after the round's tool results, instead of being hoisted into the
+// system prompt (which would also bust the prompt cache).
+func TestBuildRequest_LateSystemMessageStaysInPlace(t *testing.T) {
+	memory := []history.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "q"},
+		{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "a", Name: "f", Arguments: `{}`}}},
+		{Role: "tool", ToolCallID: "a", Content: "ra"},
+		{Role: "system", Content: "wrap up"},
+	}
+	assertWire(t, memory, `[
+		{"role":"user","content":[{"type":"text","text":"q"}]},
+		{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"f","input":{}}]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"a","is_error":false,"content":[{"type":"text","text":"ra"}]},
+			{"type":"text","text":"<system>\nwrap up\n</system>"}]}
+	]`)
+	req, err := buildRequest(memory)
+	if err != nil {
+		t.Fatalf("buildRequest: %v", err)
+	}
+	if len(req.system) != 1 || req.system[0].Text != "sys" {
+		t.Fatalf("system prompt must hold only the leading system message, got %+v", req.system)
+	}
+}
