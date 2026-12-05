@@ -154,7 +154,9 @@ func (r *RetryConfig) maxDelay() time.Duration {
 // attempt: context-level cancellation, a provider content-policy stop
 // (deterministic for a given prompt — retrying only burns the budget), and a
 // message the adapter cannot render (the same bytes fail the same way), and
-// an auth or configuration rejection (a bad key fails every attempt).
+// an auth or configuration rejection (a bad key fails every attempt), and a
+// context-window stop (the same request overflows the same window; the fix
+// is a smaller request, not another attempt).
 func isRetryable(err error) bool {
 	if err == nil {
 		return false
@@ -163,5 +165,6 @@ func isRetryable(err error) bool {
 		!errors.Is(err, context.DeadlineExceeded) &&
 		!errors.Is(err, ErrLLMContentBlocked) &&
 		!errors.Is(err, ErrUnrenderablePart) &&
-		!errors.Is(err, ErrLLMAuth)
+		!errors.Is(err, ErrLLMAuth) &&
+		!errors.Is(err, ErrLLMContextWindow)
 }

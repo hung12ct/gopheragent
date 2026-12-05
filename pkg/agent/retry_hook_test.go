@@ -172,6 +172,7 @@ func TestIsRetryable_ProviderStopClassification(t *testing.T) {
 		{"wrapped content blocked", fmt.Errorf("gemini: %w", ErrLLMContentBlocked), false},
 		// A rejected key fails identically on every attempt.
 		{"auth", fmt.Errorf("anthropic: %w: 401", ErrLLMAuth), false},
+		{"context window", fmt.Errorf("anthropic: %w", ErrLLMContextWindow), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
