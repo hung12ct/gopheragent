@@ -489,12 +489,15 @@ type AgentLoop struct {
 	// WithRequestInvariant in development and staging.
 	RequestInvariant RequestViolationFunc
 
-	// AutoCacheSystem, when true, stamps Message.CacheHint=true on the first
-	// system message of every LLM call. On Anthropic this promotes the
-	// entire system prompt into the prompt-cache prefix, typically cutting
-	// input-token cost on that block to ~10% of normal for repeat turns
-	// within a 5-minute window. Ignored by providers that don't honor
-	// CacheHint (OpenAI, Gemini). Idempotent.
+	// AutoCacheSystem, when true, stamps Message.CacheHint=true on two
+	// messages of every LLM call: the first system message, and the last
+	// stored message (before the soft-landing hint and dynamic context,
+	// which change per call). On Anthropic the first breakpoint caches the
+	// system prompt; the second rolls with the conversation, so each ReAct
+	// iteration reads everything up to the previous call's tail from the
+	// cache (~10% of the input price) instead of re-sending the whole tool
+	// loop at full price. Ignored by providers that don't honor CacheHint
+	// (OpenAI, Gemini). Idempotent.
 	//
 	// NewAgentLoop defaults this to true — struct-literal construction
 	// (&AgentLoop{...}) gets zero-value false and must opt in explicitly.

@@ -315,8 +315,9 @@ func WithRequestInvariant(onViolation RequestViolationFunc) Option {
 }
 
 // WithoutAutoCacheSystem disables the auto-stamp of CacheHint=true on
-// the first system message of every LLM call. Default behavior is to
-// stamp (Anthropic prompt-cache prefix). Disable when you manage cache
+// the first system message and the last stored message of every LLM call.
+// Default behavior is to stamp both (Anthropic prompt-cache prefix plus a
+// rolling conversation breakpoint). Disable when you manage cache
 // breakpoints by hand.
 func WithoutAutoCacheSystem() Option {
 	return func(al *AgentLoop) { al.AutoCacheSystem = false }

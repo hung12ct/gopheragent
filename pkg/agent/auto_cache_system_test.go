@@ -67,6 +67,39 @@ func TestAutoCacheSystem_StructLiteralDefaultsOff(t *testing.T) {
 	}
 }
 
+// The rolling breakpoint goes on the last stored message, ahead of the
+// per-call injections (soft landing, dynamic context) that would break the
+// prefix: each call then reads everything up to the previous call's tail
+// from the cache. Exactly two breakpoints, and the caller's slice untouched.
+func TestAutoCacheSystem_StampsStoredTail(t *testing.T) {
+	al := &AgentLoop{
+		AutoCacheSystem: true,
+		MaxIters:        5,
+		DynamicContext:  func(context.Context, string) string { return "today" },
+	}
+	msgs := []history.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "q"},
+		{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "c1", Name: "t"}}},
+		{Role: "tool", ToolCallID: "c1", Content: "result"},
+	}
+	out := al.buildMsgsForLLM(context.Background(), "s", 4, msgs) // soft-landing iteration
+	var stamped []int
+	for i, m := range out {
+		if m.CacheHint {
+			stamped = append(stamped, i)
+		}
+	}
+	if len(stamped) != 2 || stamped[0] != 0 || out[stamped[1]].ToolCallID != "c1" {
+		t.Fatalf("breakpoints at %v in %d messages, want the system prompt and the stored tail", stamped, len(out))
+	}
+	for i, m := range msgs {
+		if m.CacheHint {
+			t.Fatalf("stamp leaked into the caller's message %d", i)
+		}
+	}
+}
+
 func TestAutoCacheSystem_DoesNotLeakIntoSessionHistory(t *testing.T) {
 	provider := &cacheHintCapturingProvider{}
 	sm := history.NewInMemSessionManager("base prompt")

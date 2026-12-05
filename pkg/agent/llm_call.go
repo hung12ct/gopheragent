@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/tools"
@@ -186,25 +187,45 @@ func (al *AgentLoop) selectToolsForCall(ctx context.Context, sessionKey string, 
 
 // buildMsgsForLLM produces the slice handed to LLM.GenerateStream by
 // chaining the system-prompt augmentations (soft landing, tool chaining
-// hint, plan mode hint, dynamic context) and stamping AutoCacheSystem
-// when enabled. The returned slice is safe to pass to providers — the
-// caller's msgs is never mutated even when the chain takes the alias
-// fast path.
+// hint, plan mode hint, dynamic context) and stamping the AutoCacheSystem
+// breakpoints when enabled. The returned slice is safe to pass to
+// providers — the caller's msgs is never mutated even when the chain takes
+// the alias fast path.
 func (al *AgentLoop) buildMsgsForLLM(ctx context.Context, sessionKey string, iteration int, msgs []history.Message) []history.Message {
+	owned := false
+	if al.AutoCacheSystem {
+		// The tail breakpoint goes on before the per-call injections,
+		// which change from call to call and would break the prefix.
+		msgs, owned = withTailCacheHint(msgs)
+	}
 	msgsForLLM := withSoftLandingHint(iteration, al.MaxIters, msgs)
 	msgsForLLM = al.withMemoryNotesInSystem(ctx, msgsForLLM)
 	msgsForLLM = al.withToolChainingHint(msgsForLLM)
 	msgsForLLM = al.withPlanModeHint(sessionKey, msgsForLLM)
 	msgsForLLM = al.withDynamicContext(ctx, sessionKey, msgsForLLM)
 	if al.AutoCacheSystem && len(msgsForLLM) > 0 && msgsForLLM[0].Role == "system" && !msgsForLLM[0].CacheHint {
-		// Copy before stamping: msgsForLLM can alias the input slice
-		// when no upstream hint needed a fresh allocation. Mutating the
-		// alias would leak CacheHint into the caller's session-loaded
-		// slice.
-		stamped := make([]history.Message, len(msgsForLLM))
-		copy(stamped, msgsForLLM)
-		stamped[0].CacheHint = true
-		msgsForLLM = stamped
+		// Copy before stamping unless the slice is already ours:
+		// msgsForLLM can alias the input slice when no stage needed a
+		// fresh allocation, and mutating the alias would leak CacheHint
+		// into the caller's session-loaded slice.
+		if !owned {
+			msgsForLLM = slices.Clone(msgsForLLM)
+		}
+		msgsForLLM[0].CacheHint = true
 	}
 	return msgsForLLM
+}
+
+// withTailCacheHint returns msgs with CacheHint set on its last message,
+// copying first, and reports whether it copied. A breakpoint on the newest
+// stored message lets every call read the previous call's whole prefix
+// from the prompt cache instead of re-sending the conversation at full
+// price.
+func withTailCacheHint(msgs []history.Message) ([]history.Message, bool) {
+	if len(msgs) == 0 || msgs[len(msgs)-1].CacheHint {
+		return msgs, false
+	}
+	out := slices.Clone(msgs)
+	out[len(out)-1].CacheHint = true
+	return out, true
 }
