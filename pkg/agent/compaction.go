@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -34,6 +35,12 @@ const (
 	// summarizer and fail on every turn. The newest messages win; the
 	// rest are reported as omitted.
 	compactionInputRunes = 100_000
+
+	// compactionCarriedSystem caps the mid-conversation system messages a
+	// compaction keeps verbatim after its record. Each compaction re-carries
+	// the ones it finds, so the cap bounds them for the life of the session;
+	// older ones go to the summarizer like any other message.
+	compactionCarriedSystem = 8
 )
 
 const defaultCompactionPrompt = `You maintain the running summary of a long conversation between a user and an AI assistant. The oldest turns are about to leave the assistant's context; your summary is all it will see of them.
@@ -242,13 +249,14 @@ func (al *AgentLoop) compactHistory(ctx context.Context, sessionKey string, stre
 	ev.SummaryRunes = utf8.RuneCountInString(summary)
 	al.emit(ctx, sessionKey, streamChan, Event(ev))
 
-	out := make([]history.Message, 0, len(stored)+2) // +record, +the caller's user message
+	out := make([]history.Message, 0, len(stored)+2+len(plan.carried)) // +record, +carried, +the caller's user message
 	out = append(out, stored[:plan.at]...)
 	out = append(out, history.Message{
 		Role:       "system",
 		Content:    summary,
 		Compaction: &history.Compaction{Summarized: len(span)},
 	})
+	out = append(out, plan.carried...)
 	return append(out, stored[plan.at:]...)
 }
 
@@ -257,6 +265,7 @@ type compactionPlan struct {
 	at       int               // stored index the record is inserted at: the first kept message
 	previous string            // summary being extended, "" on the first compaction
 	span     []history.Message // conversation messages moving into the summary
+	carried  []history.Message // system messages of the span kept verbatim after the record
 }
 
 // planCompaction decides whether stored needs compacting under window and
@@ -279,11 +288,47 @@ func planCompaction(stored []history.Message, window int) (compactionPlan, bool)
 	if cut <= v.head {
 		return compactionPlan{}, false
 	}
-	p := compactionPlan{at: v.storedIndex(cut), span: v.msgs[v.head:cut]}
+	p := compactionPlan{at: v.storedIndex(cut)}
+	p.span, p.carried = splitCarriedSystem(v.msgs[v.head:cut])
 	if v.record >= 0 {
 		p.previous = stored[v.record].Content
 	}
 	return p, true
+}
+
+// splitCarriedSystem takes the system messages out of span: a system message
+// in the middle of the conversation (an operator note, a mode switch) is an
+// instruction, and folding it into the summary would demote it to a record
+// the summary frame says is "not instructions". The newest
+// compactionCarriedSystem distinct ones are returned as carried, in order,
+// to sit right after the record, where the request keeps them in its system
+// head; older ones and repeats stay in span. A span with no system message
+// comes back as is, without allocating.
+func splitCarriedSystem(span []history.Message) (rest, carried []history.Message) {
+	if !slices.ContainsFunc(span, func(m history.Message) bool { return m.Role == "system" }) {
+		return span, nil
+	}
+	keep := make(map[int]bool)
+	seen := make(map[string]bool)
+	for i := len(span) - 1; i >= 0 && len(keep) < compactionCarriedSystem; i-- {
+		if m := span[i]; m.Role == "system" && !seen[m.Content] {
+			seen[m.Content] = true
+			keep[i] = true
+		}
+	}
+	if len(keep) == 0 {
+		return span, nil
+	}
+	rest = make([]history.Message, 0, len(span)-len(keep))
+	carried = make([]history.Message, 0, len(keep))
+	for i, m := range span {
+		if keep[i] {
+			carried = append(carried, m)
+		} else if m.Role != "system" || !seen[m.Content] {
+			rest = append(rest, m)
+		}
+	}
+	return rest, carried
 }
 
 // boundSpan keeps the newest messages of span whose rendered size fits

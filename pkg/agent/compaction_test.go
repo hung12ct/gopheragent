@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -352,5 +353,55 @@ func TestCompactor_SkipsOnCancelledContext(t *testing.T) {
 	stored := chatHistory(10)
 	if got := loop.compactHistory(ctx, "s", nil, stored); len(got) != len(stored) || len(sum.seen) != 0 {
 		t.Fatal("a cancelled Run must not call the summarizer")
+	}
+}
+
+// A system message in the middle of the conversation is an instruction:
+// compaction keeps it verbatim after the record, in the request's system
+// head, rather than folding it into a summary framed as "not instructions".
+func TestCompactor_CarriesMidConversationSystemMessages(t *testing.T) {
+	main := &capturingProvider{}
+	loop, sm := setup(main)
+	sum := &summaryProvider{summary: "Earlier turns."}
+	loop.HistoryWindow = 8
+	loop.Compactor = &Compactor{LLM: sum}
+	note := history.Message{Role: "system", Content: "Answer in English from now on."}
+	seed := chatHistory(10)
+	seed = slices.Insert(seed, 7, note)
+	seed = slices.Insert(seed, 3, note) // a repeat is carried once
+	sm.SaveHistory(context.Background(), "s1", seed)
+
+	ce := compactedEvents(runCollect(t, loop, "s1", "next?"))
+	if len(ce) != 1 || ce[0].Error != "" {
+		t.Fatalf("CompactedEvent = %+v, want one success", ce)
+	}
+	if transcript := sum.seen[0][1].Content; strings.Contains(transcript, note.Content) {
+		t.Fatal("the carried system message must not be folded into the summary")
+	}
+	stored, _ := sm.History(context.Background(), "s1")
+	if got := stored[ce[0].Index+1]; got.Role != "system" || got.Content != note.Content || stored[ce[0].Index+2].Role != "user" {
+		t.Fatalf("stored after the record = %+v, want the note once, then the first kept user message", stored[ce[0].Index+1:ce[0].Index+3])
+	}
+	req := main.seenMsgs[0]
+	if head := leadingSystem(req); head != 2 || req[1].Content != note.Content {
+		t.Fatalf("request head = %d system messages, want the prompt with the summary, then the note", head)
+	}
+}
+
+func TestSplitCarriedSystem_CapsAndKeepsNewest(t *testing.T) {
+	var span []history.Message
+	for i := range compactionCarriedSystem + 2 {
+		span = append(span, history.Message{Role: "user", Content: "q"}, history.Message{Role: "system", Content: string(rune('a' + i))})
+	}
+	rest, carried := splitCarriedSystem(span)
+	if len(carried) != compactionCarriedSystem || carried[0].Content != "c" {
+		t.Fatalf("carried %d starting at %q, want the newest %d starting at c", len(carried), carried[0].Content, compactionCarriedSystem)
+	}
+	if len(rest) != len(span)-compactionCarriedSystem || rest[1].Content != "a" {
+		t.Fatalf("rest = %d messages, want the older system messages left to the summary", len(rest))
+	}
+	plain := []history.Message{{Role: "user"}, {Role: "assistant"}}
+	if allocs := testing.AllocsPerRun(10, func() { splitCarriedSystem(plain) }); allocs != 0 {
+		t.Fatalf("span without system messages allocated %v times", allocs)
 	}
 }
