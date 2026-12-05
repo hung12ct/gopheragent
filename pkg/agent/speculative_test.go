@@ -81,7 +81,7 @@ func TestSpawnSpeculative_CachesResult(t *testing.T) {
 	store := newSpeculativeMap()
 	var mu sync.Mutex
 
-	loop.spawnSpeculative(context.Background(), "c1", "echo", `"hi"`, &mu, store)
+	loop.spawnSpeculative(context.Background(), "c1", "echo", `"hi"`, &mu, store, nil)
 
 	mu.Lock()
 	sm, ok := store["c1"]
@@ -111,7 +111,7 @@ func TestSpawnSpeculative_CancelAbortsTool(t *testing.T) {
 	store := newSpeculativeMap()
 	var mu sync.Mutex
 
-	loop.spawnSpeculative(context.Background(), "c1", "blocker", `{}`, &mu, store)
+	loop.spawnSpeculative(context.Background(), "c1", "blocker", `{}`, &mu, store, nil)
 
 	mu.Lock()
 	sm := store["c1"]
@@ -157,7 +157,7 @@ func TestSpawnSpeculative_MissingToolSurfacesError(t *testing.T) {
 	store := newSpeculativeMap()
 	var mu sync.Mutex
 
-	loop.spawnSpeculative(context.Background(), "c1", "ghost", `{}`, &mu, store)
+	loop.spawnSpeculative(context.Background(), "c1", "ghost", `{}`, &mu, store, nil)
 
 	mu.Lock()
 	sm := store["c1"]

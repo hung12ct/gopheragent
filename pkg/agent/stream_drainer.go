@@ -18,6 +18,13 @@ type streamDrainer struct {
 	ctx     context.Context
 	buf     strings.Builder
 	emitted bool
+
+	// ready counts tool_call_ready events, in call order, so calls past
+	// MaxToolCallsPerTurn (which applyToolCallBudget drops) never start.
+	ready int
+	// specSlots bounds concurrent speculations by MaxParallelToolCalls;
+	// nil when uncapped. Allocated on the first speculation only.
+	specSlots chan struct{}
 }
 
 // newStreamDrainer constructs a drainer for one LLM call.
@@ -66,13 +73,45 @@ func (d *streamDrainer) maybeSpeculate(ev StreamEvent) {
 	if !ok {
 		return
 	}
+	idx := d.ready
+	d.ready++
+	if limit := d.al.MaxToolCallsPerTurn; limit > 0 && idx >= limit {
+		// Past the per-turn cap: the call will be dropped, so running it
+		// would leave side effects for a result nobody reads.
+		return
+	}
 	if !d.al.shouldSpeculate(d.st.sessionKey, p.ID, p.Name, p.ArgsJSON) {
 		return
 	}
 	if !d.permitSpeculation(p) {
 		return
 	}
-	d.al.spawnSpeculative(d.ctx, p.ID, p.Name, p.ArgsJSON, d.st.specMu, d.st.specMap)
+	release, ok := d.acquireSpecSlot()
+	if !ok {
+		// Every slot is busy: leave the call to the wave executor, which
+		// applies the same cap, rather than block the token stream.
+		return
+	}
+	d.al.spawnSpeculative(d.ctx, p.ID, p.Name, p.ArgsJSON, d.st.specMu, d.st.specMap, release)
+}
+
+// acquireSpecSlot takes a speculation slot without blocking. The returned
+// release is nil when no cap applies.
+func (d *streamDrainer) acquireSpecSlot() (release func(), ok bool) {
+	n := d.al.MaxParallelToolCalls
+	if n <= 0 {
+		return nil, true
+	}
+	if d.specSlots == nil {
+		d.specSlots = make(chan struct{}, n)
+	}
+	select {
+	case d.specSlots <- struct{}{}:
+		slots := d.specSlots
+		return func() { <-slots }, true
+	default:
+		return nil, false
+	}
 }
 
 // permitSpeculation reports whether the permission policy lets p run

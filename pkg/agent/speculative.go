@@ -92,7 +92,11 @@ func (al *AgentLoop) spawnSpeculative(
 	id, name, argsJSON string,
 	mu *sync.Mutex,
 	store map[string]*speculativeExec,
+	release func(),
 ) {
+	if release == nil {
+		release = func() {}
+	}
 	specCtx, cancel := context.WithCancel(ctx)
 	sm := &speculativeExec{
 		id:     id,
@@ -106,6 +110,7 @@ func (al *AgentLoop) spawnSpeculative(
 		// cheap to guard against) — skip silently.
 		cancel()
 		mu.Unlock()
+		release()
 		return
 	}
 	store[id] = sm
@@ -116,10 +121,12 @@ func (al *AgentLoop) spawnSpeculative(
 		sm.err = &ToolNotFoundError{ToolName: name}
 		close(sm.doneCh)
 		cancel()
+		release()
 		return
 	}
 
 	go func() {
+		defer release()
 		defer cancel()
 		defer close(sm.doneCh)
 		// Run with the speculation-scoped ctx — no progress reporter, no
