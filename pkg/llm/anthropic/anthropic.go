@@ -400,7 +400,9 @@ func stampCacheControl(block *anthropic.ContentBlockParamUnion) {
 // text block so plain prompts like "What's in this image?" ride along with
 // the image.
 //
-// Raw bytes are base64-encoded; URLs pass through as URLImageSourceParam.
+// Raw bytes are base64-encoded; URLs pass through as URLImageSourceParam,
+// except base64 data: URIs, which become base64 sources (the API fetches URL
+// sources over HTTP and rejects a data: URI).
 //
 // A part this adapter cannot render fails the whole message with
 // agent.ErrUnrenderablePart. Skipping it was the earlier behavior and was
@@ -429,7 +431,11 @@ func blocksFromMediaParts(caption string, parts []history.MediaPart) ([]anthropi
 				}
 				blocks = append(blocks, anthropic.NewImageBlockBase64(mime, base64.StdEncoding.EncodeToString(p.Data)))
 			case p.URL != "":
-				blocks = append(blocks, anthropic.NewImageBlock(anthropic.URLImageSourceParam{URL: p.URL}))
+				block, err := urlImageBlock(p.URL, p.MIME)
+				if err != nil {
+					return nil, fmt.Errorf("anthropic: %w: part %d: %w", agent.ErrUnrenderablePart, i, err)
+				}
+				blocks = append(blocks, block)
 			default:
 				return nil, fmt.Errorf("anthropic: %w: part %d is an image with neither URL nor Data", agent.ErrUnrenderablePart, i)
 			}
@@ -441,6 +447,37 @@ func blocksFromMediaParts(caption string, parts []history.MediaPart) ([]anthropi
 		return nil, fmt.Errorf("anthropic: %w: %d parts produced no renderable content", agent.ErrUnrenderablePart, len(parts))
 	}
 	return blocks, nil
+}
+
+// urlImageBlock renders an image URL. A base64 data: URI becomes a base64
+// source with its payload passed through as is; its MIME type comes from the
+// URI, then from mime, then from sniffing the payload. A data: URI that is
+// not base64 is an error.
+func urlImageBlock(url, mime string) (anthropic.ContentBlockParamUnion, error) {
+	rest, ok := strings.CutPrefix(url, "data:")
+	if !ok {
+		return anthropic.NewImageBlock(anthropic.URLImageSourceParam{URL: url}), nil
+	}
+	meta, payload, ok := strings.Cut(rest, ",")
+	if !ok || !strings.HasSuffix(meta, ";base64") {
+		return anthropic.ContentBlockParamUnion{}, errors.New("data: URI is not base64-encoded")
+	}
+	if uriMIME, _, _ := strings.Cut(meta, ";"); uriMIME != "" {
+		mime = uriMIME
+	}
+	if mime == "" {
+		mime = sniffBase64Image(payload)
+	}
+	return anthropic.NewImageBlockBase64(mime, payload), nil
+}
+
+// sniffBase64Image sniffs the image type from the start of a base64 payload,
+// decoding only the bytes content sniffing reads (680 chars = 510 bytes).
+func sniffBase64Image(payload string) string {
+	var buf [510]byte
+	head := payload[:min(len(payload), base64.StdEncoding.EncodedLen(len(buf)))]
+	n, _ := base64.StdEncoding.Decode(buf[:], []byte(head))
+	return history.SniffImageMIME(buf[:n])
 }
 
 // inputSchema returns the SDK form of a tool's parameter schema. A

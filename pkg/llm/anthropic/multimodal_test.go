@@ -152,3 +152,42 @@ func TestAnthropic_EmptyMIMEIsSniffed(t *testing.T) {
 		t.Fatalf("expected sniffed image/jpeg, got %q", got)
 	}
 }
+
+func TestAnthropic_DataURIBecomesBase64Source(t *testing.T) {
+	jpeg := []byte("\xff\xd8\xff\xe0\x00\x10JFIF")
+	payload := base64.StdEncoding.EncodeToString(jpeg)
+	tests := []struct{ name, mime, url, want string }{
+		{"mime from uri", "", "data:image/png;base64," + payload, "image/png"},
+		{"mime from part", "image/gif", "data:;base64," + payload, "image/gif"},
+		{"mime sniffed", "", "data:;base64," + payload, "image/jpeg"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			blocks, err := blocksFromMediaParts("", []history.MediaPart{history.NewImagePartURL(tt.mime, tt.url)})
+			if err != nil {
+				t.Fatalf("blocksFromMediaParts: %v", err)
+			}
+			src := blocks[0].OfImage.Source.OfBase64
+			if src == nil {
+				t.Fatalf("want a base64 source, got %+v", blocks[0].OfImage.Source)
+			}
+			if string(src.MediaType) != tt.want || src.Data != payload {
+				t.Fatalf("got (%q, %q), want (%q, payload unchanged)", src.MediaType, src.Data, tt.want)
+			}
+		})
+	}
+}
+
+func TestAnthropic_NonBase64DataURIIsUnrenderable(t *testing.T) {
+	_, err := blocksFromMediaParts("", []history.MediaPart{history.NewImagePartURL("image/svg+xml", "data:image/svg+xml,<svg/>")})
+	if !errors.Is(err, agent.ErrUnrenderablePart) {
+		t.Fatalf("want ErrUnrenderablePart, got %v", err)
+	}
+}
+
+func TestSniffBase64Image_LongPayload(t *testing.T) {
+	data := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 4096)...)
+	if got := sniffBase64Image(base64.StdEncoding.EncodeToString(data)); got != "image/png" {
+		t.Fatalf("got %q", got)
+	}
+}
