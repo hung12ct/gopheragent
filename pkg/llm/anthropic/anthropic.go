@@ -112,6 +112,12 @@ func WithTopP(v float64) Option {
 
 // New creates a Claude-backed provider.
 // Auto-discovers ANTHROPIC_API_KEY from environment if apiKey is empty.
+//
+// The SDK's own retries are turned off, so the agent loop's RetryConfig is
+// the only retry layer: two stacked layers multiply attempts and hide the
+// failures from the loop's accounting. Status errors expose the server's
+// Retry-After through a RetryAfter() time.Duration method, which that layer
+// honors. A caller using the Provider outside an AgentLoop retries itself.
 func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 	if apiKey == "" {
 		apiKey = os.Getenv("ANTHROPIC_API_KEY")
@@ -123,7 +129,7 @@ func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 	if model == "" {
 		m = anthropic.ModelClaudeSonnet4_6
 	}
-	client := anthropic.NewClient(option.WithAPIKey(apiKey))
+	client := anthropic.NewClient(option.WithAPIKey(apiKey), option.WithMaxRetries(0))
 	p := &Provider{client: &client, model: m, MaxTokens: DefaultMaxTokens(string(m))}
 	for _, opt := range opts {
 		opt(p)

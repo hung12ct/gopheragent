@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/hung12ct/gopheragent/pkg/agent"
+	"github.com/hung12ct/gopheragent/pkg/llm/internal/retryafter"
 )
 
 // classifyErr tags terminal authentication and configuration failures with
@@ -23,6 +25,9 @@ import (
 // subpackage — the consumer routes on the sentinel without linking
 // anthropic's SDK.
 //
+// A status error whose response carries Retry-After also gains a
+// RetryAfter() time.Duration method, which the agent's retry layer honors.
+//
 // Returns err unchanged when it is nil or matches none of these, so call
 // sites can wrap unconditionally.
 func classifyErr(err error) error {
@@ -32,6 +37,9 @@ func classifyErr(err error) error {
 	var apiErr *anthropic.Error
 	if !errors.As(err, &apiErr) {
 		return classifyStreamErr(err)
+	}
+	if apiErr.Response != nil {
+		err = retryafter.Wrap(err, retryafter.FromHeader(apiErr.Response.Header, time.Now()))
 	}
 	switch apiErr.StatusCode {
 	// 401 is a bad or missing key; 403 is a key that authenticates but is
