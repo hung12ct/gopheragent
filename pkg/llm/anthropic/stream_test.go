@@ -107,6 +107,27 @@ func TestGenerateStream_MidStreamErrorEvent(t *testing.T) {
 	}
 }
 
+func TestGenerateStream_ThinkingDeltaIsAThought(t *testing.T) {
+	_, events, err := runStream(t, streamProvider(t,
+		sse("message_start", streamStart),
+		sse("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`),
+		sse("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"let me see"}}`),
+		sse("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}`),
+		sse("content_block_stop", `{"type":"content_block_stop","index":0}`),
+		sse("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`),
+		sse("message_stop", `{"type":"message_stop"}`),
+	))
+	if err != nil {
+		t.Fatalf("GenerateStream: %v", err)
+	}
+	for _, ev := range events {
+		if th, ok := ev.Payload.(agent.ThoughtEvent); ok && th.Message == "let me see" {
+			return
+		}
+	}
+	t.Fatal("thinking_delta must be streamed as a ThoughtEvent")
+}
+
 // max_tokens inside a tool_use input: the cut call must not be returned
 // (it would be dispatched with "{}"), and usage must be the billed total.
 func TestGenerateStream_CutToolUseIsDropped(t *testing.T) {

@@ -50,8 +50,17 @@ func (r *streamReader) handle(ev anthropic.MessageStreamEventUnion) {
 	case anthropic.MessageDeltaEvent:
 		r.applyDelta(v)
 	case anthropic.ContentBlockDeltaEvent:
-		if d, ok := v.Delta.AsAny().(anthropic.TextDelta); ok && d.Text != "" {
-			r.out <- agent.Event(agent.ContentEvent{Text: d.Text})
+		switch d := v.Delta.AsAny().(type) {
+		case anthropic.TextDelta:
+			if d.Text != "" {
+				r.out <- agent.Event(agent.ContentEvent{Text: d.Text})
+			}
+		case anthropic.ThinkingDelta:
+			// Streamed as it arrives so a host shows the model reasoning
+			// (summarized thinking) instead of a silent pause.
+			if d.Thinking != "" {
+				r.out <- agent.Event(agent.ThoughtEvent{Message: d.Thinking})
+			}
 		}
 	case anthropic.ContentBlockStopEvent:
 		if r.accErr == nil {
