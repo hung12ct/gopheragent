@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -157,5 +158,36 @@ func TestBuildRequest_LateSystemMessageStaysInPlace(t *testing.T) {
 	}
 	if len(req.system) != 1 || req.system[0].Text != "sys" {
 		t.Fatalf("system prompt must hold only the leading system message, got %+v", req.system)
+	}
+}
+
+// The API rejects more than four cache_control blocks. System breakpoints
+// are kept, then the newest message ones.
+func TestBuildRequest_CapsCacheBreakpoints(t *testing.T) {
+	memory := []history.Message{{Role: "system", Content: "sys", CacheHint: true}}
+	for _, c := range []string{"u1", "a1", "u2", "a2", "u3", "a3"} {
+		role := "user"
+		if c[0] == 'a' {
+			role = "assistant"
+		}
+		memory = append(memory, history.Message{Role: role, Content: c, CacheHint: true})
+	}
+	req, err := buildRequest(memory)
+	if err != nil {
+		t.Fatalf("buildRequest: %v", err)
+	}
+	if req.system[0].CacheControl.Type == "" {
+		t.Fatal("system breakpoint must be kept")
+	}
+	var kept []string
+	for _, m := range req.messages {
+		for _, blk := range m.Content {
+			if blk.OfText.CacheControl.Type != "" {
+				kept = append(kept, blk.OfText.Text)
+			}
+		}
+	}
+	if got := strings.Join(kept, ","); got != "a2,u3,a3" {
+		t.Fatalf("kept message breakpoints = %q, want the newest three", got)
 	}
 }

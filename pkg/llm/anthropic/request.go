@@ -27,7 +27,39 @@ func buildRequest(memory []history.Message) (requestBuilder, error) {
 			return requestBuilder{}, err
 		}
 	}
+	b.capCacheBreakpoints()
 	return b, nil
+}
+
+// maxCacheBreakpoints is the API's limit on cache_control blocks per request;
+// one more fails the request with a 400.
+const maxCacheBreakpoints = 4
+
+// capCacheBreakpoints clears the breakpoints beyond maxCacheBreakpoints, so a
+// host that marks every turn it wants cached does not break on the fifth.
+// System breakpoints are kept first, then the newest message ones: a cache
+// read looks back from each breakpoint, so the newest cover the most.
+func (b *requestBuilder) capCacheBreakpoints() {
+	budget := maxCacheBreakpoints
+	keep := func(cc *anthropic.CacheControlEphemeralParam) {
+		if cc == nil || cc.Type == "" {
+			return
+		}
+		if budget > 0 {
+			budget--
+			return
+		}
+		*cc = anthropic.CacheControlEphemeralParam{}
+	}
+	for i := len(b.system) - 1; i >= 0; i-- {
+		keep(&b.system[i].CacheControl)
+	}
+	for i := len(b.messages) - 1; i >= 0; i-- {
+		content := b.messages[i].Content
+		for j := len(content) - 1; j >= 0; j-- {
+			keep(cacheControlOf(&content[j]))
+		}
+	}
 }
 
 func (b *requestBuilder) add(m *history.Message) error {

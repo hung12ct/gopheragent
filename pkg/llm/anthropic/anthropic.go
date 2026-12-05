@@ -380,19 +380,27 @@ func resolveThinkingBudget(ctx context.Context, maxTokens int64) int64 {
 // subsequent requests that reuse the same prefix hit the cache at ~10% of
 // the normal input-token cost. A request can carry up to 4 breakpoints.
 func stampCacheControl(block *anthropic.ContentBlockParamUnion) {
-	cc := anthropic.NewCacheControlEphemeralParam()
+	if cc := cacheControlOf(block); cc != nil {
+		*cc = anthropic.NewCacheControlEphemeralParam()
+	}
+}
+
+// cacheControlOf returns the cache_control field of the block kinds this
+// adapter renders, or nil for any other kind.
+func cacheControlOf(block *anthropic.ContentBlockParamUnion) *anthropic.CacheControlEphemeralParam {
 	switch {
 	case block.OfText != nil:
-		block.OfText.CacheControl = cc
+		return &block.OfText.CacheControl
 	case block.OfToolUse != nil:
-		block.OfToolUse.CacheControl = cc
+		return &block.OfToolUse.CacheControl
 	case block.OfToolResult != nil:
-		block.OfToolResult.CacheControl = cc
+		return &block.OfToolResult.CacheControl
 	case block.OfImage != nil:
-		block.OfImage.CacheControl = cc
+		return &block.OfImage.CacheControl
 	case block.OfDocument != nil:
-		block.OfDocument.CacheControl = cc
+		return &block.OfDocument.CacheControl
 	}
+	return nil
 }
 
 // blocksFromMediaParts converts MediaParts into the Anthropic
