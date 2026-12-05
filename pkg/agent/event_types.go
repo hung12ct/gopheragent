@@ -493,11 +493,12 @@ type ContextTraceEvent struct {
 
 	// SummaryIndex is the stored index of the compaction record whose
 	// summary the request carried in place of every message before it (see
-	// WithCompactor), 0 when there was none. It annotates a trace emitted
-	// for another reason; a summary alone does not emit one, since every
-	// request of a compacted session carries it and CompactedEvent already
-	// reported the change.
-	SummaryIndex int `json:"summary_index,omitempty"`
+	// WithCompactor), nil when there was none. A pointer because a store
+	// trimmed from the front can hold the record at index 0. It annotates a
+	// trace emitted for another reason; a summary alone does not emit one,
+	// since every request of a compacted session carries it and
+	// CompactedEvent already reported the change.
+	SummaryIndex *int `json:"summary_index,omitempty"`
 }
 
 func (ContextTraceEvent) isEventPayload()            {}

@@ -44,8 +44,8 @@ type contextDerivation struct {
 	windowDropped int
 
 	// summaryIndex is the stored index of the compaction record applied,
-	// 0 when the request carries no summary (a record is never at 0: it
-	// always follows at least one conversation message).
+	// -1 when the request carries no summary. A record can sit at 0 once
+	// a store trims history from the front.
 	summaryIndex int
 }
 
@@ -68,9 +68,7 @@ func deriveRequestMessages(stored []history.Message, p requestPolicy) contextDer
 	if start > sys {
 		d.windowStart, d.windowDropped = v.storedIndex(start), start-sys
 	}
-	if v.record >= 0 {
-		d.summaryIndex = v.record
-	}
+	d.summaryIndex = v.record
 	return d
 }
 

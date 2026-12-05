@@ -48,7 +48,7 @@ const (
 // makes a trace joinable back to the stored transcript. Pruning never
 // reorders messages, but a history-window cut or a compaction summary
 // leaves messages out of the request, so Index indexes the request itself
-// only when ContextTraceEvent.WindowDropped and SummaryIndex are both zero.
+// only when ContextTraceEvent.WindowDropped is zero and SummaryIndex is nil.
 //
 // ToolCallID and CorrelationID are the stable handles for naming a tool
 // result across events — CorrelationID is the agent-generated ID also
@@ -107,6 +107,9 @@ func (al *AgentLoop) emitContextTrace(
 		EstTokensAfter:  estimateTokens(d.messages),
 	}
 	ev.WindowStart, ev.WindowDropped = d.windowStart, d.windowDropped
-	ev.SummaryIndex = d.summaryIndex
+	if d.summaryIndex >= 0 {
+		idx := d.summaryIndex
+		ev.SummaryIndex = &idx
+	}
 	al.emit(ctx, sessionKey, streamChan, Event(ev))
 }

@@ -61,6 +61,33 @@ func TestEnforceTokenBudget_UnbudgetedPathEmitsTrace(t *testing.T) {
 	}
 }
 
+// A store trimmed from the front with no system prompt puts the record at
+// stored index 0; the trace must still report that a summary applied.
+func TestEnforceTokenBudget_SummaryAtIndexZeroIsReported(t *testing.T) {
+	al := &AgentLoop{}
+	msgs := []history.Message{
+		compactionRecord("S"),
+		{Role: "user", Content: "fetch"},
+		{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "c1", Name: "t"}}},
+		{Role: "tool", ToolCallID: "c1", Content: strings.Repeat("x", softTrimThreshold+100)},
+		{Role: "assistant", Content: "done"},
+		{Role: "user", Content: "thanks"},
+		{Role: "assistant", Content: "np"},
+	}
+	ch := make(chan StreamEvent, 16)
+	al.enforceTokenBudget(context.Background(), "s", ch, 0, msgs)
+	traces := collectTrace(ch)
+	if len(traces) != 1 || traces[0].SummaryIndex == nil || *traces[0].SummaryIndex != 0 {
+		t.Fatalf("traces = %+v, want SummaryIndex pointing at stored index 0", traces)
+	}
+
+	ch = make(chan StreamEvent, 16)
+	al.enforceTokenBudget(context.Background(), "s", ch, 0, msgs[1:])
+	if traces := collectTrace(ch); len(traces) != 1 || traces[0].SummaryIndex != nil {
+		t.Fatalf("traces = %+v, want no SummaryIndex without a record", traces)
+	}
+}
+
 func TestEnforceTokenBudget_NoChangeEmitsNothing(t *testing.T) {
 	al := &AgentLoop{}
 	ch := make(chan StreamEvent, 16)
