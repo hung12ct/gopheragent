@@ -58,8 +58,10 @@ func (s *Session) newRemoteTool(rt *mcp.Tool) (*remoteTool, error) {
 			Description: rt.Description,
 			Parameters:  schema,
 			// Server annotations (readOnlyHint, ...) are untrusted and
-			// never relax the gate.
+			// never relax the gate. readOnlyHint only lets a tool the
+			// host already runs ungated start early (SpeculativeTools).
 			RequiresConfirmation: s.cfg.requireApproval,
+			ReadOnly:             rt.Annotations != nil && rt.Annotations.ReadOnlyHint,
 			Display:              tools.DefaultDisplay(label, rt.Description),
 		},
 	}, nil

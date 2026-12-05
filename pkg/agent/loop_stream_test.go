@@ -25,6 +25,7 @@ func (t *echoTool) Descriptor() tools.ToolDescriptor {
 		Name:                 t.name,
 		Description:          "echoes input",
 		RequiresConfirmation: t.confirm,
+		ReadOnly:             true,
 		Display:              tools.DefaultDisplay(t.name, "echoes input"),
 	}
 }

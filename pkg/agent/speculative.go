@@ -40,7 +40,9 @@ func newSpeculativeMap() map[string]*speculativeExec {
 
 // shouldSpeculate reports whether a ready tool call is safe to execute
 // before the rest of the LLM response arrives. The checks are conservative
-// because a mistaken speculation has real cost: running a HITL-gated tool
+// because a mistaken speculation has real cost: running a tool with side
+// effects (not tools.ToolDescriptor.ReadOnly) for a response that may
+// still fail or be retried, running a HITL-gated tool
 // without approval, running a tool whose arguments refer to a later call's
 // output (via <output_of:...>), or running a tool at all while PlanMode is
 // waiting for user approval are all correctness bugs, not just efficiency
@@ -67,7 +69,9 @@ func (al *AgentLoop) shouldSpeculate(sessionKey, _, name, argsJSON string) bool 
 	if !ok {
 		return false
 	}
-	if tool.Descriptor().RequiresConfirmation {
+	// Only side-effect-free tools run early: a speculated call may belong
+	// to a response that then fails, is retried, or changes course.
+	if desc := tool.Descriptor(); !desc.ReadOnly || desc.RequiresConfirmation {
 		return false
 	}
 	// The scheduler resolves <output_of:ID.path> tokens only after every

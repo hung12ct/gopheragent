@@ -48,6 +48,14 @@ func TestShouldSpeculate_ExitPlanModeSentinel(t *testing.T) {
 	}
 }
 
+func TestShouldSpeculate_SideEffectingToolBlocks(t *testing.T) {
+	loop, _ := setup(&scriptProvider{}, &countingTool{name: "send"})
+	loop.SpeculativeTools = true
+	if loop.shouldSpeculate("s1", "c1", "send", `{}`) {
+		t.Fatal("a tool not marked ReadOnly may have side effects and must not run early")
+	}
+}
+
 func TestShouldSpeculate_HITLToolBlocks(t *testing.T) {
 	loop, _ := setup(&scriptProvider{}, &echoTool{name: "dangerous", confirm: true})
 	loop.SpeculativeTools = true
@@ -140,6 +148,7 @@ func (t *ctxBlockingTool) Descriptor() tools.ToolDescriptor {
 	return tools.ToolDescriptor{
 		Name:        t.name,
 		Description: "blocks until ctx cancels",
+		ReadOnly:    true,
 		Display:     tools.DefaultDisplay(t.name, "blocks until ctx cancels"),
 	}
 }
@@ -220,6 +229,7 @@ func (t *slowCountingTool) Descriptor() tools.ToolDescriptor {
 	return tools.ToolDescriptor{
 		Name:        t.name,
 		Description: "slow counting tool",
+		ReadOnly:    true,
 		Display:     tools.DefaultDisplay(t.name, "slow counting tool"),
 	}
 }

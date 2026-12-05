@@ -107,8 +107,8 @@ if err := s.RegisterAll(ctx, reg); err != nil {
   `agent.WithHITL` or a `PermissionAllow` rule, or calls are auto-denied. Tool
   descriptions and results come from the server, so treat them as untrusted
   input that may attempt prompt injection. `WithRequireApproval(false)` lifts
-  the gate; with `WithSpeculativeTools` remote tools may then run
-  speculatively, and a discarded speculation's side effect still happened.
+  the gate; with `WithSpeculativeTools` remote tools the server marks
+  `readOnlyHint` may then run speculatively.
 - **Prefix untrusted servers** with `WithPrefix` so their names cannot collide
   with local tools.
 - **One-time snapshot.** Tools are listed once; list-changed notifications are

@@ -106,6 +106,7 @@ const checkAsyncTaskDescription = "Checks the status or retrieves the result of 
 func (t *CheckAsyncTaskTool) Descriptor() tools.ToolDescriptor {
 	return tools.ToolDescriptor{
 		Name:        checkAsyncTaskName,
+		ReadOnly:    true,
 		Description: checkAsyncTaskDescription,
 		Parameters:  asyncTaskIDSchema(),
 		Display:     tools.DefaultDisplay(checkAsyncTaskName, checkAsyncTaskDescription),
@@ -257,6 +258,7 @@ const listAsyncTasksDescription = "Lists all async tasks in the current session.
 func (t *ListAsyncTasksTool) Descriptor() tools.ToolDescriptor {
 	return tools.ToolDescriptor{
 		Name:        listAsyncTasksName,
+		ReadOnly:    true,
 		Description: listAsyncTasksDescription,
 		Parameters:  tools.ToolSchema{Type: "object", Properties: map[string]any{}},
 		Display:     tools.DefaultDisplay(listAsyncTasksName, listAsyncTasksDescription),

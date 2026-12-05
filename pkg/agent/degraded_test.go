@@ -25,6 +25,7 @@ func (t *halfSuccessTool) Descriptor() tools.ToolDescriptor {
 		Description: "writes a report and updates the index",
 		Parameters:  tools.ToolSchema{Type: "object"},
 		Cacheable:   t.cacheable,
+		ReadOnly:    true, // lets the speculative tests run it early
 	}
 }
 

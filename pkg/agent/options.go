@@ -237,8 +237,9 @@ func WithoutToolChainingHint() Option {
 
 // WithSpeculativeTools enables parallel speculation: when a provider
 // surfaces tool_call_ready mid-stream, the loop kicks off safe calls in
-// parallel with the remaining LLM stream. Eligibility excludes
-// HITL-gated tools, plan-mode tools, and <output_of:...>-dependent calls.
+// parallel with the remaining LLM stream. Only tools marked
+// tools.ToolDescriptor.ReadOnly are eligible; HITL-gated tools, plan-mode
+// tools, and <output_of:...>-dependent calls never are.
 // Default: false. Only Anthropic emits the mid-stream signal today.
 func WithSpeculativeTools(enable bool) Option {
 	return func(al *AgentLoop) { al.SpeculativeTools = enable }

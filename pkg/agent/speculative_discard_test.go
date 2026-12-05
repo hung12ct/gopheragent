@@ -20,7 +20,10 @@ type announceThenFailProvider struct {
 func (p *announceThenFailProvider) GenerateStream(_ context.Context, _ []history.Message, _ *tools.Registry, ch chan<- StreamEvent) (LLMResult, error) {
 	ch <- Event(ToolCallReadyEvent{ID: "c1", Name: p.name, ArgsJSON: `{}`})
 	if p.wait != nil {
-		<-p.wait
+		select {
+		case <-p.wait:
+		case <-time.After(2 * time.Second): // never hang the suite
+		}
 	}
 	return LLMResult{}, errors.New("stream dropped")
 }

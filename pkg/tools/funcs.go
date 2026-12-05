@@ -13,6 +13,7 @@ import (
 type FuncToolOpts struct {
 	RequiresConfirmation bool
 	Cacheable            bool
+	ReadOnly             bool
 	Inline               bool
 	Display              ToolDisplay
 
@@ -79,6 +80,7 @@ func RegisterFunc[T any](reg Registerer, name, description string, fn func(ctx c
 			Parameters:           params,
 			RequiresConfirmation: o.RequiresConfirmation,
 			Cacheable:            o.Cacheable,
+			ReadOnly:             o.ReadOnly,
 			Inline:               o.Inline,
 			Display:              o.Display,
 		},

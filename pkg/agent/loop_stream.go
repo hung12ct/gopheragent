@@ -380,9 +380,11 @@ type AgentLoop struct {
 	// SpeculativeTools, when true, executes safe tool calls in parallel with
 	// the remaining LLM stream as soon as their arguments finish streaming —
 	// trimming one tail-latency round trip per call, ~200ms on average for
-	// Claude. Eligibility is conservative: HITL-gated tools, exit_plan_mode,
-	// calls that reference <output_of:...>, and anything while PlanMode is
-	// active are never speculated. See shouldSpeculate for the exact rules.
+	// Claude. Eligibility is conservative: only tools marked
+	// tools.ToolDescriptor.ReadOnly run early; HITL-gated tools,
+	// exit_plan_mode, calls that reference <output_of:...>, and anything
+	// while PlanMode is active are never speculated. See shouldSpeculate
+	// for the exact rules.
 	//
 	// Enabling this has no effect unless the provider emits mid-stream
 	// tool_call_ready events; today that is the Anthropic adapter. Other

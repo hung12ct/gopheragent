@@ -111,6 +111,25 @@ func TestNewRemoteTool_ClipsLabel(t *testing.T) {
 	}
 }
 
+func TestNewRemoteTool_MapsReadOnlyHint(t *testing.T) {
+	srv := newServer(nil)
+	srv.AddTool(&mcp.Tool{Name: "lookup", InputSchema: objectSchema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, okHandler)
+	srv.AddTool(&mcp.Tool{Name: "write", InputSchema: objectSchema}, okHandler)
+	ts, err := connect(t, srv).Tools(context.Background())
+	if err != nil {
+		t.Fatalf("Tools: %v", err)
+	}
+	for _, tool := range ts {
+		d := tool.Descriptor()
+		if want := strings.HasSuffix(d.Name, "lookup"); d.ReadOnly != want {
+			t.Fatalf("%s: ReadOnly = %v, want %v", d.Name, d.ReadOnly, want)
+		}
+		if !d.RequiresConfirmation {
+			t.Fatalf("%s: readOnlyHint must never relax the approval gate", d.Name)
+		}
+	}
+}
+
 func TestExecute_CloseAbortsInFlight(t *testing.T) {
 	s, tool, started := blockingTool(t)
 	errc := make(chan error, 1)

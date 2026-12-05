@@ -59,6 +59,7 @@ type mediaAnalyzeArgs struct {
 func (t *MediaAnalyzeTool) Descriptor() tools.ToolDescriptor {
 	return tools.ToolDescriptor{
 		Name:        mediaAnalyzeName,
+		ReadOnly:    true,
 		Description: mediaAnalyzeDescription,
 		Parameters:  tools.SchemaFor[mediaAnalyzeArgs](),
 		Display:     tools.DefaultDisplay(mediaAnalyzeName, mediaAnalyzeDescription),
