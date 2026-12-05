@@ -93,6 +93,12 @@ var (
 	// caller must change the request or surface the block to the user.
 	ErrLLMContentBlocked = errors.New("agent: LLM stopped generating for a content policy")
 
+	// ErrLLMContextWindow is returned when the provider stopped generating
+	// because the conversation filled the model's context window. Raising
+	// the output-token cap does nothing here; the fix is to compact or
+	// window the history and ask again.
+	ErrLLMContextWindow = errors.New("agent: LLM context window exceeded")
+
 	// ErrUnrenderablePart is returned by a provider adapter when a message
 	// carries a history.MediaPart the adapter cannot put on the wire — an
 	// unsupported part type, or a part whose payload is missing.
@@ -268,8 +274,8 @@ func (e *LLMFailureError) Unwrap() error {
 
 // IncompleteKind classifies why a provider stopped generating early. Every
 // provider has its own stop-reason vocabulary ("MAX_TOKENS", "length",
-// "max_tokens"); each translates into these three cases so consumers route
-// on one contract instead of three.
+// "max_tokens"); each translates into these cases so consumers route on one
+// contract instead of one per vendor.
 type IncompleteKind string
 
 const (
@@ -277,6 +283,9 @@ const (
 	IncompleteTruncated IncompleteKind = "truncated"
 	// IncompleteBlocked: a content policy stopped the generation.
 	IncompleteBlocked IncompleteKind = "blocked"
+	// IncompleteContextWindow: the conversation filled the model's context
+	// window before the response finished.
+	IncompleteContextWindow IncompleteKind = "context_window"
 	// IncompleteOther: neither a length cap nor a policy — a malformed
 	// tool call, or a backend stop the provider does not classify. The
 	// response is still partial, but it matches no sentinel, so retry
@@ -318,6 +327,8 @@ func (e *IncompleteResponseError) Is(target error) bool {
 		return target == ErrLLMTruncated
 	case IncompleteBlocked:
 		return target == ErrLLMContentBlocked
+	case IncompleteContextWindow:
+		return target == ErrLLMContextWindow
 	}
 	return false
 }

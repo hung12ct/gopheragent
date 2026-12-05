@@ -39,6 +39,10 @@ func classifyErr(err error) error {
 	return err
 }
 
+// stopReasonContextWindow is the stop reason for a response cut because the
+// conversation filled the context window; SDK v1.27 has no constant for it.
+const stopReasonContextWindow anthropic.StopReason = "model_context_window_exceeded"
+
 // stopReasonErr returns an *agent.IncompleteResponseError unless the
 // generation ended cleanly, mapping Anthropic's stop reasons onto the
 // provider-neutral classification consumers route on.
@@ -58,6 +62,8 @@ func stopReasonErr(r anthropic.StopReason) error {
 		kind = agent.IncompleteTruncated
 	case anthropic.StopReasonRefusal:
 		kind = agent.IncompleteBlocked
+	case stopReasonContextWindow:
+		kind = agent.IncompleteContextWindow
 	default:
 		kind = agent.IncompleteOther
 	}

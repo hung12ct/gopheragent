@@ -51,6 +51,23 @@ func TestGenerateStream_CompleteToolUseIsReturned(t *testing.T) {
 	}
 }
 
+// A context-window stop is its own kind, cuts a tool call like max_tokens
+// does, and is not reported as a MaxTokens cap.
+func TestGenerateStream_ContextWindowStop(t *testing.T) {
+	res, events, err := runStream(t, streamProvider(t, cutToolUseStream("model_context_window_exceeded")...))
+	if !errors.Is(err, agent.ErrLLMContextWindow) || errors.Is(err, agent.ErrLLMTruncated) {
+		t.Fatalf("want ErrLLMContextWindow only, got %v", err)
+	}
+	if len(res.ToolCalls) != 0 {
+		t.Fatalf("cut tool call must be dropped, got %+v", res.ToolCalls)
+	}
+	for _, ev := range events {
+		if _, ok := ev.Payload.(agent.LimitExhaustedEvent); ok {
+			t.Fatal("a context-window stop must not emit a MaxTokens limit event")
+		}
+	}
+}
+
 // max_tokens inside a tool_use input: the cut call must not be returned
 // (it would be dispatched with "{}"), and usage must be the billed total.
 func TestGenerateStream_CutToolUseIsDropped(t *testing.T) {
