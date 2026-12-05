@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strings"
@@ -32,10 +34,14 @@ import (
 
 // refPattern matches <output_of:ID> and <output_of:ID.a.b>. The ID is
 // alphanumeric with underscores/hyphens; the path is dot-separated field names
-// (same charset). The pattern also captures the leading/trailing JSON quote
-// chars if the LLM wrapped the token in quotes — we strip those during
-// substitution so scalar results produce valid JSON.
-var refPattern = regexp.MustCompile(`"?<output_of:([A-Za-z0-9_\-]+)(?:\.([A-Za-z0-9_.\-]+))?>"?`)
+// (same charset).
+var refPattern = regexp.MustCompile(`<output_of:([A-Za-z0-9_\-]+)(?:\.([A-Za-z0-9_.\-]+))?>`)
+
+// refAtPattern is refPattern anchored at the start of its input.
+var refAtPattern = regexp.MustCompile(`^` + refPattern.String())
+
+// refOpen is the literal every reference starts with.
+const refOpen = "<output_of:"
 
 // outputRef is a parsed <output_of:...> reference.
 type outputRef struct {
@@ -60,71 +66,159 @@ func parseRefs(argsJSON string) []outputRef {
 type refResolver func(id string) (string, bool)
 
 // substituteRefs replaces every <output_of:ID> / <output_of:ID.path> token in
-// argsJSON with the resolved upstream value. Scalar results are JSON-encoded
-// at the substitution site so the surrounding JSON remains well-formed; when
-// the token is wrapped in quotes ("<output_of:...>") the quotes are consumed
-// and the JSON-encoded value takes their place.
+// argsJSON with the resolved upstream value, keeping the JSON well-formed:
 //
-// Returns an error if any reference points to an unknown ID. A reference
-// whose path does not exist in the output resolves to the JSON `null` literal
-// — preserves best-effort chaining instead of aborting the wave.
+//   - a bare token (outside any JSON string) becomes the JSON-encoded value;
+//   - a token that is a whole JSON string ("<output_of:...>") replaces the
+//     string, quotes included, with the JSON-encoded value, so a number
+//     stays a number;
+//   - a token inside a longer string is replaced by the value's text
+//     escaped as string content (a string's characters, or any other
+//     value's JSON text).
+//
+// Numbers keep their exact digits (no float64 round trip) and <, >, & are
+// not HTML-escaped. Returns an error if any reference points to an unknown
+// ID. A reference whose path does not exist in the output resolves to the
+// JSON `null` literal — preserves best-effort chaining instead of aborting
+// the wave.
 func substituteRefs(argsJSON string, resolve refResolver) (string, error) {
-	matches := refPattern.FindAllStringSubmatchIndex(argsJSON, -1)
-	if len(matches) == 0 {
+	if !strings.Contains(argsJSON, refOpen) {
 		return argsJSON, nil
 	}
+	r := refSubstituter{src: argsJSON, resolve: resolve}
+	return r.run()
+}
 
-	var firstErr error
-	var sb strings.Builder
-	sb.Grow(len(argsJSON))
-	cursor := 0
-	for _, m := range matches {
-		sb.WriteString(argsJSON[cursor:m[0]])
-		id := argsJSON[m[2]:m[3]]
-		path := ""
-		if m[4] >= 0 {
-			path = argsJSON[m[4]:m[5]]
-		}
-		raw, ok := resolve(id)
-		if !ok {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("agent: substituteRefs: unknown tool-call reference %q", id)
+// refSubstituter carries one substituteRefs pass.
+type refSubstituter struct {
+	src     string
+	resolve refResolver
+	sb      strings.Builder
+	err     error
+}
+
+// run scans src once, tracking whether the cursor is inside a JSON string,
+// and rewrites each reference according to where it sits.
+func (r *refSubstituter) run() (string, error) {
+	src := r.src
+	r.sb.Grow(len(src))
+	inStr, esc := false, false
+	strStart, cursor := -1, 0
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if c == '<' && !esc {
+			if m := refAtPattern.FindStringSubmatchIndex(src[i:]); m != nil {
+				end := i + m[1]
+				id, path := src[i+m[2]:i+m[3]], ""
+				if m[4] >= 0 {
+					path = src[i+m[4] : i+m[5]]
+				}
+				if inStr && strStart == i-1 && end < len(src) && src[end] == '"' {
+					// The token is the whole string: replace it, quotes too.
+					r.sb.WriteString(src[cursor:strStart])
+					r.writeValue(id, path, src[strStart:end+1], false)
+					cursor, inStr = end+1, false
+					i = end
+					continue
+				}
+				r.sb.WriteString(src[cursor:i])
+				r.writeValue(id, path, src[i:end], inStr)
+				cursor = end
+				i = end - 1
+				continue
 			}
-			sb.WriteString(argsJSON[m[0]:m[1]])
-			cursor = m[1]
-			continue
 		}
-		val := extractPath(raw, path)
-		encoded, err := json.Marshal(val)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("agent: substituteRefs: encode %q.%q: %w", id, path, err)
+		switch {
+		case esc:
+			esc = false
+		case inStr && c == '\\':
+			esc = true
+		case c == '"':
+			if !inStr {
+				strStart = i
 			}
-			sb.WriteString(argsJSON[m[0]:m[1]])
-			cursor = m[1]
-			continue
+			inStr = !inStr
 		}
-		sb.Write(encoded)
-		cursor = m[1]
 	}
-	sb.WriteString(argsJSON[cursor:])
-	return sb.String(), firstErr
+	r.sb.WriteString(src[cursor:])
+	return r.sb.String(), r.err
+}
+
+// writeValue writes the value of reference id.path, as JSON or (inString)
+// as JSON string content. On failure it records the first error and keeps
+// the original token text.
+func (r *refSubstituter) writeValue(id, path, original string, inString bool) {
+	raw, ok := r.resolve(id)
+	if !ok {
+		r.fail(fmt.Errorf("agent: substituteRefs: unknown tool-call reference %q", id), original)
+		return
+	}
+	val := extractPath(raw, path)
+	enc, err := marshalJSONNoHTMLEscape(val)
+	if err != nil {
+		r.fail(fmt.Errorf("agent: substituteRefs: encode %q.%q: %w", id, path, err), original)
+		return
+	}
+	if !inString {
+		r.sb.Write(enc)
+		return
+	}
+	if _, isStr := val.(string); !isStr {
+		// Embed the value's JSON text as string content.
+		if enc, err = marshalJSONNoHTMLEscape(string(enc)); err != nil {
+			r.fail(fmt.Errorf("agent: substituteRefs: encode %q.%q: %w", id, path, err), original)
+			return
+		}
+	}
+	r.sb.Write(enc[1 : len(enc)-1]) // drop the quotes: string content only
+}
+
+func (r *refSubstituter) fail(err error, original string) {
+	if r.err == nil {
+		r.err = err
+	}
+	r.sb.WriteString(original)
+}
+
+// marshalJSONNoHTMLEscape is json.Marshal without HTML escaping of <, >, &.
+func marshalJSONNoHTMLEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+}
+
+// decodeJSONNumber decodes raw as one JSON value, keeping numbers as
+// json.Number so large integers survive. ok is false when raw is not
+// exactly one valid JSON value.
+func decodeJSONNumber(raw string) (v any, ok bool) {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return v, true
 }
 
 // extractPath returns the JSON-decoded node at path inside raw. If raw is not
 // valid JSON, the full string is returned for the empty path and nil for any
 // non-empty path. Missing path segments resolve to nil.
 func extractPath(raw, path string) any {
+	node, ok := decodeJSONNumber(raw)
 	if path == "" {
-		var full any
-		if err := json.Unmarshal([]byte(raw), &full); err == nil {
-			return full
+		if ok {
+			return node
 		}
 		// Not JSON — treat as a plain string value.
 		return raw
 	}
-	var node any
-	if err := json.Unmarshal([]byte(raw), &node); err != nil {
+	if !ok {
 		return nil
 	}
 	for seg := range strings.SplitSeq(path, ".") {
