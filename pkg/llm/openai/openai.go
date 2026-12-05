@@ -13,8 +13,10 @@ import (
 	"io"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
@@ -319,6 +321,11 @@ type toolCallAccum struct {
 // Arguments that are empty or whitespace-only (some compatible servers send
 // "" for a call without parameters) become "{}", so history stores a value
 // every provider can decode.
+//
+// Some compatible servers (Ollama and vLLM builds among them) also send an
+// empty or repeated id within one turn. Results are paired with calls by id,
+// so such a call gets a fresh one here; otherwise two calls would share one
+// result and the unanswered twin would fail the next request.
 func pendingToolCalls(acc map[int]*toolCallAccum) []agent.PendingToolCall {
 	if len(acc) == 0 {
 		return nil
@@ -331,7 +338,11 @@ func pendingToolCalls(acc map[int]*toolCallAccum) []agent.PendingToolCall {
 		if strings.TrimSpace(args) == "" {
 			args = "{}"
 		}
-		calls = append(calls, agent.PendingToolCall{ID: tc.id, Name: tc.name, ArgsJSON: args})
+		id := tc.id
+		if id == "" || slices.ContainsFunc(calls, func(c agent.PendingToolCall) bool { return c.ID == id }) {
+			id = "call_" + strconv.FormatUint(rand.Uint64(), 36)
+		}
+		calls = append(calls, agent.PendingToolCall{ID: id, Name: tc.name, ArgsJSON: args})
 	}
 	return calls
 }

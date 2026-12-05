@@ -23,3 +23,29 @@ func TestGenerateStream_EmptyToolArgsBecomeEmptyObject(t *testing.T) {
 		t.Fatalf("want one call with {} args, got %+v", res.ToolCalls)
 	}
 }
+
+func TestGenerateStream_EmptyOrRepeatedToolCallIDsMadeUnique(t *testing.T) {
+	p := streamProvider(t,
+		toolCallChunk(0, "", "f", "{}"),
+		toolCallChunk(1, "dup", "f", "{}"),
+		toolCallChunk(2, "dup", "f", "{}"),
+		toolCallsStop,
+	)
+	res, _, err := runStream(t, p)
+	if err != nil {
+		t.Fatalf("GenerateStream: %v", err)
+	}
+	if len(res.ToolCalls) != 3 {
+		t.Fatalf("want 3 calls, got %+v", res.ToolCalls)
+	}
+	seen := map[string]bool{}
+	for _, c := range res.ToolCalls {
+		if c.ID == "" || seen[c.ID] {
+			t.Fatalf("ids must be non-empty and unique, got %+v", res.ToolCalls)
+		}
+		seen[c.ID] = true
+	}
+	if res.ToolCalls[1].ID != "dup" {
+		t.Fatalf("the first holder of an id keeps it, got %q", res.ToolCalls[1].ID)
+	}
+}
