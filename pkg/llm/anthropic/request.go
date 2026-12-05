@@ -3,6 +3,7 @@ package anthropic
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/hung12ct/gopheragent/pkg/agent"
@@ -88,11 +89,35 @@ func (b *requestBuilder) addAssistant(m *history.Message) error {
 	return nil
 }
 
-// push appends one history message's blocks as a new message, stamping a
-// cache breakpoint on its last block when cache is set.
+// push adds one history message's blocks, stamping a cache breakpoint on its
+// last block when cache is set.
+//
+// Consecutive messages of one role merge into a single MessageParam: the
+// tool results of one assistant turn belong in one user message (sent one
+// per message, they teach the model to stop calling tools in parallel). The
+// API also wants tool_result blocks ahead of any other block in a user
+// message, so a result joining a message that already holds text goes in
+// after the leading results rather than at the end.
 func (b *requestBuilder) push(role anthropic.MessageParamRole, cache bool, blocks ...anthropic.ContentBlockParamUnion) {
-	if cache && len(blocks) > 0 {
+	if len(blocks) == 0 {
+		return
+	}
+	if cache {
 		stampCacheControl(&blocks[len(blocks)-1])
 	}
-	b.messages = append(b.messages, anthropic.MessageParam{Role: role, Content: blocks})
+	n := len(b.messages)
+	if n == 0 || b.messages[n-1].Role != role {
+		b.messages = append(b.messages, anthropic.MessageParam{Role: role, Content: blocks})
+		return
+	}
+	prev := &b.messages[n-1]
+	if blocks[0].OfToolResult == nil {
+		prev.Content = append(prev.Content, blocks...)
+		return
+	}
+	at := 0
+	for at < len(prev.Content) && prev.Content[at].OfToolResult != nil {
+		at++
+	}
+	prev.Content = slices.Insert(prev.Content, at, blocks...)
 }
