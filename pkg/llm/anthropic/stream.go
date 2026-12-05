@@ -118,7 +118,12 @@ func (r *streamReader) result() agent.LLMResult {
 			}
 		}
 	}
-	return agent.LLMResult{Content: text.String(), ToolCalls: calls, Usage: tokenUsage(r.msg.Usage)}
+	return agent.LLMResult{
+		Content:      text.String(),
+		ToolCalls:    calls,
+		Usage:        tokenUsage(r.msg.Usage),
+		ProviderMeta: encodeThinking(r.msg.Content, r.complete),
+	}
 }
 
 // droppedToolUse reports whether result left out a cut tool_use.

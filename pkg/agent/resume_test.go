@@ -203,7 +203,10 @@ func TestToolCallProviderMetaSurvivesHistoryRoundTrip(t *testing.T) {
 		{ID: "a", Name: "search", ArgsJSON: `{}`, ProviderMeta: []byte("sig-1")},
 		{ID: "b", Name: "fetch", ArgsJSON: `{}`},
 	}
-	msgs := appendAssistantToolCallMsg(nil, "", calls)
+	msgs := appendAssistantToolCallMsg(nil, "", calls, []byte(`{"turn":1}`))
+	if string(msgs[0].ProviderMeta) != `{"turn":1}` {
+		t.Fatalf("turn-level ProviderMeta not stored on the message: %q", msgs[0].ProviderMeta)
+	}
 	raw, err := json.Marshal(msgs[0])
 	if err != nil {
 		t.Fatalf("marshal: %v", err)

@@ -189,9 +189,10 @@ func substituteWaveArgs(ws *waveState, wave []PendingToolCall, emitNote func(too
 
 // appendAssistantToolCallMsg builds the assistant message that records
 // the LLM's tool-call request and appends it to msgs. Pure: the caller
-// supplies content and calls; the function performs no I/O.
-func appendAssistantToolCallMsg(msgs []history.Message, content string, calls []PendingToolCall) []history.Message {
-	m := history.Message{Role: "assistant", Content: content}
+// supplies content, calls and the provider's turn meta; the function
+// performs no I/O.
+func appendAssistantToolCallMsg(msgs []history.Message, content string, calls []PendingToolCall, meta []byte) []history.Message {
+	m := history.Message{Role: "assistant", Content: content, ProviderMeta: meta}
 	for _, tc := range calls {
 		m.ToolCalls = append(m.ToolCalls, history.ToolCall{
 			ID:           tc.ID,

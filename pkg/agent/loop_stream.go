@@ -176,10 +176,14 @@ type TokenUsage struct {
 // fallback when no content events were emitted on the stream.
 // ToolCalls must be populated when the model wants to invoke tools.
 // Usage carries token accounting when the provider reports it.
+// ProviderMeta is opaque turn-level state the provider needs back when the
+// turn is replayed; the loop stores it on the assistant tool-call message
+// (history.Message.ProviderMeta) and never reads it.
 type LLMResult struct {
-	Content   string
-	ToolCalls []PendingToolCall
-	Usage     TokenUsage
+	Content      string
+	ToolCalls    []PendingToolCall
+	Usage        TokenUsage
+	ProviderMeta []byte
 }
 
 // BeforeLLMHook fires immediately before each GenerateStream call. Returning

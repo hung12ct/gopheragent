@@ -116,13 +116,8 @@ func (b *requestBuilder) addUser(m *history.Message) error {
 }
 
 func (b *requestBuilder) addAssistant(m *history.Message) error {
-	if len(m.ToolCalls) == 0 {
-		if !blank(m.Content) {
-			b.push(anthropic.MessageParamRoleAssistant, m.CacheHint, anthropic.NewTextBlock(m.Content))
-		}
-		return nil
-	}
-	blocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.ToolCalls)+1)
+	// Thinking blocks lead the turn, as the API returned them.
+	blocks := thinkingBlocks(m.ProviderMeta, len(m.ToolCalls)+1)
 	if !blank(m.Content) {
 		blocks = append(blocks, anthropic.NewTextBlock(m.Content))
 	}
@@ -135,8 +130,21 @@ func (b *requestBuilder) addAssistant(m *history.Message) error {
 			OfToolUse: &anthropic.ToolUseBlockParam{ID: tc.ID, Name: tc.Name, Input: input},
 		})
 	}
-	b.push(anthropic.MessageParamRoleAssistant, m.CacheHint, blocks...)
+	if !thinkingOnly(blocks) {
+		b.push(anthropic.MessageParamRoleAssistant, m.CacheHint, blocks...)
+	}
 	return nil
+}
+
+// thinkingOnly reports whether blocks hold nothing but thinking: such a turn
+// has no answer to send, and a message must not end in a thinking block.
+func thinkingOnly(blocks []anthropic.ContentBlockParamUnion) bool {
+	for i := range blocks {
+		if blocks[i].OfThinking == nil && blocks[i].OfRedactedThinking == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // push adds one history message's blocks, stamping a cache breakpoint on its

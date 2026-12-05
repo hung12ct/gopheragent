@@ -90,7 +90,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		return 0, true
 	}
 
-	*msgs = appendAssistantToolCallMsg(*msgs, finalContent, result.ToolCalls)
+	*msgs = appendAssistantToolCallMsg(*msgs, finalContent, result.ToolCalls, result.ProviderMeta)
 	// End before running tools when the calls cannot be recorded: their side
 	// effects would happen with nothing on record to answer for them.
 	if iterErr = al.saveSession(ctx, sessionKey, *msgs); iterErr != nil {
