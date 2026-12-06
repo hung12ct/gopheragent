@@ -168,6 +168,9 @@ func (a *reflectAttempt) call(ctx context.Context) (bool, error) {
 	pChan := make(chan StreamEvent, 32)
 	done := make(chan struct{})
 	go a.forward(ctx, pChan, done)
+	if a.st.budget.closing {
+		ctx = WithNoToolCalls(ctx) // critique the closing answer under the same rule
+	}
 	res, err := a.al.LLM.GenerateStream(ctx, a.msgs, a.st.reqTools, pChan)
 	close(pChan)
 	<-done

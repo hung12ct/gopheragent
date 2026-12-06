@@ -40,16 +40,19 @@ func (a *llmAttempt) call(ctx context.Context) (bool, error) {
 // runs the optional Reflect rounds, persists session history, and ends
 // the run with Done. Save precedes Done so adopters who read history on
 // Done (auto-titling, chat-list refresh) observe the assistant message
-// rather than racing the persistence write. Caller must return
-// immediately after this.
-func (al *AgentLoop) handleFinalAnswer(ctx context.Context, st *iterationState, msgs []history.Message, finalContent string) {
+// rather than racing the persistence write. Returns the save error it
+// ended the run with, nil on Done. Caller must return immediately after
+// this.
+func (al *AgentLoop) handleFinalAnswer(ctx context.Context, st *iterationState, msgs []history.Message, finalContent string) error {
 	msgs = append(msgs, history.Message{Role: "assistant", Content: finalContent})
 	if al.Reflect > 0 && finalContent != "" {
 		msgs[len(msgs)-1].Content = al.runReflectRounds(ctx, st, msgs, finalContent)
 	}
 	// A failed save ends the run in an error rather than Done: the answer
 	// streamed but is not on record, so the next turn will not see it.
-	al.emitTerminal(ctx, st.sessionKey, st.streamChan, al.saveSession(ctx, st.sessionKey, msgs))
+	err := al.saveSession(ctx, st.sessionKey, msgs)
+	al.emitTerminal(ctx, st.sessionKey, st.streamChan, err)
+	return err
 }
 
 // emitRunCostIfConfigured emits a RunCostEvent when the Run accumulated
