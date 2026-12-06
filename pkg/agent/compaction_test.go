@@ -424,3 +424,33 @@ func TestPlanCompaction_NothingToFoldButCarriedNotes(t *testing.T) {
 		t.Fatalf("plan = %+v, want none: only carried notes precede the cut", p)
 	}
 }
+
+// Carried notes must not count against the window: with many of them a
+// compaction would otherwise run on nearly every Run, folding two messages
+// and storing the record and every note again each time.
+func TestPlanCompaction_CarriedNotesKeepTheCadence(t *testing.T) {
+	const window = 10
+	stored := chatHistory(1)
+	for i := range maxStandingSystem {
+		stored = append(stored, history.Message{Role: "system", Content: fmt.Sprint("note ", i)})
+	}
+	compactions := 0
+	for turn := range 30 {
+		stored = append(stored,
+			history.Message{Role: "user", Content: fmt.Sprint("q", turn)},
+			history.Message{Role: "assistant", Content: fmt.Sprint("a", turn)})
+		p, ok := planCompaction(stored, window)
+		if !ok {
+			continue
+		}
+		compactions++
+		out := append([]history.Message(nil), stored[:p.at]...)
+		out = append(out, compactionRecord("S"))
+		out = append(out, p.carried...)
+		stored = append(out, stored[p.at:]...)
+	}
+	// 60 conversation messages, about window/2 folded per compaction.
+	if compactions > 60/(window/2)+1 {
+		t.Fatalf("%d compactions over 30 turns, want about one per %d messages", compactions, window/2)
+	}
+}
