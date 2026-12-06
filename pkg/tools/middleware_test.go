@@ -188,6 +188,33 @@ func TestWithRateLimit_CancelDuringWait(t *testing.T) {
 	}
 }
 
+// Calls cancelled while waiting hold no slot, so they never delay the
+// calls after them (a cancelled parallel wave must not stall the next run).
+func TestWithRateLimit_CancelledBurstDoesNotDelayLaterCalls(t *testing.T) {
+	tool := Chain(&mockTool{name: "rl"}, WithRateLimit(20)) // 50ms between calls
+	tool.Execute(context.Background(), "{}")                //nolint // takes the first slot
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := tool.Execute(ctx, "{}"); err == nil {
+				t.Error("want the wait cancelled")
+			}
+		}()
+	}
+	wg.Wait()
+	start := time.Now()
+	if _, err := tool.Execute(context.Background(), "{}"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if waited := time.Since(start); waited > 100*time.Millisecond {
+		t.Fatalf("call after a cancelled burst waited %s, want at most one interval", waited)
+	}
+}
+
 func TestChain_OrderPreserved(t *testing.T) {
 	var order []string
 	makeMiddleware := func(name string) Middleware {

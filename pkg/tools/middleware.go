@@ -192,9 +192,10 @@ func WithTimeout(d time.Duration) Middleware {
 
 // WithRateLimit throttles tool execution to at most rps calls per second.
 // Excess calls are delayed (not dropped) and respect context cancellation.
-// Each call reserves the next free slot under a lock before waiting, so a
-// concurrent burst (one parallel tool wave) is spread out instead of firing
-// at once; a call cancelled while waiting forfeits its slot.
+// A call takes a slot only when one is free, under a lock, and otherwise
+// waits until the next slot and tries again: a concurrent burst (one
+// parallel tool wave) is spread out, and a call cancelled while waiting
+// holds nothing, so it never delays the calls after it.
 // Each application of this middleware creates an independent rate limiter,
 // so applying it separately to each tool gives per-tool limits.
 func WithRateLimit(rps float64) Middleware {
@@ -206,19 +207,22 @@ func WithRateLimit(rps float64) Middleware {
 		var mu sync.Mutex
 		var nextSlot time.Time
 
+		// take claims the slot if it is free and otherwise reports how long
+		// until it is.
+		take := func() time.Duration {
+			mu.Lock()
+			defer mu.Unlock()
+			now := time.Now()
+			if wait := nextSlot.Sub(now); wait > 0 {
+				return wait
+			}
+			nextSlot = now.Add(interval)
+			return 0
+		}
 		return &wrappedTool{
 			Tool: next,
 			executeFn: func(ctx context.Context, argsJSON string) (Result, error) {
-				mu.Lock()
-				now := time.Now()
-				start := nextSlot
-				if start.Before(now) {
-					start = now
-				}
-				nextSlot = start.Add(interval)
-				mu.Unlock()
-
-				if wait := start.Sub(now); wait > 0 {
+				for wait := take(); wait > 0; wait = take() {
 					timer := time.NewTimer(wait)
 					select {
 					case <-timer.C:
