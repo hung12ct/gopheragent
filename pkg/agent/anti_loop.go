@@ -93,9 +93,8 @@ func newLoopDetector() *loopDetector {
 
 // loopDetectorFromHistory builds a loop detector pre-seeded with the tool
 // calls in msgs, so loops that span StartChat / Regenerate / Continue / Resume
-// entries are caught — Phin observed Claude Sonnet 4.6 calling mongo_sample
-// on the same empty collection across four separate turns without ever
-// tripping the per-turn detector.
+// entries are caught: a model calling the same query tool on the same empty
+// result across four separate turns never trips a per-turn detector.
 //
 // Seeding mirrors the live path exactly (see detectLoops): each assistant
 // message is one turn, its calls pair with the contiguous tool messages after
