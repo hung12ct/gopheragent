@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -231,6 +232,9 @@ func buildContents(memory []history.Message) ([]*genai.Content, *genai.Content, 
 		var parts []*genai.Part
 		switch m.Role {
 		case "system":
+			if strings.TrimSpace(m.Content) == "" {
+				continue // as Anthropic drops it: an empty instruction says nothing
+			}
 			if len(contents) == 0 {
 				if systemInstruction == nil {
 					systemInstruction = &genai.Content{}

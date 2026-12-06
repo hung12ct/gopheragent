@@ -79,6 +79,7 @@ func TestGenerateStream_SystemMessagesStayInPlace(t *testing.T) {
 		{Role: "system", Content: "be brief"},
 		{Role: "user", Content: "hi"},
 		{Role: "system", Content: "wrap up now"},
+		{Role: "system", Content: "  "}, // blank: dropped
 	}, nil)
 	var sys []string
 	for _, part := range req.SystemInstruction.Parts {
