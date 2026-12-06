@@ -27,8 +27,11 @@ loop := agent.NewAgentLoop(sm, reg, provider,
 Each request carries the leading system messages plus roughly the last 80
 messages. The cut:
 
-- always starts at a user message, so a tool call is never separated from its
-  result, and a single turn longer than the window is kept whole;
+- starts at a user message; inside a single turn longer than the window (an
+  agent's own tool loop) it starts at a round that opens after a complete
+  tool result and keeps the turn's user message right after the system
+  messages, so a tool call is never separated from its result and the request
+  still opens with the task;
 - advances in steps of `n/2`, not one message per turn, so the request prefix
   stays byte-identical across many turns and provider prompt caching keeps
   hitting. The request holds between `n/2` and `n` messages.

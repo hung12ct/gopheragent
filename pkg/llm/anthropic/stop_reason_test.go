@@ -145,7 +145,8 @@ func TestStopReasonErr_Classification(t *testing.T) {
 		{anthropic.StopReasonPauseTurn, false, nil},
 		{anthropic.StopReasonMaxTokens, true, agent.ErrLLMTruncated},
 		{anthropic.StopReasonRefusal, true, agent.ErrLLMContentBlocked},
-		{"model_context_window_exceeded", true, nil},
+		{stopReasonContextWindow, true, agent.ErrLLMContextWindow},
+		{"some_future_reason", true, nil},
 	}
 	for _, tt := range tests {
 		t.Run(string(tt.reason), func(t *testing.T) {
@@ -156,7 +157,7 @@ func TestStopReasonErr_Classification(t *testing.T) {
 			if err == nil {
 				return
 			}
-			for _, sentinel := range []error{agent.ErrLLMTruncated, agent.ErrLLMContentBlocked} {
+			for _, sentinel := range []error{agent.ErrLLMTruncated, agent.ErrLLMContentBlocked, agent.ErrLLMContextWindow} {
 				want := sentinel == tt.target
 				if errors.Is(err, sentinel) != want {
 					t.Fatalf("errors.Is(%v) = %v, want %v", sentinel, !want, want)

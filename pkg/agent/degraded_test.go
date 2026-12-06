@@ -25,6 +25,7 @@ func (t *halfSuccessTool) Descriptor() tools.ToolDescriptor {
 		Description: "writes a report and updates the index",
 		Parameters:  tools.ToolSchema{Type: "object"},
 		Cacheable:   t.cacheable,
+		ReadOnly:    true, // lets the speculative tests run it early
 	}
 }
 
@@ -172,6 +173,34 @@ func TestDegraded_ReportedOnMaxItersTerminal(t *testing.T) {
 	}
 	if !seen {
 		t.Fatal("a Run that degraded and then hit MaxIters must still report it")
+	}
+}
+
+func TestTerminal_DegradedAndCostPrecedeTheError(t *testing.T) {
+	// The Run degrades, then fails on MaxIters. A consumer that stops at
+	// the error must already have seen the degradation and the cost.
+	loop, _ := setup(&scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{{ID: "c1", Name: "write_report", ArgsJSON: `{}`}}, Usage: TokenUsage{TotalTokens: 10, CostUSD: 0.01}},
+	}}, &halfSuccessTool{name: "write_report"})
+	loop.MaxIters = 1
+
+	evs := drainEvents(t, loop, "s1", "write it")
+	degradedAt, costAt, errAt := -1, -1, -1
+	for i, ev := range evs {
+		switch ev.Payload.(type) {
+		case DegradedEvent:
+			degradedAt = i
+		case RunCostEvent:
+			costAt = i
+		case ErrorEvent:
+			errAt = i
+		}
+	}
+	if errAt != len(evs)-1 {
+		t.Fatalf("ErrorEvent must be the last event (at %d of %d)", errAt, len(evs))
+	}
+	if degradedAt < 0 || costAt < 0 || degradedAt > costAt || costAt > errAt {
+		t.Fatalf("want degraded < cost < error, got degraded=%d cost=%d error=%d", degradedAt, costAt, errAt)
 	}
 }
 

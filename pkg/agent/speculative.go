@@ -13,9 +13,9 @@ import (
 // when execution returns; readers receive the cached (result, err) pair
 // without racing the writer goroutine.
 //
-// cancel aborts the running tool — used on retry-reset so an orphaned
-// speculation from a failed attempt does not run to completion using
-// resources no one will read.
+// cancel aborts the running tool — used by discardSpeculations so a
+// speculation no wave will await (failed or retried LLM call, call never
+// dispatched) does not run on past its iteration.
 //
 // A single instance is created per tool call ID. Entries are inserted by
 // the stream drainer (single writer) and read by the wave executor only
@@ -40,7 +40,9 @@ func newSpeculativeMap() map[string]*speculativeExec {
 
 // shouldSpeculate reports whether a ready tool call is safe to execute
 // before the rest of the LLM response arrives. The checks are conservative
-// because a mistaken speculation has real cost: running a HITL-gated tool
+// because a mistaken speculation has real cost: running a tool with side
+// effects (not tools.ToolDescriptor.ReadOnly) for a response that may
+// still fail or be retried, running a HITL-gated tool
 // without approval, running a tool whose arguments refer to a later call's
 // output (via <output_of:...>), or running a tool at all while PlanMode is
 // waiting for user approval are all correctness bugs, not just efficiency
@@ -67,7 +69,9 @@ func (al *AgentLoop) shouldSpeculate(sessionKey, _, name, argsJSON string) bool 
 	if !ok {
 		return false
 	}
-	if tool.Descriptor().RequiresConfirmation {
+	// Only side-effect-free tools run early: a speculated call may belong
+	// to a response that then fails, is retried, or changes course.
+	if desc := tool.Descriptor(); !desc.ReadOnly || desc.RequiresConfirmation {
 		return false
 	}
 	// The scheduler resolves <output_of:ID.path> tokens only after every
@@ -92,7 +96,11 @@ func (al *AgentLoop) spawnSpeculative(
 	id, name, argsJSON string,
 	mu *sync.Mutex,
 	store map[string]*speculativeExec,
+	release func(),
 ) {
+	if release == nil {
+		release = func() {}
+	}
 	specCtx, cancel := context.WithCancel(ctx)
 	sm := &speculativeExec{
 		id:     id,
@@ -106,6 +114,7 @@ func (al *AgentLoop) spawnSpeculative(
 		// cheap to guard against) — skip silently.
 		cancel()
 		mu.Unlock()
+		release()
 		return
 	}
 	store[id] = sm
@@ -116,24 +125,25 @@ func (al *AgentLoop) spawnSpeculative(
 		sm.err = &ToolNotFoundError{ToolName: name}
 		close(sm.doneCh)
 		cancel()
+		release()
 		return
 	}
 
 	go func() {
+		defer release()
 		defer cancel()
 		defer close(sm.doneCh)
 		// Run with the speculation-scoped ctx — no progress reporter, no
 		// sub-agent emitter. The wave executor owns user-visible emissions
 		// for this call when it processes the result.
-		res, err := tool.Execute(specCtx, argsJSON)
+		res, err := executeTool(specCtx, tool, name, argsJSON)
 		sm.result, sm.structured, sm.err, sm.degraded = res.Text, res.Structured, err, res.Degraded
 	}()
 }
 
 // reportOrphanedSpeculation files the degradation of a speculation that
-// completed but is being discarded without ever being awaited — a retry
-// reset or a stream error drops the entry, and the tool's side effects
-// are real regardless. Consumed speculations are NOT filed here; the
+// completed but is being discarded without ever being awaited (see
+// discardSpeculations); the tool's side effects are real regardless. Consumed speculations are NOT filed here; the
 // wave executor files those after OnToolResult has had its say, so the
 // two paths are mutually exclusive and cannot double-count.
 //
@@ -147,6 +157,31 @@ func reportOrphanedSpeculation(ctx context.Context, sm *speculativeExec) {
 		}
 	default:
 	}
+}
+
+// discardSpeculations cancels every speculation no wave executor took and
+// reports the degradation of those that already finished: their side
+// effects are real whether or not anyone reads the result. Entries the
+// wave executor awaited were removed by takeSpeculation, so nothing is
+// reported twice. Idempotent.
+func (st *iterationState) discardSpeculations(ctx context.Context) {
+	st.specMu.Lock()
+	for k, sm := range st.specMap {
+		sm.cancel()
+		reportOrphanedSpeculation(ctx, sm)
+		delete(st.specMap, k)
+	}
+	st.specMu.Unlock()
+}
+
+// takeSpeculation removes and returns the speculation for id, handing its
+// result to the caller; a later discardSpeculations will not touch it.
+func (st *iterationState) takeSpeculation(id string) *speculativeExec {
+	st.specMu.Lock()
+	sm := st.specMap[id]
+	delete(st.specMap, id)
+	st.specMu.Unlock()
+	return sm
 }
 
 // awaitSpeculative blocks until the speculative execution completes and

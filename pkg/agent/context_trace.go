@@ -8,7 +8,7 @@ import (
 
 // ContextChangeReason classifies why the loop rewrote a message before
 // handing the conversation to the provider. It is a closed enum — the
-// pruner has exactly three ways to shrink a message.
+// pruner has exactly four ways to shrink a message.
 type ContextChangeReason string
 
 const (
@@ -23,6 +23,10 @@ const (
 	// few hundred runes because the run crossed the token-budget warn
 	// threshold.
 	ContextChangeArgsTruncated ContextChangeReason = "args-truncated"
+	// ContextChangeImagesDropped: the request was still over MaxTokenBudget
+	// after the emergency prune, so the image parts of an older message
+	// were replaced by a text note. EstTokens cover the parts only.
+	ContextChangeImagesDropped ContextChangeReason = "images-dropped"
 )
 
 // ContextPolicy names which enforceTokenBudget path produced a trace, so a
@@ -48,7 +52,7 @@ const (
 // makes a trace joinable back to the stored transcript. Pruning never
 // reorders messages, but a history-window cut or a compaction summary
 // leaves messages out of the request, so Index indexes the request itself
-// only when ContextTraceEvent.WindowDropped and SummaryIndex are both zero.
+// only when ContextTraceEvent.WindowDropped is zero and SummaryIndex is nil.
 //
 // ToolCallID and CorrelationID are the stable handles for naming a tool
 // result across events — CorrelationID is the agent-generated ID also
@@ -107,6 +111,9 @@ func (al *AgentLoop) emitContextTrace(
 		EstTokensAfter:  estimateTokens(d.messages),
 	}
 	ev.WindowStart, ev.WindowDropped = d.windowStart, d.windowDropped
-	ev.SummaryIndex = d.summaryIndex
+	if d.summaryIndex >= 0 {
+		idx := d.summaryIndex
+		ev.SummaryIndex = &idx
+	}
 	al.emit(ctx, sessionKey, streamChan, Event(ev))
 }

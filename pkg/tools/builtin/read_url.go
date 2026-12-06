@@ -44,7 +44,8 @@ func RegisterReadURL(reg tools.Registerer) error {
 	return tools.RegisterFunc(reg, readURLName, readURLDescription,
 		func(ctx context.Context, args readURLArgs) (tools.Result, error) {
 			return executeReadURL(ctx, client, args)
-		})
+		},
+		tools.FuncToolOpts{ReadOnly: true})
 }
 
 // executeReadURL is the typed-arg body extracted from the

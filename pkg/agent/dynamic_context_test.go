@@ -80,20 +80,17 @@ func TestWithDynamicContext_AppendsWhenInputEmpty(t *testing.T) {
 	}
 }
 
-func TestWithDynamicContext_Idempotent(t *testing.T) {
+// Stored text that quotes the sentinel (a pasted message, a tool result)
+// must not switch the injection off.
+func TestWithDynamicContext_QuotedSentinelDoesNotSuppress(t *testing.T) {
 	al := &AgentLoop{DynamicContext: func(_ context.Context, _ string) string { return "ctx" }}
-	msgs := []history.Message{{Role: "system", Content: "base"}}
-	once := al.withDynamicContext(context.Background(), "s1", msgs)
-	twice := al.withDynamicContext(context.Background(), "s1", once)
-	if len(twice) != len(once) {
-		t.Fatalf("second call added a message: once=%d twice=%d", len(once), len(twice))
+	msgs := []history.Message{
+		{Role: "system", Content: "base"},
+		{Role: "user", Content: "what is " + dynamicContextSentinel + "?"},
 	}
-	total := 0
-	for _, m := range twice {
-		total += strings.Count(m.Content, dynamicContextSentinel)
-	}
-	if total != 1 {
-		t.Fatalf("sentinel appears %d times across all messages, want 1", total)
+	out := al.withDynamicContext(context.Background(), "s1", msgs)
+	if len(out) != len(msgs)+1 || out[len(out)-1].Content != dynamicContextSentinel+"\nctx" {
+		t.Fatalf("injection suppressed by quoted sentinel: %+v", out)
 	}
 }
 
@@ -147,6 +144,29 @@ func TestWithDynamicContext_CachePrefixStableAcrossRotation(t *testing.T) {
 	}
 	if outA[len(outA)-1].Content == outB[len(outB)-1].Content {
 		t.Fatal("tail should differ across rotations")
+	}
+}
+
+// Critique requests are built through buildMsgsForLLM, so a Reflect round
+// carries the same per-request context the answer was written with.
+func TestDynamicContext_ReachesReflectRounds(t *testing.T) {
+	p := &capturingProvider{turns: []string{"draft", "revised"}}
+	loop, _ := setup(p)
+	loop.Reflect = 1
+	calls := 0
+	loop.DynamicContext = func(_ context.Context, _ string) string {
+		calls++
+		return "today is Tuesday"
+	}
+	if _, err := loop.RunIteration(context.Background(), "s1", "q"); err != nil {
+		t.Fatalf("RunIteration: %v", err)
+	}
+	if calls != 2 || len(p.seenMsgs) != 2 {
+		t.Fatalf("DynamicContext called %d times over %d requests, want once per request", calls, len(p.seenMsgs))
+	}
+	critique := p.seenMsgs[1]
+	if dc := critique[len(critique)-2]; !strings.Contains(dc.Content, "today is Tuesday") {
+		t.Fatalf("critique request lacks the dynamic context before its prompt: %+v", dc)
 	}
 }
 

@@ -149,6 +149,21 @@ func TestDerivationReproduces(t *testing.T) {
 		}
 	})
 
+	t.Run("sentinel outside the tail is caught", func(t *testing.T) {
+		sent := append([]history.Message{{Role: "user", Content: dynamicContextSentinel + "\nsmuggled"}}, derived...)
+		if err := derivationReproduces(stored, requestPolicy{}, sent); err == nil {
+			t.Fatal("a sentinel-carrying message before the conversation reported no violation")
+		}
+	})
+
+	t.Run("sentinel quoted inside text is caught", func(t *testing.T) {
+		sent := append(append([]history.Message(nil), derived...),
+			history.Message{Role: "user", Content: "see " + dynamicContextSentinel})
+		if err := derivationReproduces(stored, requestPolicy{}, sent); err == nil {
+			t.Fatal("a message merely containing the sentinel reported no violation")
+		}
+	})
+
 	t.Run("undeclared injection is caught", func(t *testing.T) {
 		sent := append(append([]history.Message(nil), derived...),
 			history.Message{Role: "user", Content: "smuggled instruction"})

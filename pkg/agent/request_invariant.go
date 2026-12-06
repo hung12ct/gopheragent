@@ -93,22 +93,23 @@ func storedUnchanged(before, after []history.Message) error {
 // four separate stages legitimately prepend to or extend them. What must
 // survive untouched is the conversation itself — every derived user,
 // assistant and tool message, in order, byte for byte. A request may also
-// carry the dynamic-context injection, which is admitted by its sentinel;
-// anything else appearing in conversation position is content reaching the
-// model that no re-derivation can account for.
+// end with the dynamic-context injection, admitted only as the last
+// message and only in its exact injected shape; anything else appearing in
+// conversation position is content reaching the model that no
+// re-derivation can account for.
 func derivationReproduces(snapshot []history.Message, p requestPolicy, sent []history.Message) error {
 	want := conversationOf(deriveRequestMessages(snapshot, p).messages)
 	got := conversationOf(sent)
 
 	next := 0
-	for _, m := range got {
+	for i, m := range got {
 		if next < len(want) {
 			if err := sameMessage(want[next], m); err == nil {
 				next++
 				continue
 			}
 		}
-		if strings.Contains(m.Content, dynamicContextSentinel) {
+		if i == len(got)-1 && isDynamicContextMessage(m) {
 			continue
 		}
 		if next >= len(want) {
@@ -121,6 +122,14 @@ func derivationReproduces(snapshot []history.Message, p requestPolicy, sent []hi
 		return fmt.Errorf("request dropped %d of %d derived conversation messages", len(want)-next, len(want))
 	}
 	return nil
+}
+
+// isDynamicContextMessage reports whether m has exactly the shape
+// withDynamicContext injects: a plain user message whose content opens with
+// the sentinel line.
+func isDynamicContextMessage(m history.Message) bool {
+	return m.Role == "user" && strings.HasPrefix(m.Content, dynamicContextSentinel+"\n") &&
+		m.ToolCallID == "" && len(m.ToolCalls) == 0 && len(m.Parts) == 0
 }
 
 // conversationOf returns the non-system messages: the part of a request

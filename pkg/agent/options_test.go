@@ -39,7 +39,7 @@ func TestNew_OptionsOverrideDefaults(t *testing.T) {
 		WithoutAutoCacheSystem(),
 		WithHITL(confirmFn, 5*time.Second),
 		WithMaxToolCallsPerTurn(8),
-		WithMaxToolCallsPerSession(20),
+		WithMaxToolCallsPerRun(20),
 		WithSpeculativeTools(true),
 		WithReflect(2, "custom critique"),
 		WithThinking(2048),
@@ -63,8 +63,8 @@ func TestNew_OptionsOverrideDefaults(t *testing.T) {
 	if loop.MaxToolCallsPerTurn != 8 {
 		t.Errorf("MaxToolCallsPerTurn: got %d, want 8", loop.MaxToolCallsPerTurn)
 	}
-	if loop.MaxToolCallsPerSession != 20 {
-		t.Errorf("MaxToolCallsPerSession: got %d, want 20", loop.MaxToolCallsPerSession)
+	if loop.MaxToolCallsPerRun != 20 {
+		t.Errorf("MaxToolCallsPerRun: got %d, want 20", loop.MaxToolCallsPerRun)
 	}
 	if !loop.SpeculativeTools {
 		t.Error("SpeculativeTools: should be true")

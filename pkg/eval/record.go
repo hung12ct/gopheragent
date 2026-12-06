@@ -115,6 +115,8 @@ func regradeTrial(ctx context.Context, task Task, trialNum int, turns []*Transcr
 		out.Usage.PromptTokens += tr.Usage.PromptTokens
 		out.Usage.CompletionTokens += tr.Usage.CompletionTokens
 		out.Usage.TotalTokens += tr.Usage.TotalTokens
+		out.Usage.CacheReadTokens += tr.Usage.CacheReadTokens
+		out.Usage.CacheWriteTokens += tr.Usage.CacheWriteTokens
 		out.CostUSD += tr.CostUSD
 		out.Latency += tr.Latency
 		out.TerminatedBy = tr.TerminatedBy

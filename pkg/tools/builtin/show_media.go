@@ -36,7 +36,7 @@ func RegisterShowMedia(reg tools.Registerer) error {
 		func(_ context.Context, args showMediaArgs) (tools.Result, error) {
 			return executeShowMedia(args)
 		},
-		tools.FuncToolOpts{Inline: true})
+		tools.FuncToolOpts{Inline: true, ReadOnly: true})
 }
 
 // executeShowMedia is the typed-arg execution body, extracted so the

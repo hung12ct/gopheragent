@@ -53,6 +53,24 @@ func TestWithToolChainingHint_AppendsToExistingSystemMessage(t *testing.T) {
 	}
 }
 
+// A compaction summary folded into the system prompt can quote either
+// marker; that must not switch the chaining hint or the soft landing off.
+func TestMarkerScans_IgnoreFoldedSummary(t *testing.T) {
+	quoting := "the user asked about <output_of:t1.id> and the " + softLandingSentinel + " note"
+	for _, msgs := range [][]history.Message{
+		compactedView(withRecord(chatHistory(3), 3, quoting)).msgs,
+		compactedView(withRecord(chatHistory(3), 3, quoting)[3:]).msgs, // synthesized head
+	} {
+		got := newLoopWithTools(2).withToolChainingHint(msgs)
+		if !strings.Contains(got[0].Content, ToolChainingHint()) {
+			t.Fatalf("chaining hint suppressed by a quote in the summary: %q", got[0].Content)
+		}
+		if landed := withSoftLandingHint(4, 5, msgs); len(landed) != len(msgs)+1 {
+			t.Fatal("soft landing suppressed by a quote in the summary")
+		}
+	}
+}
+
 func TestWithToolChainingHint_PrependsWhenNoSystemMessage(t *testing.T) {
 	loop := newLoopWithTools(2)
 	msgs := []history.Message{{Role: "user", Content: "hi"}}

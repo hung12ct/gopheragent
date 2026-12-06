@@ -2,6 +2,7 @@ package tools
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -210,5 +211,50 @@ func TestSchemaFor_FallbackToFieldNameWhenNoJSONTag(t *testing.T) {
 
 	if _, ok := got.Properties["Query"]; !ok {
 		t.Fatalf("expected fallback to Go field name 'Query', got %+v", got.Properties)
+	}
+}
+
+type schemaTree struct {
+	Children []schemaTree `json:"children"`
+}
+
+type schemaList struct {
+	Value int         `json:"value"`
+	Next  *schemaList `json:"next,omitempty"`
+}
+
+// TestSchemaFor_PanicsOnRecursiveType pins that a self-referencing type
+// panics with a readable message instead of overflowing the stack.
+func TestSchemaFor_PanicsOnRecursiveType(t *testing.T) {
+	for name, build := range map[string]func(){
+		"slice":   func() { _ = SchemaFor[schemaTree]() },
+		"pointer": func() { _ = SchemaFor[schemaList]() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				msg, _ := r.(string)
+				if !strings.Contains(msg, "recursive type") {
+					t.Fatalf("want recursive-type panic, got %v", r)
+				}
+			}()
+			build()
+		})
+	}
+}
+
+// TestSchemaFor_RepeatedNonRecursiveType pins that the cycle check is
+// on-path only: the same struct used by two sibling fields is fine.
+func TestSchemaFor_RepeatedNonRecursiveType(t *testing.T) {
+	type Point struct {
+		X int `json:"x"`
+	}
+	type Args struct {
+		From Point `json:"from"`
+		To   Point `json:"to"`
+	}
+	got := SchemaFor[Args]()
+	if _, ok := got.Properties["to"]; !ok {
+		t.Fatalf("expected both fields, got %+v", got.Properties)
 	}
 }

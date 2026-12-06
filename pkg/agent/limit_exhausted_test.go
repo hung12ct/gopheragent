@@ -7,7 +7,7 @@ import (
 
 func TestPayload_LimitExhaustedCarriesAllFields(t *testing.T) {
 	ev := Event(LimitExhaustedEvent{
-		Kind:  LimitKindMaxToolCallsPerSession,
+		Kind:  LimitKindMaxToolCallsPerRun,
 		Limit: 5,
 		Used:  7,
 	})
@@ -15,8 +15,8 @@ func TestPayload_LimitExhaustedCarriesAllFields(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected LimitExhaustedEvent, got %T", ev.Payload)
 	}
-	if p.Kind != LimitKindMaxToolCallsPerSession {
-		t.Fatalf("Kind: got %q, want %q", p.Kind, LimitKindMaxToolCallsPerSession)
+	if p.Kind != LimitKindMaxToolCallsPerRun {
+		t.Fatalf("Kind: got %q, want %q", p.Kind, LimitKindMaxToolCallsPerRun)
 	}
 	if p.Limit != 5 || p.Used != 7 {
 		t.Fatalf("limit/used: got %d/%d, want 5/7", p.Limit, p.Used)
@@ -84,25 +84,25 @@ func TestMaxIters_AlsoEmitsLimitExhausted(t *testing.T) {
 	}
 }
 
-func TestMaxToolCallsPerSession_AlsoEmitsLimitExhausted(t *testing.T) {
+func TestMaxToolCallsPerRun_AlsoEmitsLimitExhausted(t *testing.T) {
 	ct := &countingTool{name: "counter"}
 	provider := &scriptProvider{turns: []LLMResult{
 		{ToolCalls: fanoutCalls(2)},
 		{ToolCalls: fanoutCalls(2)},
 	}}
 	loop, _ := setup(provider, ct)
-	loop.MaxToolCallsPerSession = 3
+	loop.MaxToolCallsPerRun = 3
 
 	var seen LimitExhaustedEvent
 	var found bool
 	for ev := range loop.RunText(context.Background(), "s1", "go") {
-		if p, ok := ev.Payload.(LimitExhaustedEvent); ok && p.Kind == LimitKindMaxToolCallsPerSession {
+		if p, ok := ev.Payload.(LimitExhaustedEvent); ok && p.Kind == LimitKindMaxToolCallsPerRun {
 			seen = p
 			found = true
 		}
 	}
 	if !found {
-		t.Fatal("expected LimitExhaustedEvent with kind=max_tool_calls_per_session")
+		t.Fatal("expected LimitExhaustedEvent with kind=max_tool_calls_per_run")
 	}
 	if seen.Limit != 3 {
 		t.Fatalf("Limit: got %d, want 3", seen.Limit)

@@ -7,9 +7,11 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // mockTool is a simple Tool for testing middleware.
@@ -151,6 +153,28 @@ func TestWithRateLimit_ThrottlesExcessCalls(t *testing.T) {
 	}
 }
 
+// TestWithRateLimit_ConcurrentBurstIsSpaced pins slot reservation: N calls
+// arriving together must be spread over (N-1) intervals, not fire at once.
+func TestWithRateLimit_ConcurrentBurstIsSpaced(t *testing.T) {
+	tool := Chain(&mockTool{name: "rl"}, WithRateLimit(20)) // 50ms between calls
+	const n = 5
+	var wg sync.WaitGroup
+	start := time.Now()
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := tool.Execute(context.Background(), "{}"); err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed < 190*time.Millisecond {
+		t.Fatalf("burst of %d calls at 20 rps finished in %s (want >= 200ms)", n, elapsed)
+	}
+}
+
 func TestWithRateLimit_CancelDuringWait(t *testing.T) {
 	tool := Chain(&mockTool{name: "rl"}, WithRateLimit(1)) // 1 rps → 1s wait
 	// First call to set lastCall
@@ -161,6 +185,33 @@ func TestWithRateLimit_CancelDuringWait(t *testing.T) {
 	_, err := tool.Execute(ctx, "{}")
 	if err == nil {
 		t.Fatal("expected error when context cancelled during rate limit wait")
+	}
+}
+
+// Calls cancelled while waiting hold no slot, so they never delay the
+// calls after them (a cancelled parallel wave must not stall the next run).
+func TestWithRateLimit_CancelledBurstDoesNotDelayLaterCalls(t *testing.T) {
+	tool := Chain(&mockTool{name: "rl"}, WithRateLimit(20)) // 50ms between calls
+	tool.Execute(context.Background(), "{}")                //nolint // takes the first slot
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := tool.Execute(ctx, "{}"); err == nil {
+				t.Error("want the wait cancelled")
+			}
+		}()
+	}
+	wg.Wait()
+	start := time.Now()
+	if _, err := tool.Execute(context.Background(), "{}"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if waited := time.Since(start); waited > 100*time.Millisecond {
+		t.Fatalf("call after a cancelled burst waited %s, want at most one interval", waited)
 	}
 }
 
@@ -306,6 +357,19 @@ func TestWithLogging_ArgsTruncation(t *testing.T) {
 	}
 }
 
+// TestTruncateArgs_KeepsRuneBoundary pins that the cut never splits a
+// multi-byte UTF-8 character.
+func TestTruncateArgs_KeepsRuneBoundary(t *testing.T) {
+	args := strings.Repeat("é", 10) // 2 bytes each
+	got := truncateArgs(args, 5)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated args are not valid UTF-8: %q", got)
+	}
+	if !strings.HasPrefix(got, "éé...") {
+		t.Fatalf("want 2-rune prefix, got %q", got)
+	}
+}
+
 func TestMiddleware_PassthroughMethods(t *testing.T) {
 	base := &mockTool{name: "base"}
 	wrapped := Chain(base, WithTimeout(time.Second))
@@ -424,6 +488,66 @@ func TestWithSchemaValidation_TypeMismatch(t *testing.T) {
 	_, err := tool.Execute(context.Background(), `{"q":123}`)
 	if err == nil || !containsStr(err.Error(), "expected string") {
 		t.Fatalf("expected type-mismatch error, got: %v", err)
+	}
+}
+
+// TestWithSchemaValidation_JSONTypeNames pins that mismatch errors name the
+// JSON type the model sent, never a Go type like float64 or map[string]interface {}.
+func TestWithSchemaValidation_JSONTypeNames(t *testing.T) {
+	cases := []struct{ declared, args, want string }{
+		{"integer", `{"p":"7"}`, "expected integer, got string"},
+		{"string", `{"p":1.5}`, "expected string, got number"},
+		{"string", `{"p":{"a":1}}`, "expected string, got object"},
+		{"string", `{"p":[1]}`, "expected string, got array"},
+		{"string", `{"p":true}`, "expected string, got boolean"},
+		{"object", `{"p":"x"}`, "expected object, got string"},
+	}
+	for _, tc := range cases {
+		st := &schemaTool{
+			mockTool: mockTool{name: "t"},
+			schema:   schemaObj(nil, map[string]any{"p": map[string]any{"type": tc.declared}}),
+		}
+		_, err := Chain(st, WithSchemaValidation()).Execute(context.Background(), tc.args)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: want %q, got %v", tc.args, tc.want, err)
+		}
+	}
+}
+
+// TestWithSchemaValidation_DeterministicOrder pins that with several bad
+// properties the first one by name is reported, every time.
+func TestWithSchemaValidation_DeterministicOrder(t *testing.T) {
+	props := map[string]any{}
+	for _, n := range []string{"e", "c", "a", "d", "b"} {
+		props[n] = map[string]any{"type": "string"}
+	}
+	st := &schemaTool{mockTool: mockTool{name: "t"}, schema: schemaObj(nil, props)}
+	tool := Chain(st, WithSchemaValidation())
+	for range 20 {
+		_, err := tool.Execute(context.Background(), `{"a":1,"b":1,"c":1,"d":1,"e":1}`)
+		if err == nil || !strings.Contains(err.Error(), `property "a"`) {
+			t.Fatalf("want property \"a\" reported, got %v", err)
+		}
+	}
+}
+
+// TestWithSchemaValidation_NullOptional pins that null is accepted for an
+// optional property (models use it for "absent") but rejected for a required one.
+func TestWithSchemaValidation_NullOptional(t *testing.T) {
+	st := &schemaTool{
+		mockTool: mockTool{name: "t"},
+		schema: schemaObj([]string{"q"}, map[string]any{
+			"q":     map[string]any{"type": "string"},
+			"limit": map[string]any{"type": "integer"},
+		}),
+	}
+	tool := Chain(st, WithSchemaValidation())
+	if _, err := tool.Execute(context.Background(), `{"q":"hi","limit":null}`); err != nil {
+		t.Fatalf("null for optional property should pass, got: %v", err)
+	}
+	_, err := tool.Execute(context.Background(), `{"q":null}`)
+	if err == nil || !strings.Contains(err.Error(), `property "q": expected string, got null`) {
+		t.Fatalf("null for required property should fail, got: %v", err)
 	}
 }
 

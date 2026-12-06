@@ -43,6 +43,13 @@ type ToolDescriptor struct {
 	// for the agent loop to cache by (name, argsJSON). Tools that hit live
 	// data (prices, time, remote APIs without idempotency) leave this false.
 	Cacheable bool
+	// ReadOnly is true when a call has no side effects (searches, reads,
+	// lookups), so running it before the model's response is complete —
+	// or running a call the model then abandons — is harmless. The agent
+	// loop only speculates (AgentLoop.SpeculativeTools) ReadOnly tools.
+	// Independent of Cacheable: a live price lookup is read-only but not
+	// cacheable.
+	ReadOnly bool
 	// Inline is true when the tool's text output should be streamed to the
 	// frontend as a content event in addition to being fed back to the LLM
 	// as a tool result. Used by image/video tools whose result is a markdown

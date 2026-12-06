@@ -4,15 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 )
 
-// runIteration executes one iteration of the agent loop. Returns
-// scheduledToolCalls (the number of tool calls actually dispatched to
-// wave execution this iteration — used by the caller to enforce
-// MaxToolCallsPerSession) and done=true when the loop must terminate
+// runIteration executes one iteration of the agent loop, running at most
+// budget's tool calls. Returns scheduledToolCalls (the number of tool calls
+// actually dispatched to wave execution this iteration — used by the caller
+// to enforce MaxToolCallsPerRun) and done=true when the loop must terminate
 // (final answer reached, fatal error encountered, or ctx cancelled).
 // Mutates *msgs in place — caller observes the new slice header on return.
 //
@@ -24,13 +25,13 @@ import (
 //  5. tool-call budget split + assistant msg append
 //  6. tool-wave execution
 //  7. fatal-error gate / dropped-call synthesis / tool-result drain
-func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector) (int, bool) {
+func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector, budget toolCallBudget) (int, bool) {
 	if ctx.Err() != nil {
 		// Persist before signaling so adopters that read history on the
 		// terminal event observe the durable state, not a partial in-memory
 		// snapshot. See handleFinalAnswer for the canonical sequencing.
-		al.saveSession(ctx, sessionKey, *msgs)
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("%w: %w", ErrContextCancelled, ctx.Err())))
+		saveErr := al.saveSession(ctx, sessionKey, *msgs)
+		al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(fmt.Errorf("%w: %w", ErrContextCancelled, ctx.Err()), saveErr))
 		return 0, true
 	}
 
@@ -47,6 +48,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 	// shrink the on-disk history forever.
 	msgsForLLM := al.enforceTokenBudget(ctx, sessionKey, streamChan, iteration, *msgs)
 	al.emitSoftLandingNudge(ctx, sessionKey, streamChan, iteration)
+	msgsForLLM = budget.withClosingNote(msgsForLLM)
 
 	specMap := newSpeculativeMap()
 	var specMu sync.Mutex
@@ -57,48 +59,71 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		specMap:    specMap,
 		specMu:     &specMu,
 		tracker:    tracker,
+		budget:     budget,
 	}
+	// Catch-all: no speculation outlives the iteration. The terminal paths
+	// below discard explicitly before emitting, so a finished speculation's
+	// degradation is reported ahead of the terminal event.
+	defer st.discardSpeculations(ctx)
 
 	snap := al.snapshotRequest(*msgs)
 	finalContent, result, err := al.callLLMWithRetry(ctx, st, msgsForLLM)
 	al.checkRequestInvariant(ctx, snap, *msgs, st.sentMessages)
+	if err != nil || len(result.ToolCalls) == 0 {
+		// No wave will await this response's speculations.
+		st.discardSpeculations(ctx)
+	}
 	if err != nil {
-		al.saveSession(ctx, sessionKey, *msgs)
-		// A cancel that lands while the provider stream is in flight surfaces
-		// as a provider error. Classify it as cancellation (not an LLM
-		// failure) so adopters' errors.Is(err, ErrContextCancelled) checks
-		// fire — mirroring the pre-call cancel path above.
-		if cause := ctx.Err(); cause != nil || errors.Is(err, context.Canceled) {
-			if cause == nil {
-				cause = err
-			}
-			// Mark the iteration span as cancelled so the WithTracer path agrees
-			// with the ErrorEvent stream (which classifies this as cancellation).
-			iterErr = fmt.Errorf("%w: %w", ErrContextCancelled, cause)
-			al.emit(ctx, sessionKey, streamChan, errEvent(iterErr))
-			return 0, true
-		}
-		iterErr = err
-		al.emit(ctx, sessionKey, streamChan, errEvent(&LLMFailureError{Cause: err}))
+		iterErr = al.endOnLLMError(ctx, sessionKey, streamChan, *msgs, err)
+		return 0, true
+	}
+	if budget.closing && (len(result.ToolCalls) > 0 || strings.TrimSpace(finalContent) == "") {
+		iterErr = al.endWithoutClosingAnswer(ctx, sessionKey, streamChan, *msgs, budget.runCap)
 		return 0, true
 	}
 
-	scheduled, droppedCalls := al.applyToolCallBudget(ctx, sessionKey, streamChan, result.ToolCalls)
+	scheduled, droppedCalls := al.applyToolCallBudget(ctx, st, result.ToolCalls)
 
 	if len(result.ToolCalls) == 0 {
-		al.handleFinalAnswer(ctx, st, *msgs, finalContent)
+		iterErr = al.handleFinalAnswer(ctx, st, *msgs, finalContent)
 		return 0, true
 	}
 
-	*msgs = appendAssistantToolCallMsg(*msgs, finalContent, result.ToolCalls)
-	if err := al.Sessions.SaveHistory(ctx, sessionKey, *msgs); err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: save history: %w", err)))
+	*msgs = appendAssistantToolCallMsg(*msgs, finalContent, result.ToolCalls, result.ProviderMeta)
+	// End before running tools when the calls cannot be recorded: their side
+	// effects would happen with nothing on record to answer for them.
+	if iterErr = al.saveSession(ctx, sessionKey, *msgs); iterErr != nil {
+		st.discardSpeculations(ctx)
+		al.emitTerminal(ctx, sessionKey, streamChan, iterErr)
+		return 0, true
 	}
 
+	st.tracker.BeginTurn()
 	ws := newWaveState(len(scheduled))
+	ws.base, ws.calls = *msgs, result.ToolCalls
 	al.executeToolWaves(ctx, st, ws, scheduled)
+	st.discardSpeculations(ctx)
 	done, iterErr := al.recordToolTurn(ctx, st, msgs, result.ToolCalls, droppedCalls, ws)
 	return len(scheduled), done
+}
+
+// endOnLLMError saves the history and ends the run on a failed LLM call. A
+// cancel that lands while the provider stream is in flight surfaces as a
+// provider error; it is classified as cancellation (not an LLM failure) so
+// adopters' errors.Is(err, ErrContextCancelled) checks fire, mirroring the
+// pre-call cancel path. Returns the error for the iteration span.
+func (al *AgentLoop) endOnLLMError(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs []history.Message, err error) error {
+	saveErr := al.saveSession(ctx, sessionKey, msgs)
+	if cause := ctx.Err(); cause != nil || errors.Is(err, context.Canceled) {
+		if cause == nil {
+			cause = err
+		}
+		cancelErr := fmt.Errorf("%w: %w", ErrContextCancelled, cause)
+		al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(cancelErr, saveErr))
+		return cancelErr
+	}
+	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(&LLMFailureError{Cause: err}, saveErr))
+	return err
 }
 
 // recordToolTurn appends a finished tool wave's results to *msgs in call
@@ -114,24 +139,29 @@ func (al *AgentLoop) recordToolTurn(ctx context.Context, st *iterationState, msg
 		// results that completed before the abort (real work, and the looping
 		// call's own result is what the detector tripped on) and account for
 		// the rest, so the saved history needs no downstream repair.
-		synthesizeMissingToolErrors(ws.toolMsgs, calls, fatalAbortToolReason)
+		reason := fatalAbortToolReason
+		if errors.Is(ws.fatalErr, ErrSaveHistory) {
+			reason = saveAbortToolReason
+		}
+		synthesizeMissingToolErrors(ws.toolMsgs, calls, reason)
 		*msgs = appendToolResultsInOrder(*msgs, calls, ws.toolMsgs)
-		al.saveSession(ctx, st.sessionKey, *msgs)
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(fmt.Errorf("%w: %w", ErrLoopDetected, ws.fatalErr)))
+		saveErr := al.saveSession(ctx, st.sessionKey, *msgs)
+		al.emitTerminal(ctx, st.sessionKey, st.streamChan, withSaveErr(ws.fatalErr, saveErr))
 		return true, ws.fatalErr
 	}
 
-	synthesizeDroppedToolErrors(ws.toolMsgs, dropped, al.MaxToolCallsPerTurn)
+	synthesizeDroppedToolErrors(ws.toolMsgs, dropped, st.budget.dropReason())
 	*msgs = appendToolResultsInOrder(*msgs, calls, ws.toolMsgs)
 	if len(ws.pending) > 0 {
 		// Persist even when ctx was cancelled: the saved turn is what Resume
 		// reads, possibly from another process.
-		al.saveSession(ctx, st.sessionKey, *msgs)
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(fmt.Errorf("%w: %d call(s)", ErrApprovalPending, len(ws.pending))))
-		return true, nil
+		saveErr := al.saveSession(ctx, st.sessionKey, *msgs)
+		al.emitTerminal(ctx, st.sessionKey, st.streamChan, withSaveErr(fmt.Errorf("%w: %d call(s)", ErrApprovalPending, len(ws.pending)), saveErr))
+		return true, saveErr
 	}
-	if err := al.Sessions.SaveHistory(ctx, st.sessionKey, *msgs); err != nil {
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(fmt.Errorf("agent: save history: %w", err)))
+	if err := al.saveSession(ctx, st.sessionKey, *msgs); err != nil {
+		al.emitTerminal(ctx, st.sessionKey, st.streamChan, err)
+		return true, err
 	}
 	return false, nil
 }

@@ -4,6 +4,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"log"
@@ -154,10 +155,18 @@ type PendingToolCall struct {
 // reported", never "free". A reported cost is the actual charge and beats any
 // table estimate — it already accounts for the model the gateway picked,
 // cache discounts, and per-vendor rates a static table cannot track.
+//
+// PromptTokens counts every input token, cached or not, so budgets and
+// context-window decisions see the real prompt size. CacheReadTokens and
+// CacheWriteTokens are the parts of it read from and written to the
+// provider's prompt cache, which are billed at different rates (see
+// ModelPricing); they are zero when the provider reports no split.
 type TokenUsage struct {
 	PromptTokens     int     `json:"prompt_tokens"`
 	CompletionTokens int     `json:"completion_tokens"`
 	TotalTokens      int     `json:"total_tokens"`
+	CacheReadTokens  int     `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int     `json:"cache_write_tokens,omitempty"`
 	CostUSD          float64 `json:"cost_usd,omitempty"`
 }
 
@@ -167,10 +176,14 @@ type TokenUsage struct {
 // fallback when no content events were emitted on the stream.
 // ToolCalls must be populated when the model wants to invoke tools.
 // Usage carries token accounting when the provider reports it.
+// ProviderMeta is opaque turn-level state the provider needs back when the
+// turn is replayed; the loop stores it on the assistant tool-call message
+// (history.Message.ProviderMeta) and never reads it.
 type LLMResult struct {
-	Content   string
-	ToolCalls []PendingToolCall
-	Usage     TokenUsage
+	Content      string
+	ToolCalls    []PendingToolCall
+	Usage        TokenUsage
+	ProviderMeta []byte
 }
 
 // BeforeLLMHook fires immediately before each GenerateStream call. Returning
@@ -367,9 +380,11 @@ type AgentLoop struct {
 	// SpeculativeTools, when true, executes safe tool calls in parallel with
 	// the remaining LLM stream as soon as their arguments finish streaming —
 	// trimming one tail-latency round trip per call, ~200ms on average for
-	// Claude. Eligibility is conservative: HITL-gated tools, exit_plan_mode,
-	// calls that reference <output_of:...>, and anything while PlanMode is
-	// active are never speculated. See shouldSpeculate for the exact rules.
+	// Claude. Eligibility is conservative: only tools marked
+	// tools.ToolDescriptor.ReadOnly run early; HITL-gated tools,
+	// exit_plan_mode, calls that reference <output_of:...>, and anything
+	// while PlanMode is active are never speculated. See shouldSpeculate
+	// for the exact rules.
 	//
 	// Enabling this has no effect unless the provider emits mid-stream
 	// tool_call_ready events; today that is the Anthropic adapter. Other
@@ -458,15 +473,17 @@ type AgentLoop struct {
 	// subprocesses, provider rate limits) when a model emits a wide fan-out.
 	MaxParallelToolCalls int
 
-	// MaxToolCallsPerSession caps the cumulative number of tool calls
-	// scheduled across all iterations of a single Run. 0 (default) means
-	// unlimited. Distinct from MaxToolCallsPerTurn, which only bounds the
-	// wave size within one iteration — anti-loop catches identical-arg
-	// loops, but identical-tool-different-args could otherwise run
-	// unchecked across many ReAct iterations. When the cap is crossed,
-	// the loop emits an error event carrying ErrMaxToolCallsPerSession
-	// and saves the session before returning.
-	MaxToolCallsPerSession int
+	// MaxToolCallsPerRun caps the cumulative number of tool calls
+	// scheduled across all iterations of a single Run (every Run, including
+	// each chat message, starts from zero). 0 (default) means unlimited.
+	// Distinct from MaxToolCallsPerTurn, which only bounds the wave size
+	// within one iteration — anti-loop catches identical-arg loops, but
+	// identical-tool-different-args could otherwise run unchecked across
+	// many ReAct iterations. No call runs past the cap: an iteration runs
+	// only what the cap has left and answers the rest as not executed.
+	// Once the cap is reached the loop saves the session and emits
+	// LimitExhaustedEvent plus an error carrying ErrMaxToolCallsPerRun.
+	MaxToolCallsPerRun int
 
 	// RequestInvariant, when set, receives a description of any broken
 	// request-path invariant: the pipeline writing through to stored
@@ -476,12 +493,15 @@ type AgentLoop struct {
 	// WithRequestInvariant in development and staging.
 	RequestInvariant RequestViolationFunc
 
-	// AutoCacheSystem, when true, stamps Message.CacheHint=true on the first
-	// system message of every LLM call. On Anthropic this promotes the
-	// entire system prompt into the prompt-cache prefix, typically cutting
-	// input-token cost on that block to ~10% of normal for repeat turns
-	// within a 5-minute window. Ignored by providers that don't honor
-	// CacheHint (OpenAI, Gemini). Idempotent.
+	// AutoCacheSystem, when true, stamps Message.CacheHint=true on two
+	// messages of every LLM call: the first system message, and the last
+	// stored message (before the soft-landing hint and dynamic context,
+	// which change per call). On Anthropic the first breakpoint caches the
+	// system prompt; the second rolls with the conversation, so each ReAct
+	// iteration reads everything up to the previous call's tail from the
+	// cache (~10% of the input price) instead of re-sending the whole tool
+	// loop at full price. Ignored by providers that don't honor CacheHint
+	// (OpenAI, Gemini). Idempotent.
 	//
 	// NewAgentLoop defaults this to true — struct-literal construction
 	// (&AgentLoop{...}) gets zero-value false and must opt in explicitly.
@@ -546,6 +566,10 @@ type AgentLoop struct {
 	// via the caller's ctx and the iterator's range-loop exit.
 	bgWg sync.WaitGroup
 
+	// toolTokens caches the size of al.Tools' definitions, which
+	// requestPolicy subtracts from MaxTokenBudget.
+	toolTokens toolSchemaCache
+
 	// tracer, when non-nil, opens run and iteration spans (WithTracer).
 	// metrics, when non-nil, holds the instruments built once by WithMeter.
 	// Both nil (default) means zero instrumentation cost on the hot path
@@ -556,6 +580,9 @@ type AgentLoop struct {
 	// resolved once by WithTracer so the hot path never reads the env.
 	agentName     string
 	semconvSchema semconv.Schema
+
+	// runLocks serializes runs on one session key (see sessionLocks).
+	runLocks sessionLocks
 }
 
 // NewAgentLoop creates a new agent with the given session manager, tool registry, and LLM provider.
@@ -723,6 +750,21 @@ func (ev *StreamEvent) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// emitTerminal ends a run. It reports the Run's degradations, then its
+// cost, then the terminal event — ErrorEvent when err is non-nil, else
+// DoneEvent — so a consumer that stops reading at the terminal event (SSE
+// UIs, eval runners) still sees which artifacts landed and what the run
+// cost. Every terminal path goes through here; nothing follows it.
+func (al *AgentLoop) emitTerminal(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, err error) {
+	al.emitDegradedIfAny(ctx, sessionKey, streamChan)
+	al.emitRunCostIfConfigured(ctx, sessionKey, streamChan)
+	if err != nil {
+		al.emit(ctx, sessionKey, streamChan, errEvent(err))
+		return
+	}
+	al.emit(ctx, sessionKey, streamChan, Event(DoneEvent{}))
+}
+
 // errEvent is a convenience constructor for ErrorEvent stream events with a
 // typed error.
 func errEvent(err error) StreamEvent {
@@ -751,6 +793,16 @@ func isFreshSessionHistory(msgs []history.Message) bool {
 //	    if userStopped { break }   // library cancels the loop, drains
 //	}
 //
+// msg.Role defaults to "user"; "system" and "tool" (a host delivering the
+// result of a call it ran itself) are accepted too. Any other role, notably
+// "assistant", ends the run with ErrInvalidInput and stores nothing.
+//
+// Runs on one session key (Run, Regenerate, Continue, Resume) take turns:
+// a second one waits for the first to finish, or for its own ctx to end.
+// The lock is not reentrant, so a hook, approval handler or tool must not
+// start a run on the key of the run that called it; it would wait for
+// itself. Sub-agents use their own key.
+//
 // Thought events are filtered when AgentLoop.EmitThoughts is false (default).
 // Errors are surfaced as ErrorEvent payloads in-stream; callers that want a
 // terminal Go error type-assert on the payload. For the blocking "return the
@@ -759,7 +811,13 @@ func (al *AgentLoop) Run(ctx context.Context, sessionKey string, msg history.Mes
 	if msg.Role == "" {
 		msg.Role = "user"
 	}
-	emitThoughts := al.EmitThoughts
+	return al.run(ctx, sessionKey, msg, al.EmitThoughts)
+}
+
+// run is Run with the thought filter passed in rather than read from the
+// shared AgentLoop, so RunIterationMessage can suppress thoughts without
+// writing a field that concurrent runs read.
+func (al *AgentLoop) run(ctx context.Context, sessionKey string, msg history.Message, emitThoughts bool) iter.Seq[StreamEvent] {
 	return func(yield func(StreamEvent) bool) {
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -776,9 +834,12 @@ func (al *AgentLoop) RunText(ctx context.Context, sessionKey, text string) iter.
 }
 
 // RunIteration provides a fast, blocking response interface (non-streaming).
-// Thoughts are always suppressed — only final content and errors are returned.
-// Implemented on top of Run: drains the iterator, collecting Content events
-// into the returned string and surfacing the first ErrorEvent as a Go error.
+// It returns the text of the run's final response, the one that answered
+// without calling tools (or the self-critique revision that replaced it):
+// text a response streamed before calling tools is dropped, and so is
+// inline tool output (ContentEvent.Inline), which only Run streams.
+// Implemented on top of Run: drains the iterator and surfaces the
+// terminal ErrorEvent as a Go error.
 func (al *AgentLoop) RunIteration(ctx context.Context, sessionKey string, userInput string) (string, error) {
 	return al.RunIterationMessage(ctx, sessionKey, history.Message{Role: "user", Content: userInput})
 }
@@ -793,20 +854,28 @@ func (al *AgentLoop) RunIterationMessage(ctx context.Context, sessionKey string,
 	}
 	// Suppress thoughts unconditionally for the blocking shape — callers that
 	// want them should use Run with EmitThoughts=true.
-	prevEmitThoughts := al.EmitThoughts
-	al.EmitThoughts = false
-	defer func() { al.EmitThoughts = prevEmitThoughts }()
-
 	var buf strings.Builder
 	var lastErr error
-	for ev := range al.Run(ctx, sessionKey, msg) {
+	afterTools := false
+	for ev := range al.run(ctx, sessionKey, msg, false) {
 		// Events forwarded from sub-agents (Source != "") are observational only;
 		// they must not be treated as the parent's own final answer or error.
 		if ev.Source != "" {
 			continue
 		}
 		switch p := ev.Payload.(type) {
+		case ToolCallEvent:
+			afterTools = true
 		case ContentEvent:
+			if p.Inline {
+				continue
+			}
+			if afterTools {
+				// A new response after a tool turn: whatever streamed
+				// before belonged to that tool turn, not the answer.
+				buf.Reset()
+				afterTools = false
+			}
 			buf.WriteString(p.Text)
 		case ReflectedEvent:
 			// A reflection round produced a canonical revised answer — it
@@ -859,12 +928,13 @@ func latestUserMessage(msgs []history.Message) string {
 	return ""
 }
 
-// estimateTokens returns a rough token count using the 4-chars/token heuristic.
+// estimateTokens returns a rough token count using the 4-chars/token heuristic,
+// plus a flat cost per image part (see estimatePartTokens).
 // Accurate within ~20% for English text; sufficient for MaxTokenBudget enforcement.
 func estimateTokens(msgs []history.Message) int {
 	var total int
 	for _, m := range msgs {
-		total += len(m.Content) / 4
+		total += len(m.Content)/4 + estimatePartTokens(m.Parts)
 		for _, tc := range m.ToolCalls {
 			total += len(tc.Arguments) / 4
 		}
@@ -874,12 +944,22 @@ func estimateTokens(msgs []history.Message) int {
 
 // saveSession persists history using the caller's ctx with cancellation
 // stripped — values (trace IDs, user IDs) propagate to value-aware session
-// backends but a cancelled request ctx will not abort persistence.
-func (al *AgentLoop) saveSession(ctx context.Context, sessionKey string, msgs []history.Message) {
-	saveCtx := context.WithoutCancel(ctx)
-	if err := al.Sessions.SaveHistory(saveCtx, sessionKey, msgs); err != nil {
-		log.Printf("[gopheragent] session save error for %q: %v", sessionKey, err)
+// backends but a cancelled request ctx will not abort persistence. A failure
+// comes back wrapping ErrSaveHistory; every caller ends the run on it.
+func (al *AgentLoop) saveSession(ctx context.Context, sessionKey string, msgs []history.Message) error {
+	if err := al.Sessions.SaveHistory(context.WithoutCancel(ctx), sessionKey, msgs); err != nil {
+		return fmt.Errorf("%w %q: %w", ErrSaveHistory, sessionKey, err)
 	}
+	return nil
+}
+
+// withSaveErr joins a failed save into the error a run is already ending
+// with, so the terminal event reports both causes.
+func withSaveErr(err, saveErr error) error {
+	if saveErr == nil {
+		return err
+	}
+	return errors.Join(err, saveErr)
 }
 
 // runLogicLoop holds the actual execution context separated from the stream proxy.
@@ -889,7 +969,24 @@ func (al *AgentLoop) saveSession(ctx context.Context, sessionKey string, msgs []
 // for multimodal input (image bytes, mixed parts).
 func (al *AgentLoop) runLogicLoop(ctx context.Context, sessionKey string, userMsg history.Message, streamChan chan<- StreamEvent) {
 	defer close(streamChan)
+	unlock, ok := al.lockSession(ctx, sessionKey, streamChan)
+	if !ok {
+		return
+	}
+	defer unlock()
+	al.runTurn(ctx, sessionKey, userMsg, streamChan)
+}
+
+// runTurn is runLogicLoop's body; the caller holds sessionKey's run lock
+// and closes streamChan.
+func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg history.Message, streamChan chan<- StreamEvent) {
 	ctx = WithSessionKey(ctx, sessionKey)
+	switch userMsg.Role {
+	case "user", "system", "tool":
+	default:
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("%w: role %q (want user, system or tool)", ErrInvalidInput, userMsg.Role))
+		return
+	}
 
 	for _, hook := range al.BeforeHooks {
 		if hook == nil {
@@ -899,25 +996,24 @@ func (al *AgentLoop) runLogicLoop(ctx context.Context, sessionKey string, userMs
 		// existing string-based contract is preserved. Parts are visible
 		// in session history once SetHistory writes the message below.
 		if err := hook(ctx, sessionKey, userMsg.Content); err != nil {
-			al.emit(ctx, sessionKey, streamChan, errEvent(&HookRejectedError{Cause: err}))
+			al.emitTerminal(ctx, sessionKey, streamChan, &HookRejectedError{Cause: err})
 			return
 		}
 	}
 
 	// Per-Run cost accumulator: stashed on ctx so callLLM can bump it
-	// from any iteration without threading new params. The deferred
-	// emitCost fires on every terminal exit (final answer, MaxIters,
-	// MaxToolCallsPerSession, fatal LLM error) instead of only on the
-	// final-answer success path. Installed unconditionally so a
-	// provider that prices its own calls is recorded without a table.
+	// from any iteration without threading new params. emitTerminal
+	// reports it before every terminal event; the deferred emitCost is a
+	// catch-all that only fires if no terminal path did. Installed
+	// unconditionally so a provider that prices its own calls is recorded
+	// without a table.
 	var emitCost func()
 	ctx, emitCost = al.installRunCostAccumulator(ctx, sessionKey, streamChan)
 	defer emitCost()
 
-	// Per-Run degradation accumulator. The final-answer path drains it
-	// before DoneEvent; this deferred sweep catches Runs that degraded and
-	// then ended on a cap or fatal error, where the unreliable state most
-	// needs reporting. drain() makes the two mutually exclusive.
+	// Per-Run degradation accumulator. emitTerminal drains it before
+	// every terminal event; this deferred sweep is a catch-all, and
+	// drain() makes the two mutually exclusive.
 	var sweepDegraded func()
 	ctx, sweepDegraded = al.installDegradationAccumulator(ctx, sessionKey, streamChan)
 	defer sweepDegraded()
@@ -946,7 +1042,7 @@ func (al *AgentLoop) runLogicLoop(ctx context.Context, sessionKey string, userMs
 
 	existing, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: load history: %w", err)))
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: load history: %w", err))
 		return
 	}
 	if isFreshSessionHistory(existing) {
@@ -955,8 +1051,8 @@ func (al *AgentLoop) runLogicLoop(ctx context.Context, sessionKey string, userMs
 	existing = al.compactHistory(ctx, sessionKey, streamChan, existing)
 	msgs := append(existing, userMsg)
 	msgs = patchDanglingToolCalls(msgs)
-	if err := al.Sessions.SaveHistory(ctx, sessionKey, msgs); err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: save history: %w", err)))
+	if err := al.saveSession(ctx, sessionKey, msgs); err != nil {
+		al.emitTerminal(ctx, sessionKey, streamChan, err)
 		return
 	}
 
@@ -1079,23 +1175,48 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 	loopTracker := loopDetectorFromHistory(msgs)
 	totalToolCalls := 0
 	for iteration := 0; iteration < al.MaxIters; iteration++ {
-		scheduled, done := al.runIteration(ctx, sessionKey, streamChan, &msgs, iteration, loopTracker)
+		scheduled, done := al.runIteration(ctx, sessionKey, streamChan, &msgs, iteration, loopTracker, al.toolCallBudgetFor(totalToolCalls))
 		if done {
 			return
 		}
 		totalToolCalls += scheduled
-		if al.MaxToolCallsPerSession > 0 && totalToolCalls >= al.MaxToolCallsPerSession {
-			al.saveSession(ctx, sessionKey, msgs)
-			al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxToolCallsPerSession, al.MaxToolCallsPerSession, totalToolCalls))
-			al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("%w: %d/%d", ErrMaxToolCallsPerSession, totalToolCalls, al.MaxToolCallsPerSession)))
+		if al.MaxToolCallsPerRun > 0 && totalToolCalls >= al.MaxToolCallsPerRun {
+			al.closeAtToolCap(ctx, sessionKey, streamChan, &msgs, iteration+1, loopTracker, totalToolCalls)
 			return
 		}
 	}
 
-	al.saveSession(ctx, sessionKey, msgs)
+	saveErr := al.saveSession(ctx, sessionKey, msgs)
 	al.emit(ctx, sessionKey, streamChan, Event(MaxItersReachedEvent{Limit: al.MaxIters}))
 	al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxIters, al.MaxIters, al.MaxIters))
-	al.emit(ctx, sessionKey, streamChan, errEvent(ErrMaxIterations))
+	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(ErrMaxIterations, saveErr))
+}
+
+// closeAtToolCap ends a run whose MaxToolCallsPerRun is spent, after the
+// LimitExhaustedEvent that says why. While an iteration is left it makes
+// one closing call with tool calls forbidden (WithNoToolCalls; the tools
+// stay declared so the request prefix and its cache hold) and a transient
+// note to answer from the results, so the run ends with an answer rather
+// than an error over work that succeeded. A closing reply that is empty or
+// still calls tools stores nothing and ends with ErrMaxToolCallsPerRun, as
+// does a cap spent on the last iteration.
+func (al *AgentLoop) closeAtToolCap(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector, used int) {
+	al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxToolCallsPerRun, al.MaxToolCallsPerRun, used))
+	if iteration < al.MaxIters {
+		al.runIteration(ctx, sessionKey, streamChan, msgs, iteration, tracker, toolCallBudget{runCap: al.MaxToolCallsPerRun, closing: true})
+		return
+	}
+	saveErr := al.saveSession(ctx, sessionKey, *msgs)
+	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(toolCapErr(used, al.MaxToolCallsPerRun), saveErr))
+}
+
+// endWithoutClosingAnswer ends a run whose closing call (see closeAtToolCap)
+// gave no usable answer: the reply is not stored, and the run ends on
+// ErrMaxToolCallsPerRun. Returns the error it emitted.
+func (al *AgentLoop) endWithoutClosingAnswer(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs []history.Message, runCap int) error {
+	err := withSaveErr(toolCapErr(runCap, runCap), al.saveSession(ctx, sessionKey, msgs))
+	al.emitTerminal(ctx, sessionKey, streamChan, err)
+	return err
 }
 
 // limitExhaustedEvent constructs a typed LimitExhaustedEvent stream frame.

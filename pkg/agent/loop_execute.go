@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -20,12 +21,6 @@ func newToolCallID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// executeToolWaves runs the scheduled tool calls in dependency waves
-// using a fresh waveState. Substitution of <output_of:...> references
-// happens just-in-time at the start of each wave; failed substitutions
-// short-circuit with a synthesized tool-error result. A fatal error
-// recorded by any goroutine (e.g. anti-loop detector) breaks out of
-// the wave loop.
 // defaultMaxParallelToolCalls bounds concurrent tool execution within one
 // dependency wave. Wide fan-outs are the pathological case this exists for:
 // a model asking for 40 calls at once would otherwise open 40 sockets or
@@ -44,6 +39,12 @@ func (al *AgentLoop) toolCallSemaphore(waveSize int) chan struct{} {
 	return make(chan struct{}, n)
 }
 
+// executeToolWaves runs the scheduled tool calls in dependency waves.
+// Substitution of <output_of:...> references happens just-in-time at the
+// start of each wave; failed substitutions short-circuit with a synthesized
+// tool-error result. After each wave the anti-loop detector checks its calls
+// in call order (detectLoops); a kill ends the wave loop.
+//
 // ws may arrive seeded with results from an earlier run (see Resume); calls
 // that already have a result are skipped, and scheduling still sees the
 // whole turn so references to those results keep their order. A wave that
@@ -58,7 +59,7 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 		waves = [][]PendingToolCall{scheduled}
 	}
 
-	for _, wave := range waves {
+	for i, wave := range waves {
 		wave = ws.unfinished(wave)
 		substitutedWave := substituteWaveArgs(ws, wave, func(toolName string, subErr error) {
 			al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
@@ -82,11 +83,34 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 		}
 		wg.Wait()
 		ws.copyDuplicateResults(dups)
+		al.detectLoops(ctx, st, ws, wave)
 
 		if ws.fatalErr != nil || len(ws.pending) > 0 {
 			break
 		}
+		if i < len(waves)-1 && !al.checkpointWave(ctx, st, ws) {
+			break
+		}
 	}
+}
+
+// checkpointWave saves the turn with the results recorded so far before the
+// next wave runs, so a crash in a later wave does not lose work that already
+// happened. The last wave is not checkpointed: recordToolTurn saves the whole
+// turn right after. A failed checkpoint ends the turn (reported false, with
+// ws.fatalErr set) like any failed save: the next wave's side effects would
+// have nothing on record. Saves per wave rather than per call because File
+// and MySQL backends rewrite the whole session.
+func (al *AgentLoop) checkpointWave(ctx context.Context, st *iterationState, ws *waveState) bool {
+	if ws.base == nil {
+		return true
+	}
+	msgs := appendToolResultsInOrder(slices.Clip(ws.base), ws.calls, ws.toolMsgs)
+	if err := al.saveSession(ctx, st.sessionKey, msgs); err != nil {
+		ws.fatalErr = err
+		return false
+	}
+	return true
 }
 
 // gatedDuplicate is a confirmation-gated call that repeats an earlier call
@@ -175,84 +199,9 @@ func (al *AgentLoop) permissionFor(ctx context.Context, st *iterationState, tCal
 // targets, same emit ordering. Refactor cardinal rule: do not change
 // behavior here.
 func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws *waveState, tCall PendingToolCall) {
-	ws.fatalMu.Lock()
-	hasFatal := ws.fatalErr != nil
-	ws.fatalMu.Unlock()
-	if hasFatal {
-		return
-	}
-
-	// Plan-mode gate runs before the tool-registry lookup so
-	// exit_plan_mode can be a loop-level sentinel even when the caller
-	// did not register a concrete tool for it.
-	if al.runPlanModeGate(ctx, st.sessionKey, st.streamChan, ws, tCall) {
-		return
-	}
-
-	tool, ok := al.Tools.Get(tCall.Name)
+	tool, desc, ok := al.gateToolCall(ctx, st, ws, tCall)
 	if !ok {
-		toolErr := &ToolNotFoundError{ToolName: tCall.Name}
-		al.emit(ctx, st.sessionKey, st.streamChan, errEvent(toolErr))
-		ws.recordToolMsg(tCall.ID, history.Message{
-			Role:       "tool",
-			Content:    toolErr.Error(),
-			ToolCallID: tCall.ID,
-			IsError:    true,
-		}, false)
 		return
-	}
-	desc := tool.Descriptor()
-
-	// Consult the permission policy before HITL. Allow bypasses
-	// RequiresConfirmation; Deny short-circuits even for tools that
-	// would otherwise run without a prompt; Prompt falls through to the
-	// existing HITL flow.
-	permDecision := al.permissionFor(ctx, st, tCall)
-	if permDecision == PermissionAllow && desc.RequiresConfirmation {
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Permission policy auto-approved %s (bypassing HITL).", tCall.Name)}))
-	}
-	if permDecision == PermissionDeny {
-		deniedErr := &PermissionDeniedError{ToolName: tCall.Name}
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Permission policy denied %s — skipping execution.", tCall.Name)}))
-		ws.recordToolMsg(tCall.ID, history.Message{
-			Role:       "tool",
-			Content:    fmt.Sprintf("%v. This is a permission gate, not a tool failure — the policy denied the call deterministically; do not retry. Tell the user the requested action requires a permission they have not granted, and ask whether they have an alternative approach.", deniedErr),
-			ToolCallID: tCall.ID,
-			IsError:    true,
-		}, false)
-		return
-	}
-
-	// PermissionConfirm escalates a tool that would otherwise run ungated;
-	// RequiresConfirmation covers tools that always prompt. Allow bypasses
-	// both.
-	if (desc.RequiresConfirmation || permDecision == PermissionConfirm) && permDecision != PermissionAllow {
-		outcome := al.resolveApproval(ctx, st, ws, tCall)
-		if outcome == hitlDeferred {
-			return
-		}
-		if outcome != hitlApproved {
-			var msg string
-			switch outcome {
-			case hitlUnconfigured:
-				gateErr := &ConfirmationGateUnconfiguredError{ToolName: tCall.Name}
-				msg = fmt.Sprintf("%v. This is a host-side configuration bug, not a user denial — do not tell the user they refused. Tell them the tool needs operator approval that has not been wired up, and ask whether you should proceed with an alternative the tool gate does not cover.", gateErr)
-			case hitlTimedOut:
-				timeoutErr := &HITLTimedOutError{ToolName: tCall.Name, Timeout: al.ConfirmHITLTimeout}
-				msg = fmt.Sprintf("%v. The user did NOT refuse — the approval prompt expired before they could respond. Do not paraphrase this as a denial or seek a workaround. Tell the user the approval window closed and ask them to repeat the request when they are ready to confirm.", timeoutErr)
-			default:
-				deniedErr := &HITLDeniedError{ToolName: tCall.Name}
-				msg = fmt.Sprintf("%v. This is a permission gate, not a tool failure. If the user's task genuinely needs this tool, ask them explicitly to grant permission rather than silently using a workaround.", deniedErr)
-			}
-			ws.recordToolMsg(tCall.ID, history.Message{
-				Role:       "tool",
-				Content:    msg,
-				ToolCallID: tCall.ID,
-				IsError:    true,
-			}, false)
-			return
-		}
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: "Human APPROVED tool execution."}))
 	}
 
 	var cacheKey string
@@ -285,79 +234,22 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 		}
 	}
 
-	toolCtx := tools.WithProgressFunc(ctx, func(msg string) {
-		ev := Event(ToolProgressEvent{
-			Name:       tCall.Name,
-			ToolCallID: callID,
-			Message:    msg,
-		})
-		select {
-		case st.streamChan <- ev:
-			for _, h := range al.EventHandlers {
-				safeCallHandler(h, ctx, st.sessionKey, ev)
-			}
-		default:
-		}
-	})
-	toolCtx = WithDynamicContextFunc(toolCtx, al.DynamicContext)
-	toolCtx = WithConfirmHITL(toolCtx, al.ConfirmHITL)
-	toolCtx = WithConfirmHITLTimeout(toolCtx, al.ConfirmHITLTimeout)
-	toolCtx = tools.WithToolCallID(toolCtx, callID)
-	toolCtx = WithSubAgentEmitter(toolCtx, func(ev StreamEvent) {
-		select {
-		case st.streamChan <- ev:
-			for _, h := range al.EventHandlers {
-				safeCallHandler(h, ctx, st.sessionKey, ev)
-			}
-		default:
-		}
-	})
-	// If the drainer speculatively started this call mid-stream, block
-	// on its result rather than re-executing. The speculation is always
-	// for the exact argsJSON we have now because shouldSpeculate refuses
-	// to speculate anything that could later be rewritten.
-	var toolResult string
-	var structured any
-	var execErr error
-	var degraded *tools.Degradation
-	if speculated {
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Reusing speculative result for %s.", tCall.Name)}))
-		toolResult, structured, degraded, execErr = awaitSpeculative(toolCtx, sm)
-	} else {
-		res, err := tool.Execute(toolCtx, tCall.ArgsJSON)
-		toolResult, structured, degraded, execErr = res.Text, res.Structured, res.Degraded, err
-	}
-	if al.OnToolResult != nil {
-		rewritten, hookErr := al.OnToolResult(toolCtx, callID, tCall.Name, tCall.ArgsJSON, toolResult, structured, execErr)
-		// Hook semantics:
-		//   success in → (rewritten, nil): result rewritten
-		//   success in → (_, hookErr):     conversion to tool error
-		//   error in   → (_, nil):         hook recovered the call (rewritten becomes result)
-		//   error in   → (_, hookErr):     hook replaced the original error
-		if hookErr != nil {
-			execErr = hookErr
-		} else {
-			toolResult = rewritten
-			execErr = nil
-		}
-	}
-	toolResult = applyDegradation(ctx, tCall.Name, toolResult, degraded, execErr)
-
-	content := toolResult
-	isToolErr := execErr != nil
+	out := al.runToolBody(ctx, st, tool, tCall, callID, sm)
+	content := out.text
+	isToolErr := out.err != nil
 	if isToolErr {
 		content = al.formatToolError(ToolErrorContext{
 			ToolName:  tCall.Name,
 			ArgsJSON:  tCall.ArgsJSON,
 			Iteration: st.iteration,
-			Cause:     execErr,
+			Cause:     out.err,
 		})
 	}
 
 	isInlineResult := false
 	if !isToolErr && desc.Inline {
 		isInlineResult = true
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ContentEvent{Text: "\n\n" + content + "\n\n"}))
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ContentEvent{Text: "\n\n" + content + "\n\n", Inline: true}))
 	}
 
 	// Never cache a degraded result. Its text carries a partial-success
@@ -365,19 +257,8 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 	// short-circuits before recordDegradation — so replaying it would
 	// tell a later turn's model that work already exists while the host
 	// sees a clean turn with no DegradedEvent.
-	if cacheOK && !isToolErr && degraded == nil {
+	if cacheOK && !isToolErr && out.degraded == nil {
 		al.Cache.Put(cacheKey, content)
-	}
-
-	st.tracker.AddCall(tCall.Name, tCall.ArgsJSON, content)
-	warnMessage, loopErr := st.tracker.Detect()
-	if loopErr != nil {
-		ws.setFatal(loopErr)
-		return
-	}
-	if warnMessage != "" {
-		content += "\n\n" + warnMessage
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: "System inserted an anti-loop warning into context window."}))
 	}
 
 	ws.recordToolMsg(tCall.ID, history.Message{
@@ -388,4 +269,177 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 		IsError:        isToolErr,
 		IsInlineResult: isInlineResult,
 	}, !isToolErr)
+}
+
+// gateToolCall runs every check that may answer a call without executing
+// it: the plan-mode gate, the registry lookup, the permission policy and
+// HITL approval. It reports ok=false when the call was answered (a refusal
+// result is recorded) or deferred; otherwise it returns the tool to run.
+func (al *AgentLoop) gateToolCall(ctx context.Context, st *iterationState, ws *waveState, tCall PendingToolCall) (tools.Tool, tools.ToolDescriptor, bool) {
+	// Plan-mode gate runs before the tool-registry lookup so
+	// exit_plan_mode can be a loop-level sentinel even when the caller
+	// did not register a concrete tool for it.
+	if al.runPlanModeGate(ctx, st.sessionKey, st.streamChan, ws, tCall) {
+		return nil, tools.ToolDescriptor{}, false
+	}
+
+	tool, ok := al.Tools.Get(tCall.Name)
+	if !ok {
+		// Observational, not terminal: the model reads the tool error and
+		// the run carries on, so ErrorEvent (which ends a run) is wrong here.
+		toolErr := &ToolNotFoundError{ToolName: tCall.Name}
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Model called unknown tool %q — answering with a tool error.", tCall.Name)}))
+		ws.recordToolRefusal(tCall.ID, toolErr.Error())
+		return nil, tools.ToolDescriptor{}, false
+	}
+	desc := tool.Descriptor()
+
+	// Consult the permission policy before HITL. Allow bypasses
+	// RequiresConfirmation; Deny short-circuits even for tools that
+	// would otherwise run without a prompt; Prompt falls through to the
+	// existing HITL flow.
+	permDecision := al.permissionFor(ctx, st, tCall)
+	if permDecision == PermissionAllow && desc.RequiresConfirmation {
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Permission policy auto-approved %s (bypassing HITL).", tCall.Name)}))
+	}
+	if permDecision == PermissionDeny {
+		deniedErr := &PermissionDeniedError{ToolName: tCall.Name}
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Permission policy denied %s — skipping execution.", tCall.Name)}))
+		ws.recordToolRefusal(tCall.ID, fmt.Sprintf("%v. This is a permission gate, not a tool failure — the policy denied the call deterministically; do not retry. Tell the user the requested action requires a permission they have not granted, and ask whether they have an alternative approach.", deniedErr))
+		return nil, tools.ToolDescriptor{}, false
+	}
+
+	// PermissionConfirm escalates a tool that would otherwise run ungated;
+	// RequiresConfirmation covers tools that always prompt. Allow bypasses
+	// both.
+	if (desc.RequiresConfirmation || permDecision == PermissionConfirm) && permDecision != PermissionAllow {
+		outcome := al.resolveApproval(ctx, st, ws, tCall)
+		if outcome == hitlDeferred {
+			return nil, tools.ToolDescriptor{}, false
+		}
+		if outcome != hitlApproved {
+			ws.recordToolRefusal(tCall.ID, al.hitlRefusal(outcome, tCall.Name))
+			return nil, tools.ToolDescriptor{}, false
+		}
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: "Human APPROVED tool execution."}))
+	}
+	return tool, desc, true
+}
+
+// hitlRefusal is the tool result the model reads when HITL approval did
+// not come through, worded per cause so it does not report a timeout or a
+// missing handler as a user refusal.
+func (al *AgentLoop) hitlRefusal(outcome hitlOutcome, toolName string) string {
+	switch outcome {
+	case hitlUnconfigured:
+		gateErr := &ConfirmationGateUnconfiguredError{ToolName: toolName}
+		return fmt.Sprintf("%v. This is a host-side configuration bug, not a user denial — do not tell the user they refused. Tell them the tool needs operator approval that has not been wired up, and ask whether you should proceed with an alternative the tool gate does not cover.", gateErr)
+	case hitlTimedOut:
+		timeoutErr := &HITLTimedOutError{ToolName: toolName, Timeout: al.ConfirmHITLTimeout}
+		return fmt.Sprintf("%v. The user did NOT refuse — the approval prompt expired before they could respond. Do not paraphrase this as a denial or seek a workaround. Tell the user the approval window closed and ask them to repeat the request when they are ready to confirm.", timeoutErr)
+	default:
+		deniedErr := &HITLDeniedError{ToolName: toolName}
+		return fmt.Sprintf("%v. This is a permission gate, not a tool failure. If the user's task genuinely needs this tool, ask them explicitly to grant permission rather than silently using a workaround.", deniedErr)
+	}
+}
+
+// toolOutcome is one call's result after the OnToolResult hook.
+type toolOutcome struct {
+	text       string
+	structured any
+	degraded   *tools.Degradation
+	err        error
+}
+
+// runToolBody obtains the call's result, awaiting the speculation sm when
+// the drainer already started it, then applies OnToolResult and the
+// degradation note.
+func (al *AgentLoop) runToolBody(ctx context.Context, st *iterationState, tool tools.Tool, tCall PendingToolCall, callID string, sm *speculativeExec) toolOutcome {
+	toolCtx := al.toolCallContext(ctx, st, tCall.Name, callID)
+	var out toolOutcome
+	// If the drainer speculatively started this call mid-stream, block
+	// on its result rather than re-executing. The speculation is always
+	// for the exact argsJSON we have now because shouldSpeculate refuses
+	// to speculate anything that could later be rewritten.
+	if sm != nil {
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Reusing speculative result for %s.", tCall.Name)}))
+		// Take ownership: this path files the degradation (below), so the
+		// iteration's discardSpeculations must not report it again.
+		st.takeSpeculation(tCall.ID)
+		out.text, out.structured, out.degraded, out.err = awaitSpeculative(toolCtx, sm)
+	} else {
+		res, err := executeTool(toolCtx, tool, tCall.Name, tCall.ArgsJSON)
+		out.text, out.structured, out.degraded, out.err = res.Text, res.Structured, res.Degraded, err
+	}
+	if al.OnToolResult != nil {
+		rewritten, hookErr := al.OnToolResult(toolCtx, callID, tCall.Name, tCall.ArgsJSON, out.text, out.structured, out.err)
+		// Hook semantics:
+		//   success in → (rewritten, nil): result rewritten
+		//   success in → (_, hookErr):     conversion to tool error
+		//   error in   → (_, nil):         hook recovered the call (rewritten becomes result)
+		//   error in   → (_, hookErr):     hook replaced the original error
+		if hookErr != nil {
+			out.err = hookErr
+		} else {
+			out.text, out.err = rewritten, nil
+		}
+	}
+	out.text = applyDegradation(ctx, tCall.Name, out.text, out.degraded, out.err)
+	return out
+}
+
+// toolCallContext carries what a running tool may use: progress and
+// sub-agent event forwarding (non-blocking, a slow reader drops them),
+// dynamic context, HITL and the call's correlation ID.
+func (al *AgentLoop) toolCallContext(ctx context.Context, st *iterationState, toolName, callID string) context.Context {
+	forward := func(ev StreamEvent) {
+		select {
+		case st.streamChan <- ev:
+			for _, h := range al.EventHandlers {
+				safeCallHandler(h, ctx, st.sessionKey, ev)
+			}
+		default:
+		}
+	}
+	toolCtx := tools.WithProgressFunc(ctx, func(msg string) {
+		forward(Event(ToolProgressEvent{Name: toolName, ToolCallID: callID, Message: msg}))
+	})
+	toolCtx = WithDynamicContextFunc(toolCtx, al.DynamicContext)
+	toolCtx = WithConfirmHITL(toolCtx, al.ConfirmHITL)
+	toolCtx = WithConfirmHITLTimeout(toolCtx, al.ConfirmHITLTimeout)
+	toolCtx = tools.WithToolCallID(toolCtx, callID)
+	return WithSubAgentEmitter(toolCtx, forward)
+}
+
+// recordToolRefusal answers a call that was not executed with an error
+// result the model reads.
+func (ws *waveState) recordToolRefusal(id, content string) {
+	ws.recordToolMsg(id, history.Message{Role: "tool", Content: content, ToolCallID: id, IsError: true}, false)
+}
+
+// detectLoops feeds the wave's calls to the anti-loop detector in call order,
+// once every call has returned, so the outcome never depends on goroutine
+// scheduling. wave carries the model's own (unsubstituted) arguments, which
+// is what loopDetectorFromHistory hashes too. Only results with a
+// CorrelationID count: the calls that ran or hit the cache, never refusals.
+// A warning is appended to the stored result; a kill keeps the tripping
+// call's real result (it ran) and records the fatal error, which ends the
+// wave loop. Runs on the loop goroutine after wg.Wait, so ws needs no lock.
+func (al *AgentLoop) detectLoops(ctx context.Context, st *iterationState, ws *waveState, wave []PendingToolCall) {
+	for _, tc := range wave {
+		msg, ok := ws.toolMsgs[tc.ID]
+		if !ok || msg.CorrelationID == "" {
+			continue
+		}
+		warn, err := st.tracker.AddAndDetect(tc.Name, tc.ArgsJSON, msg.Content)
+		if err != nil {
+			ws.fatalErr = fmt.Errorf("%w: %w", ErrLoopDetected, err)
+			return
+		}
+		if warn != "" {
+			msg.Content += "\n\n" + warn
+			ws.toolMsgs[tc.ID] = msg
+			al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: "System inserted an anti-loop warning into context window."}))
+		}
+	}
 }

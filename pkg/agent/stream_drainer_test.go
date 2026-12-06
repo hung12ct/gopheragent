@@ -36,6 +36,14 @@ func TestStreamDrainer_AccumulatesContent(t *testing.T) {
 	}
 }
 
+func TestStreamDrainer_AnnouncedToolCallClosesRetryGate(t *testing.T) {
+	d, _, _ := drainerHarness(t)
+	d.handleEvent(Event(ToolCallReadyEvent{ID: "c1", Name: "x", ArgsJSON: `{}`}))
+	if !d.contentEmitted() {
+		t.Fatal("an announced tool call is streamed output; a retry would re-announce it")
+	}
+}
+
 func TestStreamDrainer_ForwardsAllEvents(t *testing.T) {
 	d, _, out := drainerHarness(t)
 	events := []StreamEvent{

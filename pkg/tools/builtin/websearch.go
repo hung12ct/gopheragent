@@ -40,7 +40,8 @@ func RegisterWebSearch(reg tools.Registerer, apiKey string) error {
 	return tools.RegisterFunc(reg, webSearchName, webSearchDescription,
 		func(ctx context.Context, args webSearchArgs) (tools.Result, error) {
 			return executeWebSearch(ctx, client, apiKey, args)
-		})
+		},
+		tools.FuncToolOpts{ReadOnly: true})
 }
 
 // executeWebSearch is the typed-arg body extracted so the

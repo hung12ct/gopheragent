@@ -120,14 +120,74 @@ func TestAnthropic_RejectsPartsOnNonUserRole(t *testing.T) {
 	}
 	for _, role := range []string{"system", "assistant", "tool"} {
 		t.Run(role, func(t *testing.T) {
-			memory := []history.Message{{
+			msg := history.Message{
 				Role:  role,
 				Parts: []history.MediaPart{history.NewImagePartURL("image/png", "https://x/a")},
-			}}
+			}
+			memory := []history.Message{msg}
+			if role == "tool" {
+				// A tool message must answer an open call, or the pairing
+				// repair turns it into user text before the role check.
+				msg.ToolCallID = "c1"
+				memory = []history.Message{
+					{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "c1", Name: "t", Arguments: "{}"}}},
+					msg,
+				}
+			}
 			_, err := p.GenerateStream(context.Background(), memory, nil, make(chan agent.StreamEvent, 1))
 			if !errors.Is(err, agent.ErrUnrenderablePart) {
 				t.Fatalf("GenerateStream error = %v, want ErrUnrenderablePart", err)
 			}
 		})
+	}
+}
+
+func TestAnthropic_EmptyMIMEIsSniffed(t *testing.T) {
+	jpeg := []byte("\xff\xd8\xff\xe0\x00\x10JFIF")
+	blocks, err := blocksFromMediaParts("", []history.MediaPart{history.NewImagePartBytes("", jpeg)})
+	if err != nil {
+		t.Fatalf("blocksFromMediaParts: %v", err)
+	}
+	if got := string(blocks[0].OfImage.Source.OfBase64.MediaType); got != "image/jpeg" {
+		t.Fatalf("expected sniffed image/jpeg, got %q", got)
+	}
+}
+
+func TestAnthropic_DataURIBecomesBase64Source(t *testing.T) {
+	jpeg := []byte("\xff\xd8\xff\xe0\x00\x10JFIF")
+	payload := base64.StdEncoding.EncodeToString(jpeg)
+	tests := []struct{ name, mime, url, want string }{
+		{"mime from uri", "", "data:image/png;base64," + payload, "image/png"},
+		{"mime from part", "image/gif", "data:;base64," + payload, "image/gif"},
+		{"mime sniffed", "", "data:;base64," + payload, "image/jpeg"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			blocks, err := blocksFromMediaParts("", []history.MediaPart{history.NewImagePartURL(tt.mime, tt.url)})
+			if err != nil {
+				t.Fatalf("blocksFromMediaParts: %v", err)
+			}
+			src := blocks[0].OfImage.Source.OfBase64
+			if src == nil {
+				t.Fatalf("want a base64 source, got %+v", blocks[0].OfImage.Source)
+			}
+			if string(src.MediaType) != tt.want || src.Data != payload {
+				t.Fatalf("got (%q, %q), want (%q, payload unchanged)", src.MediaType, src.Data, tt.want)
+			}
+		})
+	}
+}
+
+func TestAnthropic_NonBase64DataURIIsUnrenderable(t *testing.T) {
+	_, err := blocksFromMediaParts("", []history.MediaPart{history.NewImagePartURL("image/svg+xml", "data:image/svg+xml,<svg/>")})
+	if !errors.Is(err, agent.ErrUnrenderablePart) {
+		t.Fatalf("want ErrUnrenderablePart, got %v", err)
+	}
+}
+
+func TestSniffBase64Image_LongPayload(t *testing.T) {
+	data := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 4096)...)
+	if got := sniffBase64Image(base64.StdEncoding.EncodeToString(data)); got != "image/png" {
+		t.Fatalf("got %q", got)
 	}
 }

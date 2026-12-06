@@ -97,3 +97,15 @@ func TestOpenAI_RejectsPartsOnNonUserRole(t *testing.T) {
 		t.Fatalf("GenerateStream error = %v, want ErrUnrenderablePart", err)
 	}
 }
+
+func TestOpenAI_EmptyMIMEIsSniffed(t *testing.T) {
+	jpeg := []byte("\xff\xd8\xff\xe0\x00\x10JFIF")
+	parts, err := partsFromMediaParts("", []history.MediaPart{history.NewImagePartBytes("", jpeg)})
+	if err != nil {
+		t.Fatalf("partsFromMediaParts: %v", err)
+	}
+	want := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpeg)
+	if parts[0].ImageURL.URL != want {
+		t.Fatalf("expected sniffed jpeg data URI, got %q", parts[0].ImageURL.URL)
+	}
+}

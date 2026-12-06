@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -93,87 +94,9 @@ func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 
 // GenerateStream maps GopherAgent history to Gemini API format and triggers streaming generation.
 func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message, availableTools *tools.Registry, streamChan chan<- agent.StreamEvent) (agent.LLMResult, error) {
-	var contents []*genai.Content
-	var systemInstruction *genai.Content
-	var callNames map[string]string // call ID -> tool name, for FunctionResponse.Name
-
-	for _, m := range memory {
-		// Only user messages render media. Parts on any other role are
-		// rejected rather than dropped: the branches below read Content
-		// alone, so passing them through would answer from media the model
-		// never received.
-		if len(m.Parts) > 0 && m.Role != "user" {
-			return agent.LLMResult{}, fmt.Errorf("gemini: %w: %s message carries %d media parts, which this API accepts only on user messages",
-				agent.ErrUnrenderablePart, m.Role, len(m.Parts))
-		}
-		// Gemini takes a single system instruction, so every system
-		// message joins it as its own part, in order. Keeping only the
-		// last one would let a trailing hint replace the system prompt.
-		if m.Role == "system" {
-			if systemInstruction == nil {
-				systemInstruction = &genai.Content{}
-			}
-			systemInstruction.Parts = append(systemInstruction.Parts, &genai.Part{Text: m.Content})
-			continue
-		}
-
-		var role string
-		var parts []*genai.Part
-
-		switch m.Role {
-		case "user":
-			role = "user"
-			if len(m.Parts) > 0 {
-				rendered, err := partsFromMediaParts(m.Content, m.Parts)
-				if err != nil {
-					return agent.LLMResult{}, err
-				}
-				parts = append(parts, rendered...)
-			} else {
-				parts = append(parts, &genai.Part{Text: m.Content})
-			}
-		case "assistant":
-			role = "model"
-			if m.Content != "" {
-				parts = append(parts, &genai.Part{Text: m.Content})
-			}
-			for i, tc := range m.ToolCalls {
-				if callNames == nil {
-					callNames = make(map[string]string, len(m.ToolCalls))
-				}
-				callNames[tc.ID] = tc.Name
-				var argsMap map[string]any
-				if tc.Arguments != "" {
-					_ = json.Unmarshal([]byte(tc.Arguments), &argsMap)
-				}
-				parts = append(parts, &genai.Part{
-					FunctionCall: &genai.FunctionCall{
-						Name: tc.Name,
-						Args: argsMap,
-					},
-					ThoughtSignature: thoughtSignatureFor(tc, i),
-				})
-			}
-		case "tool":
-			role = "user" // Tool responses are sent as 'user' role with FunctionResponse part
-			var resultObj map[string]any
-			// Try parsing as JSON so the tool response is structured, fallback to wrapped text
-			if err := json.Unmarshal([]byte(m.Content), &resultObj); err != nil {
-				resultObj = map[string]any{"result": m.Content}
-			}
-			parts = append(parts, &genai.Part{
-				FunctionResponse: &genai.FunctionResponse{
-					Name:     functionResponseName(callNames, m.ToolCallID),
-					Response: resultObj,
-				},
-			})
-		}
-		if role != "" && len(parts) > 0 {
-			contents = append(contents, &genai.Content{
-				Role:  role,
-				Parts: parts,
-			})
-		}
+	contents, systemInstruction, err := buildContents(memory)
+	if err != nil {
+		return agent.LLMResult{}, err
 	}
 
 	config := &genai.GenerateContentConfig{
@@ -194,6 +117,10 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 				FunctionDeclarations: funcDecls,
 			})
 			config.Tools = geminiTools
+			if agent.NoToolCallsFromContext(ctx) {
+				// Tools stay declared so the cached prefix holds.
+				config.ToolConfig = &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone}}
+			}
 		}
 	}
 
@@ -219,6 +146,8 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 				PromptTokens:     int(resp.UsageMetadata.PromptTokenCount),
 				CompletionTokens: int(resp.UsageMetadata.CandidatesTokenCount),
 				TotalTokens:      int(resp.UsageMetadata.TotalTokenCount),
+				// promptTokenCount already includes the cached part.
+				CacheReadTokens: int(resp.UsageMetadata.CachedContentTokenCount),
 			}
 		}
 		if len(resp.Candidates) == 0 {
@@ -273,6 +202,114 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 // skipThoughtSignature is the placeholder Gemini accepts in place of a real
 // thought signature. It switches off signature validation for that call.
 var skipThoughtSignature = []byte("skip_thought_signature_validator")
+
+// buildContents converts history into Gemini contents and the system
+// instruction.
+//
+// System messages before the conversation starts join the system
+// instruction, each as its own part, in order. A system message after it
+// (a soft-landing nudge, a host's mid-run note) stays in place as user text
+// wrapped in <system> tags: hoisting it would move it before the turns it
+// follows and change the system instruction, the head of the implicit-cache
+// prefix. Consecutive contents of one role are merged, so a round's
+// function responses (and a note that follows them) go out as one user
+// turn, as the API documents for parallel calls.
+func buildContents(memory []history.Message) ([]*genai.Content, *genai.Content, error) {
+	var contents []*genai.Content
+	var systemInstruction *genai.Content
+	var callNames map[string]string // call ID -> tool name, for FunctionResponse.Name
+
+	for _, m := range memory {
+		// Only user messages render media. Parts on any other role are
+		// rejected rather than dropped: the branches below read Content
+		// alone, so passing them through would answer from media the model
+		// never received.
+		if len(m.Parts) > 0 && m.Role != "user" {
+			return nil, nil, fmt.Errorf("gemini: %w: %s message carries %d media parts, which this API accepts only on user messages",
+				agent.ErrUnrenderablePart, m.Role, len(m.Parts))
+		}
+		var role string
+		var parts []*genai.Part
+		switch m.Role {
+		case "system":
+			if strings.TrimSpace(m.Content) == "" {
+				continue // as Anthropic drops it: an empty instruction says nothing
+			}
+			if len(contents) == 0 {
+				if systemInstruction == nil {
+					systemInstruction = &genai.Content{}
+				}
+				systemInstruction.Parts = append(systemInstruction.Parts, &genai.Part{Text: m.Content})
+				continue
+			}
+			role = "user"
+			parts = append(parts, &genai.Part{Text: "<system>\n" + m.Content + "\n</system>"})
+		case "user":
+			role = "user"
+			if len(m.Parts) > 0 {
+				rendered, err := partsFromMediaParts(m.Content, m.Parts)
+				if err != nil {
+					return nil, nil, err
+				}
+				parts = append(parts, rendered...)
+			} else {
+				parts = append(parts, &genai.Part{Text: m.Content})
+			}
+		case "assistant":
+			role = "model"
+			parts = modelParts(m, &callNames)
+		case "tool":
+			role = "user" // Tool responses are sent as 'user' role with FunctionResponse part
+			parts = append(parts, functionResponsePart(m, callNames))
+		}
+		if role == "" || len(parts) == 0 {
+			continue
+		}
+		if n := len(contents); n > 0 && contents[n-1].Role == role {
+			contents[n-1].Parts = append(contents[n-1].Parts, parts...)
+			continue
+		}
+		contents = append(contents, &genai.Content{Role: role, Parts: parts})
+	}
+	return contents, systemInstruction, nil
+}
+
+// modelParts renders an assistant message: its text, then one FunctionCall
+// part per tool call, recording each call's tool name in callNames.
+func modelParts(m history.Message, callNames *map[string]string) []*genai.Part {
+	var parts []*genai.Part
+	if m.Content != "" {
+		parts = append(parts, &genai.Part{Text: m.Content})
+	}
+	for i, tc := range m.ToolCalls {
+		if *callNames == nil {
+			*callNames = make(map[string]string, len(m.ToolCalls))
+		}
+		(*callNames)[tc.ID] = tc.Name
+		var argsMap map[string]any
+		if tc.Arguments != "" {
+			_ = json.Unmarshal([]byte(tc.Arguments), &argsMap)
+		}
+		parts = append(parts, &genai.Part{
+			FunctionCall:     &genai.FunctionCall{Name: tc.Name, Args: argsMap},
+			ThoughtSignature: thoughtSignatureFor(tc, i),
+		})
+	}
+	return parts
+}
+
+// functionResponsePart renders a tool result, structured when its content
+// is a JSON object and wrapped as {"result": text} otherwise.
+func functionResponsePart(m history.Message, callNames map[string]string) *genai.Part {
+	var resultObj map[string]any
+	if err := json.Unmarshal([]byte(m.Content), &resultObj); err != nil {
+		resultObj = map[string]any{"result": m.Content}
+	}
+	return &genai.Part{FunctionResponse: &genai.FunctionResponse{
+		Name:     functionResponseName(callNames, m.ToolCallID),
+		Response: resultObj,
+	}}
+}
 
 // thoughtSignatureFor returns the signature to replay with a function call.
 // Gemini signs the first call of each model turn and rejects the request
@@ -340,7 +377,7 @@ func (p *Provider) applySampling(config *genai.GenerateContentConfig) {
 // gemini-2.5-flash and newer).
 //
 // A non-empty caption is prepended as a text part so prompts travel
-// alongside the media. MIME defaults to image/png when unspecified.
+// alongside the media. An empty MIME is sniffed from Data (image/png for a URL).
 //
 // A part this adapter cannot render fails the whole message with
 // agent.ErrUnrenderablePart rather than being skipped; see that error's doc
@@ -361,7 +398,7 @@ func partsFromMediaParts(caption string, parts []history.MediaPart) ([]*genai.Pa
 		case history.PartImage:
 			mime := p.MIME
 			if mime == "" {
-				mime = "image/png"
+				mime = history.SniffImageMIME(p.Data)
 			}
 			switch {
 			case len(p.Data) > 0:

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -61,6 +62,33 @@ func TestEnforceTokenBudget_UnbudgetedPathEmitsTrace(t *testing.T) {
 	}
 }
 
+// A store trimmed from the front with no system prompt puts the record at
+// stored index 0; the trace must still report that a summary applied.
+func TestEnforceTokenBudget_SummaryAtIndexZeroIsReported(t *testing.T) {
+	al := &AgentLoop{}
+	msgs := []history.Message{
+		compactionRecord("S"),
+		{Role: "user", Content: "fetch"},
+		{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "c1", Name: "t"}}},
+		{Role: "tool", ToolCallID: "c1", Content: strings.Repeat("x", softTrimThreshold+100)},
+		{Role: "assistant", Content: "done"},
+		{Role: "user", Content: "thanks"},
+		{Role: "assistant", Content: "np"},
+	}
+	ch := make(chan StreamEvent, 16)
+	al.enforceTokenBudget(context.Background(), "s", ch, 0, msgs)
+	traces := collectTrace(ch)
+	if len(traces) != 1 || traces[0].SummaryIndex == nil || *traces[0].SummaryIndex != 0 {
+		t.Fatalf("traces = %+v, want SummaryIndex pointing at stored index 0", traces)
+	}
+
+	ch = make(chan StreamEvent, 16)
+	al.enforceTokenBudget(context.Background(), "s", ch, 0, msgs[1:])
+	if traces := collectTrace(ch); len(traces) != 1 || traces[0].SummaryIndex != nil {
+		t.Fatalf("traces = %+v, want no SummaryIndex without a record", traces)
+	}
+}
+
 func TestEnforceTokenBudget_NoChangeEmitsNothing(t *testing.T) {
 	al := &AgentLoop{}
 	ch := make(chan StreamEvent, 16)
@@ -78,9 +106,9 @@ func TestEnforceTokenBudget_NoChangeEmitsNothing(t *testing.T) {
 }
 
 func TestEnforceTokenBudget_EmergencyPolicyTagged(t *testing.T) {
-	// MaxTokenBudget=1 puts the estimate past the ceiling outright, which
-	// skips the warn window (it only covers thresh < est <= budget) and
-	// goes straight to the shallow emergency prune.
+	// MaxTokenBudget=1 puts the estimate past the ceiling outright:
+	// truncation runs first, and the shallow emergency prune still runs on
+	// what is left.
 	al := &AgentLoop{MaxTokenBudget: 1}
 	ch := make(chan StreamEvent, 16)
 	msgs := []history.Message{
@@ -97,8 +125,52 @@ func TestEnforceTokenBudget_EmergencyPolicyTagged(t *testing.T) {
 	if traces[0].Policy != ContextPolicyBudgetEmergency {
 		t.Fatalf("policy = %q, want %q", traces[0].Policy, ContextPolicyBudgetEmergency)
 	}
-	if len(traces[0].Changes) != 1 || traces[0].Changes[0].Reason != ContextChangeSoftTrim {
-		t.Fatalf("changes = %+v, want a single soft-trim", traces[0].Changes)
+	if len(traces[0].Changes) != 1 || traces[0].Changes[0].Reason != ContextChangeArgsTruncated {
+		t.Fatalf("changes = %+v, want a single args-truncation", traces[0].Changes)
+	}
+}
+
+// Over the budget outright, the passes compound: a tool result is clipped
+// as hard as it is near the budget, and one notice reports the emergency.
+func TestApplyTokenBudget_OverBudgetStillTruncates(t *testing.T) {
+	msgs := []history.Message{
+		{Role: "user", Content: "fetch"},
+		{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "c1", Name: "t"}}},
+		{Role: "tool", ToolCallID: "c1", Content: strings.Repeat("y", 4500)},
+		{Role: "assistant", Content: "done"},
+		{Role: "user", Content: "next"},
+	}
+	d := applyTokenBudget(msgs, 100)
+	if n := len([]rune(d.messages[2].Content)); n > toolArgTruncateLen {
+		t.Fatalf("tool result kept %d runes over budget, want <= %d", n, toolArgTruncateLen)
+	}
+	if len(d.notices) != 1 || !strings.Contains(d.notices[0], "emergency") || d.policy != ContextPolicyBudgetEmergency {
+		t.Fatalf("notices = %q, policy %q; want one emergency notice", d.notices, d.policy)
+	}
+}
+
+// The trailing run of tool results is what the model is about to read:
+// neither budget truncation nor the depth prune may clip it.
+func TestApplyTokenBudget_SparesCurrentRound(t *testing.T) {
+	round := func(n, size int) []history.Message {
+		calls := make([]history.ToolCall, n)
+		out := []history.Message{{Role: "user", Content: "go"}, {Role: "assistant"}}
+		for i := range n {
+			id := fmt.Sprintf("c%d", i)
+			calls[i] = history.ToolCall{ID: id, Name: "t"}
+			out = append(out, history.Message{Role: "tool", ToolCallID: id, Content: strings.Repeat("z", size)})
+		}
+		out[1].ToolCalls = calls
+		return out
+	}
+
+	warn := round(6, 800) // ~1200 est. tokens: inside the warn window of 1300
+	if d := applyTokenBudget(warn, 1300); d.policy != ContextPolicyBudgetWarn || len(d.changes) != 0 {
+		t.Fatalf("policy %q, changes %+v; want warn with the current round untouched", d.policy, d.changes)
+	}
+	deep := round(6, softTrimThreshold+100)
+	if d := applyTokenBudget(deep, 0); len(d.changes) != 0 {
+		t.Fatalf("depth prune soft-trimmed %d results of the current round", len(d.changes))
 	}
 }
 

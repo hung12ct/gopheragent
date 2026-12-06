@@ -27,6 +27,7 @@ func (s *structuredCounterTool) Descriptor() tools.ToolDescriptor {
 	return tools.ToolDescriptor{
 		Name:        s.name,
 		Description: "structured counter",
+		ReadOnly:    true,
 		Display:     tools.DefaultDisplay(s.name, "structured counter"),
 	}
 }

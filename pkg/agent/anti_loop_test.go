@@ -7,10 +7,112 @@ import (
 	"github.com/hung12ct/gopheragent/pkg/history"
 )
 
+// turnDetect records one call as its own model decision (one assistant
+// message) and returns the verdict.
+func turnDetect(ld *loopDetector, name, args, result string) (string, error) {
+	ld.BeginTurn()
+	return ld.AddAndDetect(name, args, result)
+}
+
+// addTurn is turnDetect for callers that check the verdict later via Detect.
+func addTurn(ld *loopDetector, name, args, result string) {
+	_, _ = turnDetect(ld, name, args, result)
+}
+
+// ranResult is a stored tool result of a call that executed.
+func ranResult(id, content string) history.Message {
+	return history.Message{Role: "tool", ToolCallID: id, Content: content, CorrelationID: "corr-" + id}
+}
+
+func TestLoopDetector_FanOutIsOneDecision(t *testing.T) {
+	// One assistant message fanning out over six calls that all answer
+	// "ok" is one decision, not a loop.
+	ld := newLoopDetector()
+	ld.BeginTurn()
+	for i := range 6 {
+		warn, err := ld.AddAndDetect("save", fmt.Sprintf(`{"item":%d}`, i), "ok")
+		if err != nil || warn != "" {
+			t.Fatalf("call %d of one fan-out flagged: warn=%q err=%v", i, warn, err)
+		}
+	}
+	for range 6 {
+		if warn, err := ld.AddAndDetect("save", `{"item":0}`, "ok"); err != nil || warn != "" {
+			t.Fatalf("identical siblings flagged: warn=%q err=%v", warn, err)
+		}
+	}
+}
+
+func TestLoopDetectorFromHistory_PriorUserTurnsWarnButNeverKill(t *testing.T) {
+	// The user asks the same thing on every turn; the model calls the same
+	// tool once per turn. Earlier user turns may warn, never kill.
+	var msgs []history.Message
+	for i := range loopKillThreshold + 2 {
+		id := fmt.Sprintf("c%d", i)
+		msgs = append(msgs,
+			history.Message{Role: "user", Content: "is the build done?"},
+			history.Message{Role: "assistant", ToolCalls: []history.ToolCall{{ID: id, Name: "build_status", Arguments: `{}`}}},
+			ranResult(id, "running"),
+			history.Message{Role: "assistant", Content: "Still running."},
+		)
+	}
+	msgs = append(msgs, history.Message{Role: "user", Content: "is the build done?"})
+	ld := loopDetectorFromHistory(msgs)
+	warn, err := turnDetect(ld, "build_status", `{}`, "running")
+	if err != nil {
+		t.Fatalf("a call the user asked for again must not be killed: %v", err)
+	}
+	if warn == "" {
+		t.Fatal("earlier user turns should still count toward the warning")
+	}
+	// Within the current user turn the kill threshold still applies.
+	for range loopKillThreshold - 1 {
+		_, err = turnDetect(ld, "build_status", `{}`, "running")
+	}
+	if err == nil {
+		t.Fatal("expected a kill after loopKillThreshold identical calls within the current user turn")
+	}
+}
+
+func TestLoopDetectorFromHistory_SkipsCallsThatNeverRan(t *testing.T) {
+	// Two calls ran, two were refused or dropped (no CorrelationID): only
+	// the two that ran are seeded, as the live path would have counted.
+	msgs := []history.Message{
+		{Role: "assistant", ToolCalls: []history.ToolCall{
+			{ID: "a", Name: "t", Arguments: `{}`}, {ID: "b", Name: "t", Arguments: `{}`},
+			{ID: "c", Name: "t", Arguments: `{}`}, {ID: "d", Name: "t", Arguments: `{}`},
+		}},
+		ranResult("a", "r"), ranResult("b", "r"),
+		{Role: "tool", ToolCallID: "c", Content: "tools: dropped by per-turn tool-call budget", IsError: true},
+		{Role: "tool", ToolCallID: "d", Content: "permission denied", IsError: true},
+	}
+	if got := loopDetectorFromHistory(msgs).Len(); got != 2 {
+		t.Fatalf("seeded %d entries, want 2 (only calls that ran)", got)
+	}
+}
+
+func TestLoopDetectorFromHistory_PairsReusedIDsInOrder(t *testing.T) {
+	// Providers that reuse a call ID within a turn (Gemini uses the tool
+	// name) pair the k-th call with the k-th result for that ID.
+	msgs := []history.Message{
+		{Role: "assistant", ToolCalls: []history.ToolCall{
+			{ID: "search", Name: "search", Arguments: `{"q":"a"}`},
+			{ID: "search", Name: "search", Arguments: `{"q":"b"}`},
+		}},
+		ranResult("search", "result a"), ranResult("search", "result b"),
+	}
+	ld := loopDetectorFromHistory(msgs)
+	if got, want := ld.at(1).ResultHash, hashStr("result a"); got != want {
+		t.Fatal("first call paired with the wrong result")
+	}
+	if got, want := ld.at(0).ResultHash, hashStr("result b"); got != want {
+		t.Fatal("second call paired with the wrong result")
+	}
+}
+
 func TestLoopDetector_NoFalsePositiveBelowThreshold(t *testing.T) {
 	ld := newLoopDetector()
-	ld.AddCall("tool1", `{"a":1}`, "result1")
-	ld.AddCall("tool1", `{"a":1}`, "result1")
+	addTurn(ld, "tool1", `{"a":1}`, "result1")
+	addTurn(ld, "tool1", `{"a":1}`, "result1")
 
 	warn, err := ld.Detect()
 	if err != nil {
@@ -24,7 +126,7 @@ func TestLoopDetector_NoFalsePositiveBelowThreshold(t *testing.T) {
 func TestLoopDetector_WarnOnIdenticalLoop(t *testing.T) {
 	ld := newLoopDetector()
 	for i := 0; i < loopWarnThreshold; i++ {
-		ld.AddCall("tool1", `{"a":1}`, "same_result")
+		addTurn(ld, "tool1", `{"a":1}`, "same_result")
 	}
 
 	warn, err := ld.Detect()
@@ -39,7 +141,7 @@ func TestLoopDetector_WarnOnIdenticalLoop(t *testing.T) {
 func TestLoopDetector_KillOnIdenticalLoop(t *testing.T) {
 	ld := newLoopDetector()
 	for i := 0; i < loopKillThreshold; i++ {
-		ld.AddCall("tool1", `{"a":1}`, "same_result")
+		addTurn(ld, "tool1", `{"a":1}`, "same_result")
 	}
 
 	_, err := ld.Detect()
@@ -53,7 +155,7 @@ func TestLoopDetector_WarnOnSameResultDifferentArgs(t *testing.T) {
 	// Need loopWarnThreshold+1 calls: the last call's self-match counts as "identical" not "sameResult",
 	// so sameResultCount is (total - 1). We need sameResultCount >= loopWarnThreshold.
 	for i := 0; i < loopWarnThreshold+1; i++ {
-		ld.AddCall("tool1", fmt.Sprintf(`{"attempt":%d,"padding":"unique-%d"}`, i, i*1000), "brick_wall")
+		addTurn(ld, "tool1", fmt.Sprintf(`{"attempt":%d,"padding":"unique-%d"}`, i, i*1000), "brick_wall")
 	}
 
 	warn, err := ld.Detect()
@@ -77,7 +179,7 @@ func TestLoopDetector_SameArgsVaryingResult(t *testing.T) {
 
 	ld := newLoopDetector()
 	for i := 0; i < loopWarnThreshold; i++ {
-		ld.AddCall("call_sql_agent", args, fmt.Sprintf("Here are 10 rows (phrasing %d).", i))
+		addTurn(ld, "call_sql_agent", args, fmt.Sprintf("Here are 10 rows (phrasing %d).", i))
 	}
 	warn, err := ld.Detect()
 	if err != nil {
@@ -88,7 +190,7 @@ func TestLoopDetector_SameArgsVaryingResult(t *testing.T) {
 	}
 
 	for i := loopWarnThreshold; i < loopKillThreshold; i++ {
-		ld.AddCall("call_sql_agent", args, fmt.Sprintf("Here are 10 rows (phrasing %d).", i))
+		addTurn(ld, "call_sql_agent", args, fmt.Sprintf("Here are 10 rows (phrasing %d).", i))
 	}
 	if _, err := ld.Detect(); err == nil {
 		t.Fatal("expected kill after loopKillThreshold same-args calls with varying results")
@@ -97,10 +199,10 @@ func TestLoopDetector_SameArgsVaryingResult(t *testing.T) {
 
 func TestLoopDetector_BreakOnDifferentTool(t *testing.T) {
 	ld := newLoopDetector()
-	ld.AddCall("tool_a", `{"a":1}`, "r1")
-	ld.AddCall("tool_a", `{"a":1}`, "r1")
-	ld.AddCall("tool_a", `{"a":1}`, "r1")
-	ld.AddCall("tool_b", `{"b":1}`, "r2") // different tool breaks streak
+	addTurn(ld, "tool_a", `{"a":1}`, "r1")
+	addTurn(ld, "tool_a", `{"a":1}`, "r1")
+	addTurn(ld, "tool_a", `{"a":1}`, "r1")
+	addTurn(ld, "tool_b", `{"b":1}`, "r2") // different tool breaks streak
 
 	warn, err := ld.Detect()
 	if err != nil {
@@ -114,7 +216,7 @@ func TestLoopDetector_BreakOnDifferentTool(t *testing.T) {
 func TestLoopDetector_MaxCapacity(t *testing.T) {
 	ld := newLoopDetector()
 	for i := 0; i < 50; i++ {
-		ld.AddCall("tool1", `{}`, "r")
+		addTurn(ld, "tool1", `{}`, "r")
 	}
 	if got := ld.Len(); got > 30 {
 		t.Fatalf("expected max 30 entries, got %d", got)
@@ -128,7 +230,7 @@ func BenchmarkLoopDetector_AddAndDetect(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		ld := newLoopDetector()
 		for j := 0; j < 10; j++ {
-			ld.AddCall("tool1", `{"q":"search"}`, "some result text")
+			addTurn(ld, "tool1", `{"q":"search"}`, "some result text")
 		}
 		ld.Detect()
 	}
@@ -145,13 +247,13 @@ func TestLoopDetectorFromHistory_SeedsAcrossTurns(t *testing.T) {
 		{Role: "assistant", ToolCalls: []history.ToolCall{
 			{ID: "1", Name: "mongo_sample", Arguments: `{"coll":"x"}`},
 		}},
-		{Role: "tool", ToolCallID: "1", Content: "[]"},
+		ranResult("1", "[]"),
 		{Role: "assistant", Content: "Empty."},
 		{Role: "user", Content: "look again"},
 		{Role: "assistant", ToolCalls: []history.ToolCall{
 			{ID: "2", Name: "mongo_sample", Arguments: `{"coll":"x"}`},
 		}},
-		{Role: "tool", ToolCallID: "2", Content: "[]"},
+		ranResult("2", "[]"),
 		{Role: "assistant", Content: "Still empty."},
 	}
 	ld := loopDetectorFromHistory(msgs)
@@ -159,7 +261,7 @@ func TestLoopDetectorFromHistory_SeedsAcrossTurns(t *testing.T) {
 		t.Fatalf("expected 2 seeded entries, got %d", ld.Len())
 	}
 	// Simulate a third identical call in the current turn — should warn.
-	ld.AddCall("mongo_sample", `{"coll":"x"}`, "[]")
+	addTurn(ld, "mongo_sample", `{"coll":"x"}`, "[]")
 	warn, err := ld.Detect()
 	if err != nil {
 		t.Fatalf("unexpected kill: %v", err)
@@ -194,11 +296,11 @@ func TestLoopDetectorFromHistory_DifferentTrailingToolNoFalsePositive(t *testing
 			history.Message{Role: "assistant", ToolCalls: []history.ToolCall{
 				{ID: id, Name: "tool_a", Arguments: `{"x":1}`},
 			}},
-			history.Message{Role: "tool", ToolCallID: id, Content: "same"},
+			ranResult(id, "same"),
 		)
 	}
 	ld := loopDetectorFromHistory(msgs)
-	ld.AddCall("tool_b", `{"y":1}`, "result")
+	addTurn(ld, "tool_b", `{"y":1}`, "result")
 	warn, err := ld.Detect()
 	if err != nil {
 		t.Fatalf("unexpected kill on tool switch: %v", err)
@@ -231,7 +333,7 @@ func TestLoopDetectorFromHistory_WarningSuffixDoesNotPoisonHash(t *testing.T) {
 			history.Message{Role: "assistant", ToolCalls: []history.ToolCall{
 				{ID: id, Name: "memory_list", Arguments: `{"count":3}`},
 			}},
-			history.Message{Role: "tool", ToolCallID: id, Content: content},
+			ranResult(id, content),
 		)
 	}
 	ld := loopDetectorFromHistory(msgs)
@@ -254,6 +356,18 @@ func TestStripLoopWarning(t *testing.T) {
 	}
 }
 
+func TestStripLoopWarning_OnlyCutsTheTrailingWarning(t *testing.T) {
+	const warning = "\n\n[SYSTEM WARNING: You have called t with the exact same arguments 3 times consecutively. STOP doing this and try a different approach.]"
+	// A result that itself contains the marker (a log the tool returned).
+	logResult := "line 1\n\n[SYSTEM WARNING: disk almost full]\nline 3"
+	if got := stripLoopWarning(logResult); got != logResult {
+		t.Fatalf("marker inside the result must not truncate it; got %q", got)
+	}
+	if got := stripLoopWarning(logResult + warning); got != logResult {
+		t.Fatalf("only the appended warning must be cut; got %q", got)
+	}
+}
+
 func TestStripLoopWarning_MatchesRealDetectOutput(t *testing.T) {
 	// Drift guard: the strip marker must remove a warning Detect actually
 	// emits, not just a hardcoded literal. If the warning format is reworded
@@ -261,7 +375,7 @@ func TestStripLoopWarning_MatchesRealDetectOutput(t *testing.T) {
 	// silent regression a literal-only test would miss.
 	ld := newLoopDetector()
 	for range loopWarnThreshold {
-		ld.AddCall("tool1", `{"a":1}`, "same_result")
+		addTurn(ld, "tool1", `{"a":1}`, "same_result")
 	}
 	warn, err := ld.Detect()
 	if err != nil {
@@ -280,7 +394,7 @@ func TestStripLoopWarning_MatchesRealDetectOutput(t *testing.T) {
 func BenchmarkLoopDetector_DetectNoLoop(b *testing.B) {
 	ld := newLoopDetector()
 	for i := 0; i < 10; i++ {
-		ld.AddCall(fmt.Sprintf("tool%d", i), `{"q":"search"}`, fmt.Sprintf("result%d", i))
+		addTurn(ld, fmt.Sprintf("tool%d", i), `{"q":"search"}`, fmt.Sprintf("result%d", i))
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

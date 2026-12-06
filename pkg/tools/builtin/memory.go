@@ -171,6 +171,7 @@ type memoryGetArgs struct {
 func (t *MemoryGetTool) Descriptor() tools.ToolDescriptor {
 	return tools.ToolDescriptor{
 		Name:        memoryGetName,
+		ReadOnly:    true,
 		Description: memoryGetDescription,
 		Parameters:  tools.SchemaFor[memoryGetArgs](),
 		Display:     tools.DefaultDisplay(memoryGetName, memoryGetDescription),
@@ -273,6 +274,7 @@ const memoryListDescription = "List all keys currently stored in the session's m
 func (t *MemoryListTool) Descriptor() tools.ToolDescriptor {
 	return tools.ToolDescriptor{
 		Name:        memoryListName,
+		ReadOnly:    true,
 		Description: memoryListDescription,
 		Parameters:  tools.SchemaFor[struct{}](),
 		Display:     tools.DefaultDisplay(memoryListName, memoryListDescription),

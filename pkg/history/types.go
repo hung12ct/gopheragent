@@ -70,6 +70,14 @@ type Message struct {
 	// ignore this flag — it is always safe to set.
 	CacheHint bool `json:"cache_hint,omitempty"`
 
+	// ProviderMeta is opaque provider state for an assistant turn that must
+	// be sent back unchanged when the turn is replayed, set by the adapter
+	// that produced it (for example Anthropic's thinking blocks with their
+	// signatures). Adapters that do not recognise it ignore it. Its size is
+	// bounded by the provider's output cap for the turn; nil for most
+	// messages.
+	ProviderMeta []byte `json:"provider_meta,omitempty"`
+
 	// Compaction is set on a compaction record: a role:"system" message the
 	// agent loop inserts when it condenses older turns. A record stands in
 	// for every conversation message before it: Content is their summary,
@@ -111,7 +119,8 @@ const (
 	// PartText is a plain-text fragment. Equivalent to the Content string when
 	// used alone; useful when interleaved with image parts.
 	PartText PartType = "text"
-	// PartImage is an image. MIME must be set (e.g. "image/png", "image/jpeg").
+	// PartImage is an image. MIME should be set (e.g. "image/png"); adapters
+	// sniff it from Data when empty (see SniffImageMIME).
 	// Exactly one of URL or Data should be populated.
 	PartImage PartType = "image"
 )

@@ -136,3 +136,28 @@ func TestWithMySQLMessageStore_AppliesOption(t *testing.T) {
 		t.Fatal("messageStore not set on options")
 	}
 }
+
+// An unknown count (after History prepended the prompt, shifting every
+// index) must delete rows past the slice: a shorter save would otherwise
+// leave old turns behind the new ones.
+func TestAppendOnlyWrites(t *testing.T) {
+	cases := []struct {
+		name       string
+		cur, known int
+		truncate   bool
+		from       int
+	}{
+		{"fresh session", 3, 0, false, 0},
+		{"append", 5, 3, false, 2},
+		{"no new messages", 3, 3, false, 0},
+		{"shrank", 2, 5, true, 0},
+		{"unknown, shorter", 3, -1, true, 0},
+		{"unknown, longer", 7, -1, true, 0},
+	}
+	for _, c := range cases {
+		truncate, from := appendOnlyWrites(c.cur, c.known)
+		if truncate != c.truncate || from != c.from {
+			t.Errorf("%s: appendOnlyWrites(%d, %d) = %v, %d; want %v, %d", c.name, c.cur, c.known, truncate, from, c.truncate, c.from)
+		}
+	}
+}

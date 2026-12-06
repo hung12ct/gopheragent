@@ -21,6 +21,26 @@ func stampPromptVersion(version, body string) string {
 	return promptVersionPrefix + version + promptVersionSuffix + body
 }
 
+// withSystemPrompt returns a copy of msgs carrying the current system
+// prompt. A leading system message has its Content replaced; a leading
+// compaction record is kept intact and the prompt is prepended as a new
+// system message, since overwriting it would destroy the summary. prepended
+// reports the latter so index-based stores can drop their persisted-count
+// hints.
+func withSystemPrompt(msgs []Message, prompt string) (out []Message, prepended bool) {
+	if len(msgs) > 0 && msgs[0].Compaction != nil {
+		out = make([]Message, 0, len(msgs)+1)
+		out = append(out, Message{Role: "system", Content: prompt})
+		return append(out, msgs...), true
+	}
+	out = make([]Message, len(msgs))
+	copy(out, msgs)
+	if len(out) > 0 && out[0].Role == "system" {
+		out[0].Content = prompt
+	}
+	return out, false
+}
+
 // extractPromptVersion peels off any prompt-version marker at the start
 // of content and returns (version, remaining). If the content does not
 // start with a marker, version is "" and remaining is content unchanged.

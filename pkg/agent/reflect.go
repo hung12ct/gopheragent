@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -38,14 +39,14 @@ func (al *AgentLoop) runReflectRounds(ctx context.Context, st *iterationState, m
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 			Message: fmt.Sprintf("Self-critique pass %d/%d...", r, al.Reflect),
 		}))
-		revised, rerr := al.reflectOnce(ctx, st.sessionKey, msgs, r, st.streamChan)
+		revised, rerr := al.reflectOnce(ctx, st, msgs, r)
 		if rerr != nil {
 			al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 				Message: fmt.Sprintf("Self-critique aborted: %v", rerr),
 			}))
 			break
 		}
-		if revised == "" || revised == best {
+		if revised == "" || revised == strings.TrimSpace(best) {
 			continue
 		}
 
@@ -77,13 +78,18 @@ func (al *AgentLoop) runReflectRounds(ctx context.Context, st *iterationState, m
 }
 
 // scoreCandidate ranks one candidate answer. Reports ok=false when no
-// Scorer is configured or the Scorer failed — a scorer error degrades the
-// round to unranked rather than failing the turn.
+// Scorer is configured, the Scorer failed, or it returned NaN or ±Inf — a
+// scorer error degrades the round to unranked rather than failing the
+// turn, and a non-finite score cannot be ordered (every comparison with
+// NaN is false, so it would win every later round).
 func (al *AgentLoop) scoreCandidate(ctx context.Context, st *iterationState, msgs []history.Message, answer string, round int) (float64, bool) {
 	if al.Scorer == nil {
 		return 0, false
 	}
 	score, err := al.Scorer.Score(ctx, RunResult{Answer: answer, Messages: msgs, Round: round})
+	if err == nil && (math.IsNaN(score) || math.IsInf(score, 0)) {
+		err = fmt.Errorf("non-finite score %v", score)
+	}
 	if err != nil {
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 			Message: fmt.Sprintf("Scorer failed on round %d: %v", round, err),
@@ -103,78 +109,123 @@ func rejectionDetail(score float64, scored bool, best float64) string {
 	return fmt.Sprintf("scored %.4g, not better than the kept %.4g", score, best)
 }
 
-// reflectOnce runs a single self-critique round against the conversation in
-// baseMsgs (which must already include the assistant's current answer).
+// reflectOnce runs a single self-critique round. baseMsgs is the stored
+// history ending with the assistant's current answer; the request is built
+// from the iteration's own request (st.reqMsgs: windowed, compacted and
+// pruned) plus that answer, through buildMsgsForLLM, so a critique round
+// never sends more than the call it reviews. It offers the same tools as
+// that call: the request prefix, tools included, stays byte-identical and
+// keeps the prompt cache. A reply that calls a tool is no revision.
 //
 // The synthetic critique user message is NOT persisted; it lives only for the
 // duration of this call so prompt cost scales linearly with rounds instead of
-// ballooning the saved history. Reflection is always text-only — the tool
-// registry passed to the provider is nil, so even if the model were inclined
-// to call a tool it has nothing to call.
+// ballooning the saved history.
 //
-// Content events emitted by the provider are forwarded to streamChan tagged
-// with Source="reflect:<round>" so streaming UIs can render / filter critique
-// passes distinctly from the canonical answer. The final accumulated text is
-// returned to the caller, which is responsible for emitting the canonical
-// ReflectedEvent and deciding whether to update history.
-func (al *AgentLoop) reflectOnce(
-	ctx context.Context,
-	sessionKey string,
-	baseMsgs []history.Message,
-	round int,
-	streamChan chan<- StreamEvent,
-) (string, error) {
+// The call goes through retryLoop like the main call, so a transient
+// failure is retried under RetryConfig until the round has streamed
+// content. Content events emitted by the provider are forwarded to
+// streamChan tagged with Source="reflect:<round>" so streaming UIs can
+// render / filter critique passes distinctly from the canonical answer. The
+// final accumulated text is returned to the caller, which is responsible for
+// emitting the canonical ReflectedEvent and deciding whether to update
+// history.
+func (al *AgentLoop) reflectOnce(ctx context.Context, st *iterationState, baseMsgs []history.Message, round int) (string, error) {
 	prompt := al.ReflectPrompt
 	if prompt == "" {
 		prompt = defaultReflectPrompt
 	}
-
-	critiqueMsgs := make([]history.Message, 0, len(baseMsgs)+1)
-	critiqueMsgs = append(critiqueMsgs, baseMsgs...)
-	critiqueMsgs = append(critiqueMsgs, history.Message{Role: "user", Content: prompt})
-
-	source := fmt.Sprintf("reflect:%d", round)
-
-	pChan := make(chan StreamEvent, 32)
-	done := make(chan struct{})
-	var buf strings.Builder
-	go func() {
-		defer close(done)
-		for ev := range pChan {
-			if p, ok := ev.Payload.(ContentEvent); ok {
-				buf.WriteString(p.Text)
-			}
-			// Don't forward usage/done from the nested call — the outer loop
-			// owns the "done" lifecycle; nested usage can be confusing when
-			// reported multiple times per iteration.
-			if ev.Type == EventTypeUsage || ev.Type == EventTypeDone {
-				continue
-			}
-			tagged := ev
-			if tagged.Source == "" {
-				tagged.Source = source
-			} else {
-				tagged.Source = source + ">" + tagged.Source
-			}
-			select {
-			case streamChan <- tagged:
-				for _, h := range al.EventHandlers {
-					h(ctx, sessionKey, tagged)
-				}
-			case <-ctx.Done():
-				for range pChan {
-				}
-				return
-			}
-		}
-	}()
-
-	_, err := al.LLM.GenerateStream(ctx, critiqueMsgs, nil, pChan)
-	close(pChan)
-	<-done
-
-	if err != nil {
+	a := &reflectAttempt{
+		al:     al,
+		st:     st,
+		msgs:   al.critiqueRequest(ctx, st, baseMsgs, prompt),
+		source: fmt.Sprintf("reflect:%d", round),
+	}
+	if err := al.retryLoop(ctx, st, a.source, a.call); err != nil {
 		return "", fmt.Errorf("agent: reflect round %d: %w", round, err)
 	}
-	return strings.TrimSpace(buf.String()), nil
+	if len(a.res.ToolCalls) > 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(a.buf.String()), nil
+}
+
+// reflectAttempt carries one critique round across retry attempts. buf
+// and emitted are written by forward and read only after it has finished.
+type reflectAttempt struct {
+	al      *AgentLoop
+	st      *iterationState
+	msgs    []history.Message
+	source  string
+	buf     strings.Builder
+	emitted bool
+	res     LLMResult
+}
+
+// call runs one provider attempt for the round and records its usage.
+func (a *reflectAttempt) call(ctx context.Context) (bool, error) {
+	a.buf.Reset()
+	a.emitted = false
+	pChan := make(chan StreamEvent, 32)
+	done := make(chan struct{})
+	go a.forward(ctx, pChan, done)
+	if a.st.budget.closing {
+		ctx = WithNoToolCalls(ctx) // critique the closing answer under the same rule
+	}
+	res, err := a.al.LLM.GenerateStream(ctx, a.msgs, a.st.reqTools, pChan)
+	close(pChan)
+	<-done
+	a.al.recordUsage(ctx, a.st, res.Usage)
+	a.res = res
+	return a.emitted, err
+}
+
+// forward accumulates the round's content and forwards its events tagged
+// with the round's source, until pChan closes or ctx is done.
+func (a *reflectAttempt) forward(ctx context.Context, pChan <-chan StreamEvent, done chan<- struct{}) {
+	defer close(done)
+	for ev := range pChan {
+		if p, ok := ev.Payload.(ContentEvent); ok {
+			a.buf.WriteString(p.Text)
+			a.emitted = true
+		}
+		// Don't forward usage/done from the nested call: the outer loop
+		// owns the "done" lifecycle, and the round's usage is recorded
+		// once from its LLMResult, like any other call.
+		if ev.Type == EventTypeUsage || ev.Type == EventTypeDone {
+			continue
+		}
+		tagged := ev
+		if tagged.Source == "" {
+			tagged.Source = a.source
+		} else {
+			tagged.Source = a.source + ">" + tagged.Source
+		}
+		select {
+		case a.st.streamChan <- tagged:
+			for _, h := range a.al.EventHandlers {
+				h(ctx, a.st.sessionKey, tagged)
+			}
+		case <-ctx.Done():
+			for range pChan {
+			}
+			return
+		}
+	}
+}
+
+// critiqueRequest builds one critique round's request: the iteration's
+// request plus the current answer, augmented like any LLM call, then the
+// critique prompt. Falls back to the stored history when no LLM call
+// recorded a request (not reachable from the loop).
+func (al *AgentLoop) critiqueRequest(ctx context.Context, st *iterationState, baseMsgs []history.Message, prompt string) []history.Message {
+	if st.reqMsgs == nil {
+		out := make([]history.Message, 0, len(baseMsgs)+1)
+		out = append(out, baseMsgs...)
+		return append(out, history.Message{Role: "user", Content: prompt})
+	}
+	req := make([]history.Message, 0, len(st.reqMsgs)+1)
+	req = append(req, st.reqMsgs...)
+	req = append(req, baseMsgs[len(baseMsgs)-1])
+	req = al.buildMsgsForLLM(ctx, st.sessionKey, st.iteration, req)
+	return append(req[:len(req):len(req)], history.Message{Role: "user", Content: prompt})
 }

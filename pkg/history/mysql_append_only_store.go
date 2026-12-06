@@ -64,13 +64,13 @@ func NewMySQLAppendOnlyMessageStore(db *sql.DB, tableName string) (*MySQLAppendO
 // last already-persisted row to absorb any in-place mutation (LLM
 // streaming attaches tool_calls to an assistant message after the row is
 // first created — without the upsert that edit would be lost).
-// Implements truncation: when len(messages) < knownPersistedCount the
-// orphan rows at the tail are deleted.
+// Implements truncation: when len(messages) < knownPersistedCount, or the
+// count is unknown (negative), rows past the slice are deleted and the kept
+// range is rewritten.
 func (s *MySQLAppendOnlyMessageStore) Save(ctx context.Context, sessionKey string, messages []Message, knownPersistedCount int) (int, error) {
 	cur := len(messages)
-
-	if cur < knownPersistedCount {
-		// Truncation — delete orphan tail rows.
+	truncate, from := appendOnlyWrites(cur, knownPersistedCount)
+	if truncate {
 		_, err := s.db.ExecContext(ctx,
 			fmt.Sprintf("DELETE FROM %s WHERE session_key = ? AND idx >= ?", s.tableName),
 			sessionKey, cur,
@@ -78,30 +78,37 @@ func (s *MySQLAppendOnlyMessageStore) Save(ctx context.Context, sessionKey strin
 		if err != nil {
 			return knownPersistedCount, fmt.Errorf("history: truncate tail: %w", err)
 		}
-		// Fall through to upsert the kept range so any in-place edits
-		// (CacheHint flips, content rewrites) land on disk.
-		knownPersistedCount = 0
 	}
-
 	if cur == 0 {
 		return 0, nil
 	}
-
-	// Upsert: any rows from idx 0 to cur-1 that already exist get refreshed,
-	// new rows get inserted. ON DUPLICATE KEY UPDATE handles the upsert.
-	// Build a single multi-row INSERT to keep round-trips O(1).
-	if knownPersistedCount > 0 && knownPersistedCount < cur {
+	if from > 0 {
 		// Refresh just the last already-persisted row (cheap), then insert
 		// the new tail. Tools-call edits typically modify only the most
 		// recent assistant message, so this avoids touching cold rows.
-		if err := s.upsertOne(ctx, sessionKey, knownPersistedCount-1, messages[knownPersistedCount-1]); err != nil {
+		if err := s.upsertOne(ctx, sessionKey, from, messages[from]); err != nil {
 			return knownPersistedCount, err
 		}
-		return cur, s.insertRange(ctx, sessionKey, knownPersistedCount, messages[knownPersistedCount:])
+		return cur, s.insertRange(ctx, sessionKey, from+1, messages[from+1:])
 	}
-	// Either fresh save (knownCount==0) or no new messages (knownCount==cur).
-	// In both cases write everything we have via upsert.
+	// A fresh save, a rewrite, or no new messages: upsert everything in one
+	// multi-row INSERT ... ON DUPLICATE KEY UPDATE.
 	return cur, s.upsertRange(ctx, sessionKey, 0, messages)
+}
+
+// appendOnlyWrites decides what Save writes for a slice of cur messages
+// over known persisted rows: truncate deletes rows at idx >= cur first,
+// then rows from..cur-1 are written. from > 0 only on the append path,
+// where everything before the last persisted row is already on disk.
+func appendOnlyWrites(cur, known int) (truncate bool, from int) {
+	switch {
+	case known < 0 || cur < known:
+		return true, 0 // count unknown, or the slice shrank
+	case known > 0 && known < cur:
+		return false, known - 1
+	default:
+		return false, 0
+	}
 }
 
 func (s *MySQLAppendOnlyMessageStore) upsertOne(ctx context.Context, key string, idx int, m Message) error {

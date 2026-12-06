@@ -12,11 +12,18 @@ var (
 	// ErrMaxIterations is returned when the loop exhausts MaxIters without a final answer.
 	ErrMaxIterations = errors.New("agent: reached maximum iterations without final answer")
 
-	// ErrMaxToolCallsPerSession is returned when the cumulative number of
-	// tool calls executed across iterations of a single Run exceeds
-	// AgentLoop.MaxToolCallsPerSession. Distinct from MaxToolCallsPerTurn,
-	// which only caps the wave size within one iteration.
-	ErrMaxToolCallsPerSession = errors.New("agent: cumulative tool-call cap exceeded")
+	// ErrMaxToolCallsPerRun is returned when a Run spends
+	// AgentLoop.MaxToolCallsPerRun and the closing call made without tools
+	// gives no answer (or no iteration is left for it). Distinct from
+	// MaxToolCallsPerTurn, which only caps the wave size within one
+	// iteration.
+	ErrMaxToolCallsPerRun = errors.New("agent: cumulative tool-call cap exceeded")
+
+	// ErrInvalidInput is returned when Run is given a message it cannot
+	// store: a role other than user, system or tool. An assistant input
+	// would forge a model turn (and break providers that reject two
+	// assistant turns in a row). Nothing is stored on refusal.
+	ErrInvalidInput = errors.New("agent: invalid input")
 
 	// ErrLoopDetected is returned when the anti-loop detector terminates the cycle.
 	ErrLoopDetected = errors.New("agent: infinite loop detected")
@@ -66,6 +73,16 @@ var (
 	//	}
 	ErrLLMAuth = errors.New("agent: LLM provider authentication or configuration failed")
 
+	// ErrLLMOverloaded and ErrLLMRateLimited classify a provider that is
+	// temporarily refusing work: the backend is overloaded (Anthropic 529 or
+	// overloaded_error, OpenAI and Gemini 503), or the caller exceeded its
+	// rate limit (429 on every provider, Anthropic's rate_limit_error). Both are transient, unlike ErrLLMAuth, and a host
+	// can route them to back off or fail over to another provider instead of
+	// treating them as a broken request. Providers wrap the original error,
+	// so its details stay reachable through errors.As.
+	ErrLLMOverloaded  = errors.New("agent: LLM provider overloaded")
+	ErrLLMRateLimited = errors.New("agent: LLM provider rate limit exceeded")
+
 	// ErrLLMTruncated is returned when the provider stopped generating
 	// before the response was finished — an output-token cap, typically.
 	//
@@ -93,6 +110,12 @@ var (
 	// caller must change the request or surface the block to the user.
 	ErrLLMContentBlocked = errors.New("agent: LLM stopped generating for a content policy")
 
+	// ErrLLMContextWindow is returned when the provider stopped generating
+	// because the conversation filled the model's context window. Raising
+	// the output-token cap does nothing here; the fix is to compact or
+	// window the history and ask again.
+	ErrLLMContextWindow = errors.New("agent: LLM context window exceeded")
+
 	// ErrUnrenderablePart is returned by a provider adapter when a message
 	// carries a history.MediaPart the adapter cannot put on the wire — an
 	// unsupported part type, or a part whose payload is missing.
@@ -108,6 +131,13 @@ var (
 	// terminal; the caller must re-encode the part or choose a provider that
 	// supports it.
 	ErrUnrenderablePart = errors.New("agent: message carries a media part this provider cannot render")
+
+	// ErrSaveHistory wraps a SessionManager.SaveHistory failure. Every failed
+	// save ends the run: tools must not run with side effects that will not
+	// be on record, and a final answer the next turn cannot see must not be
+	// reported as done. On a run already ending with another error the two
+	// are joined, so errors.Is matches both.
+	ErrSaveHistory = errors.New("agent: save history")
 
 	// ErrContextCancelled is returned when the request context is cancelled mid-loop.
 	ErrContextCancelled = errors.New("agent: operation cancelled")
@@ -261,8 +291,8 @@ func (e *LLMFailureError) Unwrap() error {
 
 // IncompleteKind classifies why a provider stopped generating early. Every
 // provider has its own stop-reason vocabulary ("MAX_TOKENS", "length",
-// "max_tokens"); each translates into these three cases so consumers route
-// on one contract instead of three.
+// "max_tokens"); each translates into these cases so consumers route on one
+// contract instead of one per vendor.
 type IncompleteKind string
 
 const (
@@ -270,6 +300,9 @@ const (
 	IncompleteTruncated IncompleteKind = "truncated"
 	// IncompleteBlocked: a content policy stopped the generation.
 	IncompleteBlocked IncompleteKind = "blocked"
+	// IncompleteContextWindow: the conversation filled the model's context
+	// window before the response finished.
+	IncompleteContextWindow IncompleteKind = "context_window"
 	// IncompleteOther: neither a length cap nor a policy — a malformed
 	// tool call, or a backend stop the provider does not classify. The
 	// response is still partial, but it matches no sentinel, so retry
@@ -311,6 +344,8 @@ func (e *IncompleteResponseError) Is(target error) bool {
 		return target == ErrLLMTruncated
 	case IncompleteBlocked:
 		return target == ErrLLMContentBlocked
+	case IncompleteContextWindow:
+		return target == ErrLLMContextWindow
 	}
 	return false
 }

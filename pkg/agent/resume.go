@@ -24,15 +24,15 @@ import (
 //
 // Returns ErrNothingToResume when no call is pending, and ErrUnknownApproval
 // when decisions names an ID that PendingApprovals would not list, so a
-// decision can never be silently ignored. Resume does not serialize
-// callers: two concurrent Resumes for one session would both run an
-// approved call, so route a session's answers through one goroutine.
+// decision can never be silently ignored. Runs on one session are
+// serialized within an AgentLoop, so of two concurrent Resumes the second
+// re-reads the history after the first and finds ErrNothingToResume.
 func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions map[string]bool) (iter.Seq[StreamEvent], error) {
 	existing, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
 		return nil, fmt.Errorf("agent: resume: load history: %w", err)
 	}
-	idx, pending := pendingToolTurn(existing)
+	_, pending := pendingToolTurn(existing)
 	if len(pending) == 0 {
 		return nil, ErrNothingToResume
 	}
@@ -43,14 +43,10 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 		}
 	}
 
-	firstFrame := continuedEvent(idx)
 	emitThoughts := al.EmitThoughts
 	return func(yield func(StreamEvent) bool) {
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		if !yield(firstFrame) {
-			return
-		}
 		internalChan := make(chan StreamEvent, runIterationStreamBuffer)
 		go al.resumeLogicLoop(runCtx, sessionKey, decisions, internalChan)
 		yieldEvents(internalChan, yield, emitThoughts, cancel)
@@ -88,6 +84,11 @@ func (al *AgentLoop) approvalsIn(ctx context.Context, pending []PendingToolCall)
 // then hands over to iterateMessages. Mirrors continueLogicLoop's setup.
 func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, decisions map[string]bool, streamChan chan<- StreamEvent) {
 	defer close(streamChan)
+	unlock, ok := al.lockSession(ctx, sessionKey, streamChan)
+	if !ok {
+		return
+	}
+	defer unlock()
 	ctx = WithSessionKey(ctx, sessionKey)
 
 	var emitCost func()
@@ -99,15 +100,16 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 
 	msgs, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: resume: load history: %w", err)))
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: resume: load history: %w", err))
 		return
 	}
 	// History may have moved between Resume and this goroutine.
 	idx, pending := pendingToolTurn(msgs)
 	if len(pending) == 0 {
-		al.emit(ctx, sessionKey, streamChan, errEvent(ErrNothingToResume))
+		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToResume)
 		return
 	}
+	streamChan <- continuedEvent(idx)
 
 	st := &iterationState{
 		sessionKey: sessionKey,
@@ -119,6 +121,7 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 	}
 	calls := pendingCallsOf(msgs[idx])
 	ws := seededWaveState(msgs[idx+1:], len(calls))
+	ws.base, ws.calls = msgs[:idx+1], calls
 	al.executeToolWaves(ctx, st, ws, calls)
 
 	// Rebuild the tool block in call order: answers recorded before the

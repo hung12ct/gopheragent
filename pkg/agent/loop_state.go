@@ -1,10 +1,10 @@
 package agent
 
 import (
-	"fmt"
 	"sync"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
+	"github.com/hung12ct/gopheragent/pkg/tools"
 )
 
 // iterationState carries the per-iteration data shared across the
@@ -19,6 +19,12 @@ type iterationState struct {
 	specMap    map[string]*speculativeExec
 	specMu     *sync.Mutex
 	tracker    *loopDetector
+	budget     toolCallBudget
+	// specSlots bounds concurrent speculations by MaxParallelToolCalls
+	// across the iteration's LLM attempts; nil when uncapped. Allocated on
+	// the first speculation, and used only by the drainer goroutine of the
+	// current attempt.
+	specSlots chan struct{}
 
 	// permVerdicts caches the permission verdict taken when a call was
 	// considered for speculation, keyed by call ID, so the wave executor
@@ -30,6 +36,14 @@ type iterationState struct {
 	// against. Only populated when RequestInvariant is set. Written and
 	// read on the loop goroutine, between which no tool goroutine runs.
 	sentMessages []history.Message
+
+	// reqMsgs and reqTools are the request the latest LLM call was built
+	// from: history after windowing, compaction and budget pruning, before
+	// buildMsgsForLLM, and the tool set offered. Self-critique rounds
+	// extend this request instead of the stored history, so they stay
+	// inside the same window and budget and reuse its prompt-cache prefix.
+	reqMsgs  []history.Message
+	reqTools *tools.Registry
 
 	// decisions holds approvals answered through Resume, keyed by tool
 	// call ID. Read-only once the waves start; nil outside Resume.
@@ -73,9 +87,19 @@ type waveState struct {
 	toolMsgs    map[string]history.Message
 	resultsByID map[string]string
 	completedMu sync.Mutex
-	fatalErr    error
-	fatalMu     sync.Mutex
 	hitlMu      sync.Mutex
+
+	// base is the history through the assistant message that issued calls,
+	// and calls every call of that message. When base is set, each wave
+	// that another follows is saved (see checkpointWave). Read-only once
+	// the waves start.
+	base  []history.Message
+	calls []PendingToolCall
+
+	// fatalErr ends the wave loop and the run: an anti-loop kill
+	// (ErrLoopDetected) or a failed checkpoint save (ErrSaveHistory). Set
+	// between waves on the loop goroutine; it is the terminal error as is.
+	fatalErr error
 
 	// pending holds calls whose approval was deferred (DeferApprovals); they
 	// get no tool message this run. Guarded by completedMu.
@@ -137,16 +161,6 @@ func (ws *waveState) unfinished(wave []PendingToolCall) []PendingToolCall {
 	return out
 }
 
-// setFatal records the first fatal error seen by any wave goroutine.
-// First-writer-wins: subsequent calls are no-ops.
-func (ws *waveState) setFatal(err error) {
-	ws.fatalMu.Lock()
-	if ws.fatalErr == nil {
-		ws.fatalErr = err
-	}
-	ws.fatalMu.Unlock()
-}
-
 // substituteWaveArgs resolves <output_of:...> references in each call's
 // args using results from earlier waves. Calls whose substitution fails
 // are short-circuited with a synthesized tool-error result and excluded
@@ -180,9 +194,10 @@ func substituteWaveArgs(ws *waveState, wave []PendingToolCall, emitNote func(too
 
 // appendAssistantToolCallMsg builds the assistant message that records
 // the LLM's tool-call request and appends it to msgs. Pure: the caller
-// supplies content and calls; the function performs no I/O.
-func appendAssistantToolCallMsg(msgs []history.Message, content string, calls []PendingToolCall) []history.Message {
-	m := history.Message{Role: "assistant", Content: content}
+// supplies content, calls and the provider's turn meta; the function
+// performs no I/O.
+func appendAssistantToolCallMsg(msgs []history.Message, content string, calls []PendingToolCall, meta []byte) []history.Message {
+	m := history.Message{Role: "assistant", Content: content, ProviderMeta: meta}
 	for _, tc := range calls {
 		m.ToolCalls = append(m.ToolCalls, history.ToolCall{
 			ID:           tc.ID,
@@ -206,16 +221,16 @@ func appendToolResultsInOrder(msgs []history.Message, calls []PendingToolCall, t
 	return msgs
 }
 
-// synthesizeDroppedToolErrors writes a tool-error message for each
-// dropped tool call so the drain loop emits them in their original
+// synthesizeDroppedToolErrors writes a tool-error message carrying reason
+// for each dropped tool call so the drain loop emits them in their original
 // position and the model reads a clear reason next turn. Caller writes
 // directly into the per-wave map; no lock is needed because every wave
 // goroutine has returned by the time this runs.
-func synthesizeDroppedToolErrors(toolMsgs map[string]history.Message, dropped []PendingToolCall, max int) {
+func synthesizeDroppedToolErrors(toolMsgs map[string]history.Message, dropped []PendingToolCall, reason string) {
 	for _, tc := range dropped {
 		toolMsgs[tc.ID] = history.Message{
 			Role:       "tool",
-			Content:    fmt.Sprintf("tools: dropped by per-turn tool-call budget (max=%d); retry fewer calls next turn.", max),
+			Content:    reason,
 			ToolCallID: tc.ID,
 			IsError:    true,
 		}
@@ -227,6 +242,10 @@ func synthesizeDroppedToolErrors(toolMsgs map[string]history.Message, dropped []
 // model the call never ran, so a resumed session does not read the gap as
 // a silent success.
 const fatalAbortToolReason = "tools: not executed — the turn was aborted mid-wave after a repeated-call loop was detected; do not repeat the same call."
+
+// saveAbortToolReason answers the calls a failed checkpoint save kept
+// from running.
+const saveAbortToolReason = "tools: not executed — the turn ended early because the session could not be saved."
 
 // synthesizeMissingToolErrors fills every call in calls that has no
 // recorded result with a tool-error message naming reason, leaving

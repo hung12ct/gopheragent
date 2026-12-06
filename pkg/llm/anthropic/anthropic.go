@@ -6,7 +6,6 @@ package anthropic
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,12 +19,39 @@ import (
 	"github.com/hung12ct/gopheragent/pkg/tools"
 )
 
-// DefaultMaxTokens is the per-call Anthropic MaxTokens used when
-// no override is provided. 8192 catches typical chat + tool-use turns
-// without truncating most code-gen workloads. Bump via WithMaxTokens for
-// long structured outputs (HTML5 playables, full schema dumps,
-// inline charts) — Sonnet 4.6 supports up to 64K.
-const DefaultMaxTokens int64 = 8192
+// DefaultMaxTokens returns the per-call MaxTokens used when WithMaxTokens is
+// not given: the model family's output limit, capped at 64000, or 32000 for
+// a model the table does not know (every current model allows at least that).
+//
+// The cap is set high on purpose. Thinking tokens count against max_tokens
+// and current models think by default, so a small cap cuts tool-heavy turns
+// mid-answer; the adapter always streams, so a high cap carries no request
+// timeout risk, and billing follows the tokens generated, not the cap.
+func DefaultMaxTokens(model string) int64 {
+	for _, e := range maxTokensByFamily {
+		if strings.HasPrefix(model, e.prefix) {
+			return e.max
+		}
+	}
+	return 32000
+}
+
+// maxTokensByFamily lists output limits by model-name prefix; the first match
+// wins, so a more specific prefix goes first.
+var maxTokensByFamily = []struct {
+	prefix string
+	max    int64
+}{
+	{"claude-3-5", 8192},
+	{"claude-3-7", 64000},
+	{"claude-3", 4096},
+	{"claude-opus-4-0", 32000},
+	{"claude-opus-4-1", 32000},
+	{"claude-opus-4-2025", 32000},
+	{"claude-opus-4-5", 64000},
+	{"claude-sonnet-4", 64000},
+	{"claude-haiku-4", 64000},
+}
 
 // Provider implements agent.LLMProvider using the Anthropic Messages API (Claude).
 type Provider struct {
@@ -47,9 +73,9 @@ func (*Provider) Capabilities() agent.LLMCapabilities {
 // Option configures a Provider at construction.
 type Option func(*Provider)
 
-// WithMaxTokens overrides the per-call Anthropic MaxTokens. Use for
-// code-generation, long structured output, or any workload where the
-// default truncates mid-stream.
+// WithMaxTokens overrides the per-call Anthropic MaxTokens (default:
+// DefaultMaxTokens for the model). Set it below the model's output limit to
+// bound a single reply; the API rejects a value above that limit.
 func WithMaxTokens(n int64) Option {
 	return func(p *Provider) { p.MaxTokens = n }
 }
@@ -86,6 +112,12 @@ func WithTopP(v float64) Option {
 
 // New creates a Claude-backed provider.
 // Auto-discovers ANTHROPIC_API_KEY from environment if apiKey is empty.
+//
+// The SDK's own retries are turned off, so the agent loop's RetryConfig is
+// the only retry layer: two stacked layers multiply attempts and hide the
+// failures from the loop's accounting. Status errors expose the server's
+// Retry-After through a RetryAfter() time.Duration method, which that layer
+// honors. A caller using the Provider outside an AgentLoop retries itself.
 func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 	if apiKey == "" {
 		apiKey = os.Getenv("ANTHROPIC_API_KEY")
@@ -97,8 +129,8 @@ func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 	if model == "" {
 		m = anthropic.ModelClaudeSonnet4_6
 	}
-	client := anthropic.NewClient(option.WithAPIKey(apiKey))
-	p := &Provider{client: &client, model: m, MaxTokens: DefaultMaxTokens}
+	client := anthropic.NewClient(option.WithAPIKey(apiKey), option.WithMaxRetries(0))
+	p := &Provider{client: &client, model: m, MaxTokens: DefaultMaxTokens(string(m))}
 	for _, opt := range opts {
 		opt(p)
 	}
@@ -106,9 +138,6 @@ func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 }
 
 func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message, availableTools *tools.Registry, streamChan chan<- agent.StreamEvent) (agent.LLMResult, error) {
-	var systemBlocks []anthropic.TextBlockParam
-	var messages []anthropic.MessageParam
-
 	// Anthropic rejects requests where an assistant tool_use isn't
 	// immediately followed by its matching tool_result (400: "tool_use ids
 	// were found without tool_result blocks immediately after"). Adopters
@@ -120,77 +149,9 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	// per-turn history before invoking the provider.
 	memory = agent.PatchDanglingToolCalls(memory)
 
-	for _, m := range memory {
-		// Only user messages render media. Parts on any other role are
-		// rejected rather than dropped: the branches below read Content
-		// alone, so passing them through would answer from media the model
-		// never received.
-		if len(m.Parts) > 0 && m.Role != "user" {
-			return agent.LLMResult{}, fmt.Errorf("anthropic: %w: %s message carries %d media parts, which this API accepts only on user messages",
-				agent.ErrUnrenderablePart, m.Role, len(m.Parts))
-		}
-		switch m.Role {
-		case "system":
-			block := anthropic.TextBlockParam{Text: m.Content}
-			if m.CacheHint {
-				block.CacheControl = anthropic.NewCacheControlEphemeralParam()
-			}
-			systemBlocks = append(systemBlocks, block)
-		case "user":
-			var blocks []anthropic.ContentBlockParamUnion
-			if len(m.Parts) > 0 {
-				rendered, err := blocksFromMediaParts(m.Content, m.Parts)
-				if err != nil {
-					return agent.LLMResult{}, err
-				}
-				blocks = rendered
-			} else {
-				blocks = []anthropic.ContentBlockParamUnion{anthropic.NewTextBlock(m.Content)}
-			}
-			if m.CacheHint && len(blocks) > 0 {
-				stampCacheControl(&blocks[len(blocks)-1])
-			}
-			messages = append(messages, anthropic.NewUserMessage(blocks...))
-		case "assistant":
-			if len(m.ToolCalls) > 0 {
-				var blocks []anthropic.ContentBlockParamUnion
-				if m.Content != "" {
-					blocks = append(blocks, anthropic.NewTextBlock(m.Content))
-				}
-				for _, tc := range m.ToolCalls {
-					var input map[string]any
-					if err := json.Unmarshal([]byte(tc.Arguments), &input); err != nil {
-						return agent.LLMResult{}, fmt.Errorf("corrupt tool call args for %s: %w", tc.Name, err)
-					}
-					blocks = append(blocks, anthropic.ContentBlockParamUnion{
-						OfToolUse: &anthropic.ToolUseBlockParam{
-							ID:    tc.ID,
-							Name:  tc.Name,
-							Input: input,
-						},
-					})
-				}
-				if m.CacheHint && len(blocks) > 0 {
-					stampCacheControl(&blocks[len(blocks)-1])
-				}
-				messages = append(messages, anthropic.MessageParam{Role: anthropic.MessageParamRoleAssistant, Content: blocks})
-			} else {
-				blocks := []anthropic.ContentBlockParamUnion{anthropic.NewTextBlock(m.Content)}
-				if m.CacheHint {
-					stampCacheControl(&blocks[0])
-				}
-				messages = append(messages, anthropic.MessageParam{
-					Role:    anthropic.MessageParamRoleAssistant,
-					Content: blocks,
-				})
-			}
-		case "tool":
-			block := anthropic.NewToolResultBlock(m.ToolCallID, m.Content, m.IsError)
-			if m.CacheHint {
-				stampCacheControl(&block)
-			}
-			messages = append(messages, anthropic.NewUserMessage(block))
-		}
+	req, err := buildRequest(memory)
+	if err != nil {
+		return agent.LLMResult{}, err
 	}
 
 	var sdkTools []anthropic.ToolUnionParam
@@ -210,13 +171,18 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	params := anthropic.MessageNewParams{
 		Model:     p.model,
 		MaxTokens: p.MaxTokens,
-		Messages:  messages,
+		Messages:  req.messages,
 	}
-	if len(systemBlocks) > 0 {
-		params.System = systemBlocks
+	if len(req.system) > 0 {
+		params.System = req.system
 	}
 	if len(sdkTools) > 0 {
 		params.Tools = sdkTools
+		if agent.NoToolCallsFromContext(ctx) {
+			// Tools stay declared so the cached prefix holds.
+			none := anthropic.NewToolChoiceNoneParam()
+			params.ToolChoice = anthropic.ToolChoiceUnionParam{OfNone: &none}
+		}
 	}
 	if so := agent.StructuredOutputFromContext(ctx); so != nil && len(so.Schema) > 0 {
 		params.OutputConfig.Format = anthropic.JSONOutputFormatParam{Schema: structuredSchema(so.Schema)}
@@ -225,121 +191,21 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 
 	streamChan <- agent.Event(agent.ThoughtEvent{Message: fmt.Sprintf("Analyzing with Claude (%s)...", p.model)})
 
-	stream := p.client.Messages.NewStreaming(ctx, params)
-	defer stream.Close()
+	return p.readStream(ctx, params, streamChan)
+}
 
-	accumulated := anthropic.Message{}
-	truncated := false
-	for stream.Next() {
-		event := stream.Current()
-		if err := accumulated.Accumulate(event); err != nil {
-			// Accumulate fails when the SDK re-marshals an accumulated
-			// tool_use whose Input json.RawMessage was cut off mid-stream
-			// (typical when MaxTokens hits inside a large tool argument).
-			// If at least one content block already landed, treat this as
-			// soft truncation: emit the typed cap event so adopters can
-			// raise MaxTokens, and ship whatever's intact. Partial tool_use
-			// blocks are dropped during extraction below.
-			if len(accumulated.Content) == 0 {
-				return agent.LLMResult{}, fmt.Errorf("anthropic accumulate error: %w", classifyErr(err))
-			}
-			streamChan <- agent.Event(agent.LimitExhaustedEvent{
-				Kind:   agent.LimitKindProviderMaxTokens,
-				Limit:  int(p.MaxTokens),
-				Reason: agent.LimitReasonIncompleteToolUse,
-			})
-			truncated = true
-			break
-		}
-
-		switch variant := event.AsAny().(type) {
-		case anthropic.ContentBlockDeltaEvent:
-			switch delta := variant.Delta.AsAny().(type) {
-			case anthropic.TextDelta:
-				if delta.Text != "" {
-					streamChan <- agent.Event(agent.ContentEvent{Text: delta.Text})
-				}
-			}
-		case anthropic.ContentBlockStopEvent:
-			// A content block just finalized. If it was a tool_use block,
-			// the full {id, name, input} is available on `accumulated`
-			// right now — emit tool_call_ready so the agent loop can
-			// speculatively start safe tools while the response keeps
-			// streaming. Any downstream consumer that doesn't care simply
-			// ignores the event type.
-			idx := int(variant.Index)
-			if idx >= 0 && idx < len(accumulated.Content) {
-				if tu, ok := accumulated.Content[idx].AsAny().(anthropic.ToolUseBlock); ok {
-					if argsBytes, err := json.Marshal(tu.Input); err == nil {
-						streamChan <- agent.Event(agent.ToolCallReadyEvent{
-							ID:       tu.ID,
-							Name:     tu.Name,
-							ArgsJSON: string(argsBytes),
-						})
-					}
-				}
-			}
-		}
-	}
-
-	if !truncated && stream.Err() != nil {
-		return agent.LLMResult{}, fmt.Errorf("anthropic stream error: %w", classifyErr(stream.Err()))
-	}
-
-	// Surface the per-call MaxTokens truncation as a typed cap event so
-	// adopters can render "model truncated; raise MaxTokens" instead of
-	// silently shipping half-rendered code blocks. Skipped when soft
-	// truncation already fired the same event above. The typed error is
-	// returned after the content is extracted, below.
-	if !truncated && accumulated.StopReason == anthropic.StopReasonMaxTokens {
-		streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, int(p.MaxTokens), 0)
-	}
-
-	var finalContent string
-	var pendingCalls []agent.PendingToolCall
-	for _, block := range accumulated.Content {
-		switch v := block.AsAny().(type) {
-		case anthropic.TextBlock:
-			finalContent += v.Text
-		case anthropic.ToolUseBlock:
-			argsBytes, err := json.Marshal(v.Input)
-			if err != nil {
-				// A complete tool_use always has well-formed Input (the
-				// SDK validates at ContentBlockStopEvent), so a marshal
-				// failure here means the stream cut off before the block
-				// finalized. Drop the partial call — dispatching it would
-				// just produce a bad-args tool error.
-				continue
-			}
-			pendingCalls = append(pendingCalls, agent.PendingToolCall{
-				ID:       v.ID,
-				Name:     v.Name,
-				ArgsJSON: string(argsBytes),
-			})
-		}
-	}
-
+// tokenUsage converts the API's usage. Anthropic's input_tokens counts only
+// the uncached tail of the prompt, so PromptTokens adds the cache reads and
+// writes back in: budgets and context-window decisions need the full size.
+func tokenUsage(u anthropic.Usage) agent.TokenUsage {
 	usage := agent.TokenUsage{
-		PromptTokens:     int(accumulated.Usage.InputTokens),
-		CompletionTokens: int(accumulated.Usage.OutputTokens),
+		PromptTokens:     int(u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens),
+		CompletionTokens: int(u.OutputTokens),
+		CacheReadTokens:  int(u.CacheReadInputTokens),
+		CacheWriteTokens: int(u.CacheCreationInputTokens),
 	}
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-
-	result := agent.LLMResult{Content: finalContent, ToolCalls: pendingCalls, Usage: usage}
-	// A capped or refused response is a prefix, not an answer. Returning it
-	// as a success is what turns a truncation into a decode error several
-	// layers up, naming the caller's schema instead of the real cause. The
-	// partial rides on the result so a host can still show what arrived.
-	// Soft truncation reports max_tokens too: the SDK could not finalize a
-	// tool_use block precisely because the cap fired mid-JSON.
-	stopReason := accumulated.StopReason
-	if truncated {
-		stopReason = anthropic.StopReasonMaxTokens
-	}
-	if err := stopReasonErr(stopReason); err != nil {
-		return result, err
-	}
-	return result, nil
+	return usage
 }
 
 // applySampling stamps the configured temperature/top_p onto params.
@@ -451,19 +317,27 @@ func resolveThinkingBudget(ctx context.Context, maxTokens int64) int64 {
 // subsequent requests that reuse the same prefix hit the cache at ~10% of
 // the normal input-token cost. A request can carry up to 4 breakpoints.
 func stampCacheControl(block *anthropic.ContentBlockParamUnion) {
-	cc := anthropic.NewCacheControlEphemeralParam()
+	if cc := cacheControlOf(block); cc != nil {
+		*cc = anthropic.NewCacheControlEphemeralParam()
+	}
+}
+
+// cacheControlOf returns the cache_control field of the block kinds this
+// adapter renders, or nil for any other kind.
+func cacheControlOf(block *anthropic.ContentBlockParamUnion) *anthropic.CacheControlEphemeralParam {
 	switch {
 	case block.OfText != nil:
-		block.OfText.CacheControl = cc
+		return &block.OfText.CacheControl
 	case block.OfToolUse != nil:
-		block.OfToolUse.CacheControl = cc
+		return &block.OfToolUse.CacheControl
 	case block.OfToolResult != nil:
-		block.OfToolResult.CacheControl = cc
+		return &block.OfToolResult.CacheControl
 	case block.OfImage != nil:
-		block.OfImage.CacheControl = cc
+		return &block.OfImage.CacheControl
 	case block.OfDocument != nil:
-		block.OfDocument.CacheControl = cc
+		return &block.OfDocument.CacheControl
 	}
+	return nil
 }
 
 // blocksFromMediaParts converts MediaParts into the Anthropic
@@ -471,7 +345,9 @@ func stampCacheControl(block *anthropic.ContentBlockParamUnion) {
 // text block so plain prompts like "What's in this image?" ride along with
 // the image.
 //
-// Raw bytes are base64-encoded; URLs pass through as URLImageSourceParam.
+// Raw bytes are base64-encoded; URLs pass through as URLImageSourceParam,
+// except base64 data: URIs, which become base64 sources (the API fetches URL
+// sources over HTTP and rejects a data: URI).
 //
 // A part this adapter cannot render fails the whole message with
 // agent.ErrUnrenderablePart. Skipping it was the earlier behavior and was
@@ -481,13 +357,13 @@ func stampCacheControl(block *anthropic.ContentBlockParamUnion) {
 // parts remain skipped — they carry nothing to lose.
 func blocksFromMediaParts(caption string, parts []history.MediaPart) ([]anthropic.ContentBlockParamUnion, error) {
 	blocks := make([]anthropic.ContentBlockParamUnion, 0, len(parts)+1)
-	if caption != "" {
+	if !blank(caption) {
 		blocks = append(blocks, anthropic.NewTextBlock(caption))
 	}
 	for i, p := range parts {
 		switch p.Type {
 		case history.PartText:
-			if p.Text == "" {
+			if blank(p.Text) {
 				continue
 			}
 			blocks = append(blocks, anthropic.NewTextBlock(p.Text))
@@ -496,11 +372,15 @@ func blocksFromMediaParts(caption string, parts []history.MediaPart) ([]anthropi
 			case len(p.Data) > 0:
 				mime := p.MIME
 				if mime == "" {
-					mime = "image/png"
+					mime = history.SniffImageMIME(p.Data)
 				}
 				blocks = append(blocks, anthropic.NewImageBlockBase64(mime, base64.StdEncoding.EncodeToString(p.Data)))
 			case p.URL != "":
-				blocks = append(blocks, anthropic.NewImageBlock(anthropic.URLImageSourceParam{URL: p.URL}))
+				block, err := urlImageBlock(p.URL, p.MIME)
+				if err != nil {
+					return nil, fmt.Errorf("anthropic: %w: part %d: %w", agent.ErrUnrenderablePart, i, err)
+				}
+				blocks = append(blocks, block)
 			default:
 				return nil, fmt.Errorf("anthropic: %w: part %d is an image with neither URL nor Data", agent.ErrUnrenderablePart, i)
 			}
@@ -514,6 +394,37 @@ func blocksFromMediaParts(caption string, parts []history.MediaPart) ([]anthropi
 	return blocks, nil
 }
 
+// urlImageBlock renders an image URL. A base64 data: URI becomes a base64
+// source with its payload passed through as is; its MIME type comes from the
+// URI, then from mime, then from sniffing the payload. A data: URI that is
+// not base64 is an error.
+func urlImageBlock(url, mime string) (anthropic.ContentBlockParamUnion, error) {
+	rest, ok := strings.CutPrefix(url, "data:")
+	if !ok {
+		return anthropic.NewImageBlock(anthropic.URLImageSourceParam{URL: url}), nil
+	}
+	meta, payload, ok := strings.Cut(rest, ",")
+	if !ok || !strings.HasSuffix(meta, ";base64") {
+		return anthropic.ContentBlockParamUnion{}, errors.New("data: URI is not base64-encoded")
+	}
+	if uriMIME, _, _ := strings.Cut(meta, ";"); uriMIME != "" {
+		mime = uriMIME
+	}
+	if mime == "" {
+		mime = sniffBase64Image(payload)
+	}
+	return anthropic.NewImageBlockBase64(mime, payload), nil
+}
+
+// sniffBase64Image sniffs the image type from the start of a base64 payload,
+// decoding only the bytes content sniffing reads (680 chars = 510 bytes).
+func sniffBase64Image(payload string) string {
+	var buf [510]byte
+	head := payload[:min(len(payload), base64.StdEncoding.EncodedLen(len(buf)))]
+	n, _ := base64.StdEncoding.Decode(buf[:], []byte(head))
+	return history.SniffImageMIME(buf[:n])
+}
+
 // inputSchema returns the SDK form of a tool's parameter schema. A
 // non-empty Raw replaces the whole input_schema object via param.Override,
 // which the SDK marshals verbatim; otherwise Properties/Required are used.
@@ -521,8 +432,16 @@ func inputSchema(s tools.ToolSchema) anthropic.ToolInputSchemaParam {
 	if len(s.Raw) > 0 {
 		return param.Override[anthropic.ToolInputSchemaParam](s.Raw)
 	}
-	return anthropic.ToolInputSchemaParam{
-		Properties: s.Properties,
-		Required:   s.Required,
+	// A nil map boxed in the `any` field would go out as "properties": null,
+	// which is not a valid JSON Schema value. Leaving the field unset is no
+	// better: with Required also empty the whole schema is zero, and the
+	// SDK's omitzero drops the required input_schema key.
+	props := any(s.Properties)
+	if s.Properties == nil {
+		props = noProperties
 	}
+	return anthropic.ToolInputSchemaParam{Properties: props, Required: s.Required}
 }
+
+// noProperties is the read-only "properties": {} sent for parameterless tools.
+var noProperties = map[string]any{}

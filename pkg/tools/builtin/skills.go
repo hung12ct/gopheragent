@@ -94,6 +94,7 @@ func RegisterSkillTools(reg tools.Registerer, set *skills.Set) error {
 			},
 			tools.FuncToolOpts{
 				Cacheable: true,
+				ReadOnly:  true,
 				Schema:    skillNameSchema("name", "Name of the skill to load, exactly as it appears in <available_skills>.", trusted),
 			})
 		if err != nil {
@@ -108,6 +109,7 @@ func RegisterSkillTools(reg tools.Registerer, set *skills.Set) error {
 			},
 			tools.FuncToolOpts{
 				Cacheable:            true,
+				ReadOnly:             true,
 				RequiresConfirmation: true,
 				Schema:               skillNameSchema("name", "Name of the untrusted skill to load, exactly as it appears in <available_skills>.", untrusted),
 			})
@@ -123,6 +125,7 @@ func RegisterSkillTools(reg tools.Registerer, set *skills.Set) error {
 			},
 			tools.FuncToolOpts{
 				Cacheable: true,
+				ReadOnly:  true,
 				Schema:    skillFileSchema(set.Names()),
 			})
 	}

@@ -3,6 +3,7 @@ package agent
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 )
@@ -162,8 +163,8 @@ func TestPatchDanglingToolCalls_PartialDangling(t *testing.T) {
 	if injected.Role != "tool" || injected.ToolCallID != "t2" || !injected.IsError {
 		t.Fatalf("expected synthetic tool msg for t2 with IsError=true, got %+v", injected)
 	}
-	if !strings.Contains(injected.Content, "cancelled") {
-		t.Fatalf("expected 'cancelled' in injected content, got %q", injected.Content)
+	if !strings.Contains(injected.Content, "interrupted") {
+		t.Fatalf("expected 'interrupted' in injected content, got %q", injected.Content)
 	}
 }
 
@@ -223,7 +224,7 @@ func TestPatchDanglingToolCalls_DanglingBeforeUserTurn(t *testing.T) {
 
 func TestTruncateToolArguments_ShortContent(t *testing.T) {
 	msgs := []history.Message{{Role: "tool", Content: "short"}}
-	got, _ := truncateToolArguments(msgs)
+	got, _ := truncateToolArguments(msgs, 0)
 	if got[0].Content != "short" {
 		t.Fatalf("short content should not be truncated, got %q", got[0].Content)
 	}
@@ -232,12 +233,28 @@ func TestTruncateToolArguments_ShortContent(t *testing.T) {
 func TestTruncateToolArguments_LongContent(t *testing.T) {
 	long := strings.Repeat("x", toolArgTruncateLen+500)
 	msgs := []history.Message{{Role: "tool", Content: long}}
-	got, _ := truncateToolArguments(msgs)
+	got, _ := truncateToolArguments(msgs, 0)
 	if len(got[0].Content) >= len(long) {
 		t.Fatalf("expected truncation, got len %d >= %d", len(got[0].Content), len(long))
 	}
 	if !strings.Contains(got[0].Content, "truncated by system") {
 		t.Fatalf("expected truncation marker, got %q", got[0].Content)
+	}
+}
+
+// A result just over the limit in multi-byte runes must shrink, and the
+// clipped form (marker included) must stay within the rune limit.
+func TestTruncateToolArguments_NeverGrows(t *testing.T) {
+	cjk := strings.Repeat("漢", toolArgTruncateLen+1)
+	got, refs := truncateToolArguments([]history.Message{{Role: "tool", Content: cjk}}, 0)
+	if len(got[0].Content) >= len(cjk) {
+		t.Fatalf("truncation grew the result: %d bytes -> %d", len(cjk), len(got[0].Content))
+	}
+	if n := utf8.RuneCountInString(got[0].Content); n > toolArgTruncateLen {
+		t.Fatalf("clipped result is %d runes, want <= %d", n, toolArgTruncateLen)
+	}
+	if len(refs) != 1 || refs[0].EstTokensAfter >= refs[0].EstTokensBefore {
+		t.Fatalf("refs = %+v, want one shrinking args-truncated change", refs)
 	}
 }
 
@@ -248,7 +265,7 @@ func TestTruncateToolArguments_NonToolMessagesUntouched(t *testing.T) {
 		{Role: "assistant", Content: long},
 		{Role: "system", Content: long},
 	}
-	got, _ := truncateToolArguments(msgs)
+	got, _ := truncateToolArguments(msgs, 0)
 	for i, m := range got {
 		if m.Content != long {
 			t.Fatalf("non-tool message #%d should not be truncated", i)
@@ -260,7 +277,7 @@ func TestTruncateToolArguments_UTF8Safe(t *testing.T) {
 	// Each CJK char is 3 bytes but 1 rune. Make a content well over the limit.
 	cjk := strings.Repeat("漢字", toolArgTruncateLen)
 	msgs := []history.Message{{Role: "tool", Content: cjk}}
-	got, _ := truncateToolArguments(msgs)
+	got, _ := truncateToolArguments(msgs, 0)
 	// Result must be valid UTF-8 (no corruption from byte-level cut).
 	if !isValidUTF8(got[0].Content) {
 		t.Fatalf("truncation corrupted UTF-8: %q", got[0].Content)

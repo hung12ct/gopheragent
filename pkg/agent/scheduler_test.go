@@ -116,6 +116,44 @@ func TestSubstitute_PlainStringOutput(t *testing.T) {
 	}
 }
 
+func TestSubstitute_InsideLongerString(t *testing.T) {
+	resolve := func(id string) (string, bool) {
+		if id == "t1" {
+			return `{"name": "Jane \"J\" <Doe>", "id": 12345678901234567890, "tags": ["a"]}`, true
+		}
+		return "", false
+	}
+	cases := []struct {
+		name, in, want string
+	}{
+		{"string-in-string", `{"q":"orders of <output_of:t1.name> today"}`,
+			`{"q":"orders of Jane \"J\" <Doe> today"}`},
+		{"number-in-string", `{"q":"id=<output_of:t1.id>"}`,
+			`{"q":"id=12345678901234567890"}`},
+		{"object-in-string", `{"q":"tags: <output_of:t1.tags>"}`,
+			`{"q":"tags: [\"a\"]"}`},
+		{"escaped-quote-before", `{"q":"say \"<output_of:t1.name>\""}`,
+			`{"q":"say \"Jane \"J\" <Doe>\""}`},
+		{"big-int-bare", `{"id": <output_of:t1.id>}`,
+			`{"id": 12345678901234567890}`},
+		{"no-html-escape", `{"n": <output_of:t1.name>}`,
+			`{"n": "Jane \"J\" <Doe>"}`},
+		{"whole-string", `{"n": "<output_of:t1.name>"}`,
+			`{"n": "Jane \"J\" <Doe>"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := substituteRefs(tc.in, resolve)
+			if err != nil {
+				t.Fatalf("Substitute: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got  %s\nwant %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSubstitute_UnknownID(t *testing.T) {
 	resolve := func(_ string) (string, bool) { return "", false }
 	_, err := substituteRefs(`{"x": <output_of:nope>}`, resolve)

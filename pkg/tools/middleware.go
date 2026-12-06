@@ -3,10 +3,14 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Middleware wraps a Tool to add cross-cutting behaviour (logging, timing, rate limiting…).
@@ -127,10 +131,14 @@ func WithLogging(logger *slog.Logger, opts ...LoggingOption) Middleware {
 
 // truncateArgs returns args unchanged when maxBytes is 0 or the string fits;
 // otherwise it returns the prefix plus a length marker so log scrapers can
-// see how much was elided without scanning the full payload.
+// see how much was elided without scanning the full payload. The cut backs
+// off to a rune boundary so the prefix stays valid UTF-8.
 func truncateArgs(args string, maxBytes int) string {
 	if maxBytes <= 0 || len(args) <= maxBytes {
 		return args
+	}
+	for maxBytes > 0 && !utf8.RuneStart(args[maxBytes]) {
+		maxBytes--
 	}
 	return args[:maxBytes] + fmt.Sprintf("...(truncated, %d bytes total)", len(args))
 }
@@ -184,6 +192,10 @@ func WithTimeout(d time.Duration) Middleware {
 
 // WithRateLimit throttles tool execution to at most rps calls per second.
 // Excess calls are delayed (not dropped) and respect context cancellation.
+// A call takes a slot only when one is free, under a lock, and otherwise
+// waits until the next slot and tries again: a concurrent burst (one
+// parallel tool wave) is spread out, and a call cancelled while waiting
+// holds nothing, so it never delays the calls after it.
 // Each application of this middleware creates an independent rate limiter,
 // so applying it separately to each tool gives per-tool limits.
 func WithRateLimit(rps float64) Middleware {
@@ -193,28 +205,32 @@ func WithRateLimit(rps float64) Middleware {
 	return func(next Tool) Tool {
 		interval := time.Duration(float64(time.Second) / rps)
 		var mu sync.Mutex
-		var lastCall time.Time
+		var nextSlot time.Time
 
+		// take claims the slot if it is free and otherwise reports how long
+		// until it is.
+		take := func() time.Duration {
+			mu.Lock()
+			defer mu.Unlock()
+			now := time.Now()
+			if wait := nextSlot.Sub(now); wait > 0 {
+				return wait
+			}
+			nextSlot = now.Add(interval)
+			return 0
+		}
 		return &wrappedTool{
 			Tool: next,
 			executeFn: func(ctx context.Context, argsJSON string) (Result, error) {
-				mu.Lock()
-				nextAllowed := lastCall.Add(interval)
-				wait := time.Until(nextAllowed)
-				mu.Unlock()
-
-				if wait > 0 {
+				for wait := take(); wait > 0; wait = take() {
+					timer := time.NewTimer(wait)
 					select {
-					case <-time.After(wait):
+					case <-timer.C:
 					case <-ctx.Done():
-						return Result{}, fmt.Errorf("rate limit wait cancelled: %w", ctx.Err())
+						timer.Stop()
+						return Result{}, fmt.Errorf("tools: rate limit wait cancelled: %w", ctx.Err())
 					}
 				}
-
-				mu.Lock()
-				lastCall = time.Now()
-				mu.Unlock()
-
 				return next.Execute(ctx, argsJSON)
 			},
 		}
@@ -225,58 +241,34 @@ func WithRateLimit(rps float64) Middleware {
 // before delegating to Execute. It implements a practical subset of JSON
 // Schema: JSON well-formedness, object-type check, required-property check,
 // and per-property primitive-type check (string / number / integer / boolean
-// / array / object). Unknown properties are accepted (draft-07 default).
+// / array / object / null). Unknown properties are accepted (draft-07 default).
 // No enum, pattern, minimum, additionalProperties, $ref, or nested property
 // recursion beyond the top level.
 //
-// Tools whose Descriptor().Parameters is a zero value (no type, no
-// properties, no required) are passed through unchanged.
+// null is accepted for a property not listed in Required (models send it to
+// mean "absent"); a required property set to null still fails.
 //
-// The schema is captured once per wrap so Descriptor() is not re-read
-// on every call.
+// Mismatches are reported with JSON type names (e.g. "expected integer, got
+// string") and properties are checked in name order, so the error text is
+// stable across runs.
+//
+// Tools whose Descriptor().Parameters is a zero value (no type, no
+// properties, no required) are returned unwrapped.
+//
+// The schema is captured and compiled once per wrap so Descriptor() is not
+// re-read and no schema work is repeated per call.
 func WithSchemaValidation() Middleware {
 	return func(next Tool) Tool {
 		desc := next.Descriptor()
-		schema := desc.Parameters
-		name := desc.Name
-		empty := schema.Type == "" && len(schema.Properties) == 0 && len(schema.Required) == 0
+		v := compileSchemaValidator(desc.Name, desc.Parameters)
+		if v == nil {
+			return next
+		}
 		return &wrappedTool{
 			Tool: next,
 			executeFn: func(ctx context.Context, argsJSON string) (Result, error) {
-				if empty {
-					return next.Execute(ctx, argsJSON)
-				}
-				var raw any
-				if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil {
-					return Result{}, fmt.Errorf("tools: schema validation failed for %s: malformed JSON: %w", name, err)
-				}
-				if schema.Type == "object" {
-					obj, ok := raw.(map[string]any)
-					if !ok {
-						return Result{}, fmt.Errorf("tools: schema validation failed for %s: expected JSON object", name)
-					}
-					for _, req := range schema.Required {
-						if _, present := obj[req]; !present {
-							return Result{}, fmt.Errorf("tools: schema validation failed for %s: missing required property %q", name, req)
-						}
-					}
-					for pname, def := range schema.Properties {
-						v, present := obj[pname]
-						if !present {
-							continue
-						}
-						defMap, ok := def.(map[string]any)
-						if !ok {
-							continue
-						}
-						declared, ok := defMap["type"].(string)
-						if !ok || declared == "" {
-							continue
-						}
-						if !matchJSONType(declared, v) {
-							return Result{}, fmt.Errorf("tools: schema validation failed for %s: property %q: expected %s, got %T", name, pname, declared, v)
-						}
-					}
+				if err := v.validate(argsJSON); err != nil {
+					return Result{}, err
 				}
 				return next.Execute(ctx, argsJSON)
 			},
@@ -284,30 +276,126 @@ func WithSchemaValidation() Middleware {
 	}
 }
 
-// matchJSONType reports whether v (as decoded by encoding/json into `any`)
-// matches the JSON Schema primitive type name. Numbers decode as float64;
-// "integer" accepts any float64 value (whole-number check deferred to the
-// tool itself). Unknown declared types return true (permissive).
-func matchJSONType(declared string, v any) bool {
+// propCheck is one top-level property with a declared primitive JSON type.
+// optional properties accept null: models send it to mean "absent".
+type propCheck struct {
+	name     string
+	declared string
+	optional bool
+}
+
+// schemaValidator is the wrap-time compiled form of a ToolSchema.
+type schemaValidator struct {
+	tool     string
+	object   bool
+	required []string
+	props    []propCheck // sorted by name
+}
+
+// compileSchemaValidator precomputes the checks for schema. It returns nil
+// when the schema is empty and validation is a no-op.
+func compileSchemaValidator(tool string, schema ToolSchema) *schemaValidator {
+	if schema.Type == "" && len(schema.Properties) == 0 && len(schema.Required) == 0 {
+		return nil
+	}
+	v := &schemaValidator{tool: tool, object: schema.Type == "object", required: schema.Required}
+	if !v.object {
+		return v
+	}
+	for _, name := range slices.Sorted(maps.Keys(schema.Properties)) {
+		defMap, ok := schema.Properties[name].(map[string]any)
+		if !ok {
+			continue
+		}
+		declared, _ := defMap["type"].(string)
+		if !knownJSONType(declared) {
+			continue
+		}
+		v.props = append(v.props, propCheck{name: name, declared: declared, optional: !slices.Contains(schema.Required, name)})
+	}
+	return v
+}
+
+// validate checks argsJSON against the compiled schema. Top-level values are
+// kept as raw bytes and classified by their first byte, so nested values are
+// never decoded.
+func (v *schemaValidator) validate(argsJSON string) error {
+	if !v.object {
+		var raw json.RawMessage
+		if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil {
+			return fmt.Errorf("tools: schema validation failed for %s: malformed JSON: %w", v.tool, err)
+		}
+		return nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(argsJSON), &obj); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return fmt.Errorf("tools: schema validation failed for %s: expected JSON object", v.tool)
+		}
+		return fmt.Errorf("tools: schema validation failed for %s: malformed JSON: %w", v.tool, err)
+	}
+	if obj == nil {
+		return fmt.Errorf("tools: schema validation failed for %s: expected JSON object", v.tool)
+	}
+	for _, req := range v.required {
+		if _, present := obj[req]; !present {
+			return fmt.Errorf("tools: schema validation failed for %s: missing required property %q", v.tool, req)
+		}
+	}
+	for _, p := range v.props {
+		raw, present := obj[p.name]
+		if !present {
+			continue
+		}
+		got := jsonKind(raw)
+		if got == "null" && p.optional {
+			continue
+		}
+		if !matchJSONType(p.declared, got) {
+			return fmt.Errorf("tools: schema validation failed for %s: property %q: expected %s, got %s", v.tool, p.name, p.declared, got)
+		}
+	}
+	return nil
+}
+
+// knownJSONType reports whether declared is a JSON Schema primitive type
+// name the validator checks. Other declarations are accepted unchecked.
+func knownJSONType(declared string) bool {
 	switch declared {
-	case "string":
-		_, ok := v.(string)
-		return ok
-	case "number", "integer":
-		_, ok := v.(float64)
-		return ok
-	case "boolean":
-		_, ok := v.(bool)
-		return ok
-	case "array":
-		_, ok := v.([]any)
-		return ok
-	case "object":
-		_, ok := v.(map[string]any)
-		return ok
-	case "null":
-		return v == nil
-	default:
+	case "string", "number", "integer", "boolean", "array", "object", "null":
 		return true
 	}
+	return false
+}
+
+// jsonKind returns the JSON type name of a well-formed raw JSON value from
+// its first non-space byte.
+func jsonKind(raw json.RawMessage) string {
+	for _, c := range raw {
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '"':
+			return "string"
+		case '{':
+			return "object"
+		case '[':
+			return "array"
+		case 't', 'f':
+			return "boolean"
+		case 'n':
+			return "null"
+		default:
+			return "number"
+		}
+	}
+	return "null"
+}
+
+// matchJSONType reports whether a value of JSON type got satisfies the
+// declared JSON Schema type. "integer" accepts any number (whole-number check
+// deferred to the tool itself).
+func matchJSONType(declared, got string) bool {
+	return declared == got || (declared == "integer" && got == "number")
 }

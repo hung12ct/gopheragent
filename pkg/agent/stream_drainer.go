@@ -18,6 +18,11 @@ type streamDrainer struct {
 	ctx     context.Context
 	buf     strings.Builder
 	emitted bool
+
+	// ready counts tool_call_ready events, in call order, so calls past the
+	// iteration's tool-call budget (which applyToolCallBudget drops) never
+	// start.
+	ready int
 }
 
 // newStreamDrainer constructs a drainer for one LLM call.
@@ -43,8 +48,11 @@ func (d *streamDrainer) drain(pChan <-chan StreamEvent, done chan<- struct{}) {
 // handleEvent processes one event and forwards it. Returns false when
 // ctx has cancelled and the caller should stop forwarding.
 func (d *streamDrainer) handleEvent(ev StreamEvent) bool {
-	if p, ok := ev.Payload.(ContentEvent); ok {
+	switch p := ev.Payload.(type) {
+	case ContentEvent:
 		d.buf.WriteString(p.Text)
+		d.emitted = true
+	case ToolCallReadyEvent:
 		d.emitted = true
 	}
 	d.maybeSpeculate(ev)
@@ -66,13 +74,48 @@ func (d *streamDrainer) maybeSpeculate(ev StreamEvent) {
 	if !ok {
 		return
 	}
+	idx := d.ready
+	d.ready++
+	if !d.st.budget.allows(idx) {
+		// Past the tool-call budget: the call will be dropped, so running it
+		// would leave side effects for a result nobody reads.
+		return
+	}
 	if !d.al.shouldSpeculate(d.st.sessionKey, p.ID, p.Name, p.ArgsJSON) {
 		return
 	}
 	if !d.permitSpeculation(p) {
 		return
 	}
-	d.al.spawnSpeculative(d.ctx, p.ID, p.Name, p.ArgsJSON, d.st.specMu, d.st.specMap)
+	release, ok := d.acquireSpecSlot()
+	if !ok {
+		// Every slot is busy: leave the call to the wave executor, which
+		// applies the same cap, rather than block the token stream.
+		return
+	}
+	d.al.spawnSpeculative(d.ctx, p.ID, p.Name, p.ArgsJSON, d.st.specMu, d.st.specMap, release)
+}
+
+// acquireSpecSlot takes a speculation slot without blocking. The returned
+// release is nil when no cap applies.
+func (d *streamDrainer) acquireSpecSlot() (release func(), ok bool) {
+	n := d.al.MaxParallelToolCalls
+	if n <= 0 {
+		return nil, true
+	}
+	// The slots live on the iteration, not the drainer: a retried LLM call
+	// gets a new drainer while discarded speculations of the failed attempt
+	// may still be winding down, and they keep counting against the cap.
+	if d.st.specSlots == nil {
+		d.st.specSlots = make(chan struct{}, n)
+	}
+	select {
+	case d.st.specSlots <- struct{}{}:
+		slots := d.st.specSlots
+		return func() { <-slots }, true
+	default:
+		return nil, false
+	}
 }
 
 // permitSpeculation reports whether the permission policy lets p run
@@ -102,7 +145,8 @@ func (d *streamDrainer) permitSpeculation(p ToolCallReadyEvent) bool {
 // drain has signalled done.
 func (d *streamDrainer) content() string { return d.buf.String() }
 
-// contentEmitted reports whether at least one content event was
-// observed (used to decide retry safety: retries with content already
-// streamed cannot be retried without confusing the caller).
+// contentEmitted reports whether the consumer has seen any part of the
+// answer: a content event or an announced tool call (ToolCallReadyEvent).
+// Used to decide retry safety: a retry would replay that output, or
+// announce calls that never run next to the retry's own.
 func (d *streamDrainer) contentEmitted() bool { return d.emitted }

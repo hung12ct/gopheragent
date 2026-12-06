@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -45,8 +46,11 @@ import (
 //	    return tools.SchemaFor[SearchArgs]()
 //	}
 //
-// SchemaFor panics when T is not a struct type or when a field has an
-// unsupported type. This is deliberate: schemas are built at startup, so a
+// SchemaFor panics when T is not a struct type, when a field has an
+// unsupported type, or when the type is recursive (a struct that contains
+// itself through a field, slice or pointer). Recursive types need a
+// hand-written schema: $ref is not an option since Gemini and OpenAI strict
+// mode reject it. This is deliberate: schemas are built at startup, so a
 // panic surfaces misuse immediately instead of silently dropping fields the
 // LLM would then fail to populate.
 func SchemaFor[T any]() ToolSchema {
@@ -59,12 +63,17 @@ func SchemaFor[T any]() ToolSchema {
 	if t == nil || t.Kind() != reflect.Struct {
 		panic(fmt.Sprintf("tools.SchemaFor: expected struct type, got %v", t))
 	}
-	return structSchema(t)
+	return structSchema(t, nil)
 }
 
 // structSchema builds a ToolSchema for a struct type. Called recursively for
-// nested struct fields.
-func structSchema(t reflect.Type) ToolSchema {
+// nested struct fields; path holds the struct types currently being built so
+// a type that contains itself panics instead of overflowing the stack.
+func structSchema(t reflect.Type, path []reflect.Type) ToolSchema {
+	if slices.Contains(path, t) {
+		panic(fmt.Sprintf("tools.SchemaFor: recursive type %v (path %s); hand-write the schema", t, typePath(path, t)))
+	}
+	path = append(path, t)
 	props := make(map[string]any, t.NumField())
 	var required []string
 
@@ -85,7 +94,7 @@ func structSchema(t reflect.Type) ToolSchema {
 			fieldType = fieldType.Elem()
 		}
 
-		prop, err := fieldSchema(fieldType)
+		prop, err := fieldSchema(fieldType, path)
 		if err != nil {
 			panic(fmt.Sprintf("tools.SchemaFor: field %q: %v", f.Name, err))
 		}
@@ -114,7 +123,7 @@ func structSchema(t reflect.Type) ToolSchema {
 
 // fieldSchema maps a Go type to its JSON-Schema fragment, excluding tag-derived
 // fields (description/enum) which are layered on by the caller.
-func fieldSchema(t reflect.Type) (map[string]any, error) {
+func fieldSchema(t reflect.Type, path []reflect.Type) (map[string]any, error) {
 	switch t.Kind() {
 	case reflect.String:
 		return map[string]any{"type": "string"}, nil
@@ -130,13 +139,13 @@ func fieldSchema(t reflect.Type) (map[string]any, error) {
 		if elem.Kind() == reflect.Pointer {
 			elem = elem.Elem()
 		}
-		item, err := fieldSchema(elem)
+		item, err := fieldSchema(elem, path)
 		if err != nil {
 			return nil, fmt.Errorf("slice element: %w", err)
 		}
 		return map[string]any{"type": "array", "items": item}, nil
 	case reflect.Struct:
-		nested := structSchema(t)
+		nested := structSchema(t, path)
 		m := map[string]any{"type": "object"}
 		if len(nested.Properties) > 0 {
 			m["properties"] = nested.Properties
@@ -148,6 +157,18 @@ func fieldSchema(t reflect.Type) (map[string]any, error) {
 	default:
 		return nil, fmt.Errorf("unsupported kind %v", t.Kind())
 	}
+}
+
+// typePath renders the struct types on path followed by the repeated type,
+// e.g. "a.Tree -> a.Tree".
+func typePath(path []reflect.Type, last reflect.Type) string {
+	var b strings.Builder
+	for _, p := range path {
+		b.WriteString(p.String())
+		b.WriteString(" -> ")
+	}
+	b.WriteString(last.String())
+	return b.String()
 }
 
 // parseJSONTag returns the property name and whether omitempty is present.

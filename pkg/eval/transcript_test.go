@@ -119,7 +119,7 @@ func TestCaptureTerminationReasons(t *testing.T) {
 	}{
 		{"error", agent.ErrorEvent{Message: "boom"}, "error"},
 		{"max_iters", agent.MaxItersReachedEvent{Limit: 5}, "max_iters"},
-		{"limit", agent.LimitExhaustedEvent{Kind: agent.LimitKindMaxToolCallsPerSession}, "limit_exhausted"},
+		{"limit", agent.LimitExhaustedEvent{Kind: agent.LimitKindMaxToolCallsPerRun}, "limit_exhausted"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

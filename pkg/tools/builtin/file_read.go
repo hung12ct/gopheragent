@@ -53,7 +53,7 @@ func RegisterFileRead(reg tools.Registerer, cfg FileReadConfig) error {
 		func(ctx context.Context, args fileReadArgs) (tools.Result, error) {
 			return executeFileRead(ctx, cfg, args)
 		},
-		tools.FuncToolOpts{Cacheable: true})
+		tools.FuncToolOpts{Cacheable: true, ReadOnly: true})
 }
 
 // executeFileRead is the typed-arg body extracted so the

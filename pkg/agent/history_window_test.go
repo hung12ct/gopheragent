@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -24,8 +25,8 @@ func chatHistory(pairs int) []history.Message {
 func TestHistoryWindowStart_DisabledOrUnderCapDropsNothing(t *testing.T) {
 	msgs := chatHistory(3) // 1 system + 6 conversation
 	for _, window := range []int{0, -1, 6, 100} {
-		if start, sys := historyWindowStart(msgs, window); start != 1 || sys != 1 {
-			t.Fatalf("window %d: start=%d sys=%d, want 1/1", window, start, sys)
+		if c := historyWindowCut(msgs, window); c.start != 1 || c.sys != 1 || c.turn != -1 {
+			t.Fatalf("window %d: cut = %+v, want nothing dropped", window, c)
 		}
 	}
 }
@@ -36,7 +37,8 @@ func TestHistoryWindowStart_StepsAndStaysOnUserBoundary(t *testing.T) {
 	moves := 0
 	for pairs := 5; pairs <= 40; pairs++ {
 		msgs := chatHistory(pairs)
-		start, sys := historyWindowStart(msgs, window)
+		c := historyWindowCut(msgs, window)
+		start, sys := c.start, c.sys
 		if msgs[start].Role != "user" {
 			t.Fatalf("pairs %d: window starts at a %s message", pairs, msgs[start].Role)
 		}
@@ -70,14 +72,65 @@ func TestHistoryWindowStart_NeverOrphansToolResults(t *testing.T) {
 		{Role: "user", Content: "q2"},
 		{Role: "assistant", Content: "a2"},
 	}
-	start, _ := historyWindowStart(msgs, 2)
-	if start != 7 {
-		t.Fatalf("start = %d, want 7 (the last user message)", start)
+	if c := historyWindowCut(msgs, 2); c.start != 7 || c.turn != -1 {
+		t.Fatalf("cut = %+v, want start 7 (the last user message), no splice", c)
 	}
-	// One turn longer than the window, with no earlier user to snap to:
-	// the whole history is kept rather than cutting mid-turn.
-	if start, sys := historyWindowStart(msgs[:7], 2); start != sys {
-		t.Fatalf("mid-turn cut: start = %d, want %d (nothing dropped)", start, sys)
+	// One turn longer than the window: the cut moves to the round that
+	// opens after a complete tool result, and the turn's user message is
+	// spliced back in front of it.
+	c := historyWindowCut(msgs[:7], 2)
+	if c.start != 4 || c.turn != 1 {
+		t.Fatalf("mid-turn cut = %+v, want start 4 (second round) splicing user 1", c)
+	}
+	got := applyHistoryWindow(msgs[:7], c)
+	if len(got) != 5 || got[1].Content != "q1" || got[2].ToolCalls[0].ID != "c2" || needsToolRepair(got) {
+		t.Fatalf("windowed request = %+v, want sys, q1, then the c2 round whole", got)
+	}
+}
+
+// The main agent workload is one task followed by many tool rounds: a
+// single turn. The window must bound it, open with the task, keep every
+// call paired with its result, and move in window/2 steps.
+func TestHistoryWindow_BoundsLongToolLoop(t *testing.T) {
+	stored := []history.Message{{Role: "system", Content: "sys"}, {Role: "user", Content: "task"}}
+	const window = 10
+	prevStart, moves := -1, 0
+	for r := range 60 {
+		id := fmt.Sprintf("c%d", r)
+		stored = append(stored,
+			history.Message{Role: "assistant", ToolCalls: []history.ToolCall{{ID: id, Name: "t"}}},
+			history.Message{Role: "tool", ToolCallID: id, Content: "ok"})
+		d := deriveRequestMessages(stored, requestPolicy{historyWindow: window})
+		conv := conversationOf(d.messages)
+		if conv[0].Content != "task" {
+			t.Fatalf("round %d: request opens with %+v, want the task", r, conv[0])
+		}
+		if len(conv) > window+1 {
+			t.Fatalf("round %d: request carries %d conversation messages, want <= %d", r, len(conv), window+1)
+		}
+		if needsToolRepair(d.messages) {
+			t.Fatalf("round %d: window split a call from its result", r)
+		}
+		if err := derivationReproduces(stored, requestPolicy{historyWindow: window}, d.messages); err != nil {
+			t.Fatalf("round %d: %v", r, err)
+		}
+		if d.windowStart != prevStart {
+			moves++
+			prevStart = d.windowStart
+		}
+	}
+	if moves > 120/(window/2)+2 {
+		t.Fatalf("window start moved %d times; a stepped cut should move about every %d messages", moves, window/2)
+	}
+
+	// A ref past the splice maps back onto stored history.
+	stored[len(stored)-5].Content = strings.Repeat("x", softTrimThreshold+100)
+	d := deriveRequestMessages(stored, requestPolicy{historyWindow: window})
+	if len(d.changes) != 1 || d.changes[0].Index != len(stored)-5 {
+		t.Fatalf("changes = %+v, want one ref at stored index %d", d.changes, len(stored)-5)
+	}
+	if d.windowDropped != len(stored)-len(d.messages) {
+		t.Fatalf("windowDropped = %d, want %d", d.windowDropped, len(stored)-len(d.messages))
 	}
 }
 
@@ -161,5 +214,31 @@ func TestHistoryWindow_RequestOnlyStoredHistoryKept(t *testing.T) {
 	stored, _ := sm.History(context.Background(), "s1")
 	if want := len(seed) + 2; len(stored) != want {
 		t.Fatalf("stored history has %d messages, want %d (window must not persist)", len(stored), want)
+	}
+}
+
+// A standing instruction in the range the window drops stays in the
+// request, right after the system prompt, and refs map back to it.
+func TestHistoryWindow_KeepsStandingInstructions(t *testing.T) {
+	note := history.Message{Role: "system", Content: "Answer in English from now on."}
+	stored := slices.Insert(chatHistory(10), 4, note) // dropped by a window of 4
+	p := requestPolicy{historyWindow: 4}
+	d := deriveRequestMessages(stored, p)
+	got := d.messages
+	if leadingSystem(got) != 2 || got[1].Content != note.Content || got[2].Role != "user" {
+		t.Fatalf("request head = %+v, want the prompt, then the note, then the kept turns", got[:3])
+	}
+	if kept := len(got) - 2; d.windowDropped != len(stored)-2-kept {
+		t.Fatalf("windowDropped = %d, want the dropped conversation only", d.windowDropped)
+	}
+	if err := derivationReproduces(stored, p, got); err != nil {
+		t.Fatalf("derivation must reproduce: %v", err)
+	}
+
+	c := historyWindowCut(stored, 4)
+	refs := []ContextRef{{Index: 1}, {Index: 2}}
+	rebaseRefs(refs, requestView{msgs: stored, head: c.sys, record: -1}, c)
+	if refs[0].Index != 4 || refs[1].Index != c.start {
+		t.Fatalf("refs = %+v, want the note at 4 and the first kept message at %d", refs, c.start)
 	}
 }

@@ -19,7 +19,8 @@ import (
 // SaveHistory before the loop starts so a crash mid-replay never leaves a
 // hybrid history. BeforeHooks fire with the recovered user message's
 // Content, matching the RunIteration contract. Per-session counters
-// (BudgetTracker, MaxToolCallsPerSession) are NOT rewound automatically.
+// (BudgetTracker) are NOT rewound automatically; MaxToolCallsPerRun counts
+// per Run, so the replay starts from zero.
 //
 // Usage:
 //
@@ -31,33 +32,53 @@ func (al *AgentLoop) Regenerate(ctx context.Context, sessionKey string) (iter.Se
 	if err != nil {
 		return nil, fmt.Errorf("agent: regenerate: load history: %w", err)
 	}
-	userIdx := lastUserIndex(existing)
-	if userIdx < 0 {
+	if lastUserIndex(existing) < 0 {
 		return nil, ErrNothingToRegenerate
 	}
-	userMsg := existing[userIdx]
-	prevAsstIdx := lastAssistantIndex(existing)
-	truncatedAt := history.SafeTruncate(existing, userIdx)
-	truncated := append([]history.Message(nil), existing[:truncatedAt]...)
-	al.saveSession(ctx, sessionKey, truncated)
-
-	firstFrame := regeneratedEvent(prevAsstIdx, truncatedAt)
 	emitThoughts := al.EmitThoughts
 	return func(yield func(StreamEvent) bool) {
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		if !yield(firstFrame) {
-			return
-		}
 		internalChan := make(chan StreamEvent, runIterationStreamBuffer)
-		go al.runLogicLoop(runCtx, sessionKey, userMsg, internalChan)
+		go al.regenerateLogicLoop(runCtx, sessionKey, internalChan)
 		yieldEvents(internalChan, yield, emitThoughts, cancel)
 	}, nil
 }
 
+// regenerateLogicLoop rewinds and replays under the session's run lock, so
+// the rewind is computed from the history as it stands once any run in
+// flight on the key has saved, never from a snapshot it would overwrite.
+func (al *AgentLoop) regenerateLogicLoop(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent) {
+	defer close(streamChan)
+	unlock, ok := al.lockSession(ctx, sessionKey, streamChan)
+	if !ok {
+		return
+	}
+	defer unlock()
+
+	existing, err := al.Sessions.History(ctx, sessionKey)
+	if err != nil {
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: regenerate: load history: %w", err))
+		return
+	}
+	userIdx := lastUserIndex(existing)
+	if userIdx < 0 {
+		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToRegenerate)
+		return
+	}
+	userMsg := existing[userIdx]
+	truncatedAt := history.SafeTruncate(existing, userIdx)
+	if err := al.saveSession(ctx, sessionKey, existing[:truncatedAt:truncatedAt]); err != nil {
+		al.emitTerminal(ctx, sessionKey, streamChan, err)
+		return
+	}
+	streamChan <- regeneratedEvent(lastAssistantIndex(existing), truncatedAt)
+	al.runTurn(ctx, sessionKey, userMsg, streamChan)
+}
+
 // Continue resumes the agent loop on sessionKey's current persisted history
 // without appending a new user message. Use it when the previous run hit
-// MaxIters / MaxToolCallsPerSession / a HITL timeout / a user-issued Stop
+// MaxIters / MaxToolCallsPerRun / a HITL timeout / a user-issued Stop
 // and the user wants the agent to keep going from where it left off.
 //
 // Returns ErrNothingToContinue when the session's last persisted message is
@@ -76,16 +97,11 @@ func (al *AgentLoop) Continue(ctx context.Context, sessionKey string) (iter.Seq[
 	if !canContinue(existing) {
 		return nil, ErrNothingToContinue
 	}
-	resumeFrom := len(existing) - 1
 
-	firstFrame := continuedEvent(resumeFrom)
 	emitThoughts := al.EmitThoughts
 	return func(yield func(StreamEvent) bool) {
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		if !yield(firstFrame) {
-			return
-		}
 		internalChan := make(chan StreamEvent, runIterationStreamBuffer)
 		go al.continueLogicLoop(runCtx, sessionKey, internalChan)
 		yieldEvents(internalChan, yield, emitThoughts, cancel)
@@ -98,6 +114,11 @@ func (al *AgentLoop) Continue(ctx context.Context, sessionKey string) (iter.Seq[
 // history safe before the next LLM call.
 func (al *AgentLoop) continueLogicLoop(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent) {
 	defer close(streamChan)
+	unlock, ok := al.lockSession(ctx, sessionKey, streamChan)
+	if !ok {
+		return
+	}
+	defer unlock()
 	ctx = WithSessionKey(ctx, sessionKey)
 
 	// Mirror runLogicLoop: per-Run cost accumulator fires on every
@@ -116,12 +137,19 @@ func (al *AgentLoop) continueLogicLoop(ctx context.Context, sessionKey string, s
 
 	msgs, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: continue: load history: %w", err)))
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: continue: load history: %w", err))
 		return
 	}
+	// History may have moved while this run waited for the session lock
+	// (a Run in flight answered the turn).
+	if !canContinue(msgs) {
+		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToContinue)
+		return
+	}
+	streamChan <- continuedEvent(len(msgs) - 1)
 	msgs = patchDanglingToolCalls(msgs)
-	if err := al.Sessions.SaveHistory(ctx, sessionKey, msgs); err != nil {
-		al.emit(ctx, sessionKey, streamChan, errEvent(fmt.Errorf("agent: continue: save history: %w", err)))
+	if err := al.saveSession(ctx, sessionKey, msgs); err != nil {
+		al.emitTerminal(ctx, sessionKey, streamChan, err)
 		return
 	}
 

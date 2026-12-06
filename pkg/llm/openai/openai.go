@@ -11,13 +11,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
+	"math/rand/v2"
 	"os"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
+	"github.com/hung12ct/gopheragent/pkg/llm/internal/retryafter"
 	"github.com/hung12ct/gopheragent/pkg/tools"
 	"github.com/sashabaranov/go-openai"
 )
@@ -219,11 +223,17 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 			IncludeUsage: true,
 		},
 	}
+	if len(openaiTools) > 0 && agent.NoToolCallsFromContext(ctx) {
+		req.ToolChoice = "none" // tools stay declared so the cached prefix holds
+	}
 	p.applySampling(&req)
 	req.ReasoningEffort = p.reasoningEffort(ctx)
-	stream, err := p.client.CreateChatCompletionStream(ctx, req)
+	// A failed status response's Retry-After lands in slot and is exposed
+	// through the error's RetryAfter() time.Duration method.
+	var slot retryafter.Slot
+	stream, err := p.client.CreateChatCompletionStream(retryafter.WithSlot(ctx, &slot), req)
 	if err != nil {
-		return agent.LLMResult{}, fmt.Errorf("openai streaming error: %w", classifyErr(err))
+		return agent.LLMResult{}, fmt.Errorf("openai streaming error: %w", retryafter.Wrap(classifyErr(err), slot.After))
 	}
 	defer stream.Close()
 
@@ -232,11 +242,6 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	var finishReason openai.FinishReason
 
 	// Accumulate parallel tool calls by index (OpenAI streams them split across chunks)
-	type toolCallAccum struct {
-		id   string
-		name string
-		args string
-	}
 	toolCallMap := map[int]*toolCallAccum{}
 
 	streamChan <- agent.Event(agent.ThoughtEvent{Message: "Analyzing with OpenAI..."})
@@ -256,6 +261,10 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 				PromptTokens:     response.Usage.PromptTokens,
 				CompletionTokens: response.Usage.CompletionTokens,
 				TotalTokens:      response.Usage.TotalTokens,
+			}
+			// prompt_tokens already includes the cached part.
+			if d := response.Usage.PromptTokensDetails; d != nil {
+				usage.CacheReadTokens = d.CachedTokens
 			}
 		}
 
@@ -292,24 +301,9 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		}
 	}
 
-	var pendingCalls []agent.PendingToolCall
-	indices := make([]int, 0, len(toolCallMap))
-	for k := range toolCallMap {
-		indices = append(indices, k)
-	}
-	sort.Ints(indices)
-	for _, idx := range indices {
-		tc := toolCallMap[idx]
-		pendingCalls = append(pendingCalls, agent.PendingToolCall{
-			ID:       tc.id,
-			Name:     tc.name,
-			ArgsJSON: tc.args,
-		})
-	}
-
 	result := agent.LLMResult{
 		Content:   finalContent,
-		ToolCalls: pendingCalls,
+		ToolCalls: pendingToolCalls(toolCallMap),
 		Usage:     usage,
 	}
 	// A response cut by the token cap or stopped by a content filter is a
@@ -324,6 +318,44 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		return result, err
 	}
 	return result, nil
+}
+
+// toolCallAccum gathers one streamed tool call; OpenAI splits a call's
+// fields across chunks keyed by index.
+type toolCallAccum struct {
+	id   string
+	name string
+	args string
+}
+
+// pendingToolCalls returns the accumulated calls in stream index order.
+// Arguments that are empty or whitespace-only (some compatible servers send
+// "" for a call without parameters) become "{}", so history stores a value
+// every provider can decode.
+//
+// Some compatible servers (Ollama and vLLM builds among them) also send an
+// empty or repeated id within one turn. Results are paired with calls by id,
+// so such a call gets a fresh one here; otherwise two calls would share one
+// result and the unanswered twin would fail the next request.
+func pendingToolCalls(acc map[int]*toolCallAccum) []agent.PendingToolCall {
+	if len(acc) == 0 {
+		return nil
+	}
+	indices := slices.Sorted(maps.Keys(acc))
+	calls := make([]agent.PendingToolCall, 0, len(indices))
+	for _, idx := range indices {
+		tc := acc[idx]
+		args := tc.args
+		if strings.TrimSpace(args) == "" {
+			args = "{}"
+		}
+		id := tc.id
+		if id == "" || slices.ContainsFunc(calls, func(c agent.PendingToolCall) bool { return c.ID == id }) {
+			id = "call_" + strconv.FormatUint(rand.Uint64(), 36)
+		}
+		calls = append(calls, agent.PendingToolCall{ID: id, Name: tc.name, ArgsJSON: args})
+	}
+	return calls
 }
 
 // applySampling stamps the configured temperature/top_p/seed onto req.
@@ -429,7 +461,7 @@ func partsFromMediaParts(caption string, parts []history.MediaPart) ([]openai.Ch
 			if url == "" && len(p.Data) > 0 {
 				mime := p.MIME
 				if mime == "" {
-					mime = "image/png"
+					mime = history.SniffImageMIME(p.Data)
 				}
 				url = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(p.Data)
 			}

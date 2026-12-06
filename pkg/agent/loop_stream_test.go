@@ -25,6 +25,7 @@ func (t *echoTool) Descriptor() tools.ToolDescriptor {
 		Name:                 t.name,
 		Description:          "echoes input",
 		RequiresConfirmation: t.confirm,
+		ReadOnly:             true,
 		Display:              tools.DefaultDisplay(t.name, "echoes input"),
 	}
 }
@@ -101,10 +102,10 @@ func TestRunIteration_ToolNotFound(t *testing.T) {
 	loop, _ := setup(provider)
 
 	resp, err := loop.RunIteration(context.Background(), "s1", "try missing tool")
-	// The loop emits an error event for the missing tool but continues to the next iteration.
-	// RunIteration captures the last error AND the subsequent content.
-	if err == nil {
-		t.Fatal("expected an error event for missing tool")
+	// An unknown tool is answered with a tool error the model reads; the run
+	// itself succeeds, so RunIteration reports no error.
+	if err != nil {
+		t.Fatalf("unknown tool must not fail the run: %v", err)
 	}
 	if resp != "fallback" {
 		t.Fatalf("expected 'fallback', got %q", resp)
@@ -569,20 +570,36 @@ func TestRunIteration_StructuredError_MaxIters(t *testing.T) {
 	}
 }
 
-func TestRunIteration_StructuredError_ToolNotFound(t *testing.T) {
+func TestRunIteration_ToolNotFoundIsAThoughtNotAnError(t *testing.T) {
 	provider := &scriptProvider{turns: []LLMResult{
 		{ToolCalls: []PendingToolCall{{ID: "c1", Name: "ghost", ArgsJSON: `{}`}}},
 		{Content: "fallback"},
 	}}
-	loop, _ := setup(provider)
+	loop, sm := setup(provider)
 
-	_, err := loop.RunIteration(context.Background(), "s1", "call ghost")
-	if !errors.Is(err, ErrToolNotFound) {
-		t.Fatalf("expected ErrToolNotFound, got: %v (type %T)", err, err)
+	evs := drainEvents(t, loop, "s1", "call ghost")
+	sawThought := false
+	for _, ev := range evs {
+		switch p := ev.Payload.(type) {
+		case ErrorEvent:
+			t.Fatalf("unknown tool must not emit a (terminal) ErrorEvent: %v", p.Err)
+		case ThoughtEvent:
+			sawThought = sawThought || strings.Contains(p.Message, "ghost")
+		}
 	}
-	var tfe *ToolNotFoundError
-	if !errors.As(err, &tfe) || tfe.ToolName != "ghost" {
-		t.Fatalf("expected ToolNotFoundError{ToolName:'ghost'}, got: %v", err)
+	if !sawThought {
+		t.Fatal("expected a ThoughtEvent naming the unknown tool")
+	}
+	msgs, _ := sm.History(context.Background(), "s1")
+	var toolMsg history.Message
+	for _, m := range msgs {
+		if m.Role == "tool" {
+			toolMsg = m
+		}
+	}
+	want := (&ToolNotFoundError{ToolName: "ghost"}).Error()
+	if !toolMsg.IsError || toolMsg.Content != want {
+		t.Fatalf("tool result should carry %q as an error, got %+v", want, toolMsg)
 	}
 }
 

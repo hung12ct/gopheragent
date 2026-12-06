@@ -168,10 +168,11 @@ func (sm *MySQLSessionManager) History(ctx context.Context, sessionKey string) (
 	systemPrompt = stampPromptVersion(sm.PromptVersion, systemPrompt)
 
 	if ok {
-		result := make([]Message, len(session.Messages))
-		copy(result, session.Messages)
-		if len(result) > 0 && result[0].Role == "system" {
-			result[0].Content = systemPrompt
+		result, prepended := withSystemPrompt(session.Messages, systemPrompt)
+		if prepended {
+			sm.mu.Lock()
+			sm.resetPersistedCountLocked(sessionKey)
+			sm.mu.Unlock()
 		}
 		return result, nil
 	}
@@ -207,10 +208,6 @@ func (sm *MySQLSessionManager) History(ctx context.Context, sessionKey string) (
 		return []Message{{Role: "system", Content: systemPrompt}}, nil
 	}
 
-	if len(msgs) > 0 && msgs[0].Role == "system" {
-		msgs[0].Content = systemPrompt
-	}
-
 	// Restore behavior summary from DB
 	if behaviorSQL.Valid && behaviorSQL.String != "" {
 		sm.mu.Lock()
@@ -218,14 +215,27 @@ func (sm *MySQLSessionManager) History(ctx context.Context, sessionKey string) (
 		sm.mu.Unlock()
 	}
 
-	result := make([]Message, len(msgs))
-	copy(result, msgs)
+	result, prepended := withSystemPrompt(msgs, systemPrompt)
 
 	sm.mu.Lock()
 	sm.sessions[sessionKey] = &Session{Key: sessionKey, Messages: msgs}
+	if prepended {
+		sm.resetPersistedCountLocked(sessionKey)
+	}
 	sm.mu.Unlock()
 
 	return result, nil
+}
+
+// resetPersistedCountLocked marks the MessageStore persisted count unknown
+// after History prepended a system prompt: every stored index shifts by
+// one, so the next Save must rewrite the whole range and drop any row past
+// it (0 would skip that delete and leave stale rows after a shorter save).
+// Caller holds sm.mu.
+func (sm *MySQLSessionManager) resetPersistedCountLocked(sessionKey string) {
+	if sm.MessageStore != nil {
+		sm.persistedCount[sessionKey] = -1
+	}
 }
 
 // SaveHistory atomically updates the in-memory cache and persists the row to

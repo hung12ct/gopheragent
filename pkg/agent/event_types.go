@@ -76,8 +76,8 @@ const (
 	// configured Compactor condensed older turns into a summary, or tried
 	// to and failed.
 	EventTypeCompacted StreamEventType = "compacted"
-	// EventTypeRunCost is emitted right before DoneEvent on Runs that
-	// produced a final answer. Carries rolled-up token usage and the
+	// EventTypeRunCost is emitted right before the terminal event
+	// (DoneEvent or ErrorEvent). Carries rolled-up token usage and the
 	// resolved dollar cost. Skipped only when neither a PriceTable is
 	// configured nor any provider reported a charge of its own.
 	EventTypeRunCost StreamEventType = "run_cost"
@@ -100,8 +100,8 @@ type LimitKind string
 const (
 	// LimitKindMaxIters: AgentLoop.MaxIters reached without a final answer.
 	LimitKindMaxIters LimitKind = "max_iters"
-	// LimitKindMaxToolCallsPerSession: cumulative tool-call cap exceeded.
-	LimitKindMaxToolCallsPerSession LimitKind = "max_tool_calls_per_session"
+	// LimitKindMaxToolCallsPerRun: cumulative tool-call cap exceeded.
+	LimitKindMaxToolCallsPerRun LimitKind = "max_tool_calls_per_run"
 	// LimitKindProviderMaxTokens: the LLM provider truncated the response
 	// because its per-call MaxTokens cap fired.
 	LimitKindProviderMaxTokens LimitKind = "provider_max_tokens"
@@ -154,9 +154,12 @@ func Event(p EventPayload) StreamEvent {
 	return StreamEvent{Type: p.eventType(), Payload: p}
 }
 
-// ContentEvent is assistant-produced text shown to the user.
+// ContentEvent is text shown to the user. Inline marks the output of a
+// tools.ToolDescriptor.Inline tool (an image URL, say) streamed for direct
+// rendering; it is tool output, not the model's answer.
 type ContentEvent struct {
-	Text string `json:"text"`
+	Text   string `json:"text"`
+	Inline bool   `json:"inline,omitempty"`
 }
 
 func (ContentEvent) isEventPayload()            {}
@@ -224,9 +227,12 @@ type UsageEvent struct {
 func (UsageEvent) isEventPayload()            {}
 func (UsageEvent) eventType() StreamEventType { return EventTypeUsage }
 
-// ErrorEvent signals a terminal failure for the current iteration. Err holds
-// the structured error (usable with errors.Is / errors.As); Message is its
-// string form for callers that only need display text.
+// ErrorEvent is terminal: it signals the failure that ends the run, and no
+// further events follow it. Recoverable problems the model is told about
+// (unknown tool, tool error, denied permission) are reported as tool results
+// plus ThoughtEvents instead. Err holds the structured error (usable with
+// errors.Is / errors.As); Message is its string form for callers that only
+// need display text.
 type ErrorEvent struct {
 	Err     error  `json:"-"`
 	Message string `json:"message"`
@@ -418,8 +424,9 @@ type CompactedEvent struct {
 func (CompactedEvent) isEventPayload()            {}
 func (CompactedEvent) eventType() StreamEventType { return EventTypeCompacted }
 
-// RunCostEvent is the typed payload of EventTypeRunCost. Emitted at
-// the end of a Run that produced any accounting, when a PriceTable is
+// RunCostEvent is the typed payload of EventTypeRunCost. Emitted just
+// before the terminal event (DoneEvent or ErrorEvent) of a Run that
+// produced any accounting, when a PriceTable is
 // configured or a provider reported a charge. Adopters surface USD on
 // the UI, push to billing telemetry, or alert on per-Run cost spikes
 // without re-aggregating UsageEvents themselves.
@@ -484,20 +491,25 @@ type ContextTraceEvent struct {
 	EstTokensAfter  int           `json:"est_tokens_after"`
 
 	// WindowStart and WindowDropped report a HistoryWindow cut: the
-	// request left out stored messages [WindowStart-WindowDropped,
-	// WindowStart), keeping the leading system messages and everything from
-	// WindowStart on. Both are zero when the window dropped nothing. The
-	// cut is request-only — those messages are still in Sessions.History.
+	// request kept the leading system messages and everything from
+	// WindowStart on, and left out WindowDropped messages before it. When
+	// the cut falls inside a turn longer than the window, the turn's
+	// opening user message (the last user message before WindowStart) is
+	// kept too, right after the system messages, and the left-out range is
+	// the rest of [WindowStart-WindowDropped-1, WindowStart). Both are zero
+	// when the window dropped nothing. The cut is request-only — those
+	// messages are still in Sessions.History.
 	WindowStart   int `json:"window_start,omitempty"`
 	WindowDropped int `json:"window_dropped,omitempty"`
 
 	// SummaryIndex is the stored index of the compaction record whose
 	// summary the request carried in place of every message before it (see
-	// WithCompactor), 0 when there was none. It annotates a trace emitted
-	// for another reason; a summary alone does not emit one, since every
-	// request of a compacted session carries it and CompactedEvent already
-	// reported the change.
-	SummaryIndex int `json:"summary_index,omitempty"`
+	// WithCompactor), nil when there was none. A pointer because a store
+	// trimmed from the front can hold the record at index 0. It annotates a
+	// trace emitted for another reason; a summary alone does not emit one,
+	// since every request of a compacted session carries it and
+	// CompactedEvent already reported the change.
+	SummaryIndex *int `json:"summary_index,omitempty"`
 }
 
 func (ContextTraceEvent) isEventPayload()            {}
@@ -511,16 +523,10 @@ func (ContextTraceEvent) eventType() StreamEventType { return EventTypeContextTr
 //
 // Fires only when at least one tool returned a tools.Degradation, and
 // annotates the turn's terminal rather than replacing it, so existing
-// consumers are unaffected. Position depends on how the turn ended:
-//
-//   - Final answer: emitted immediately BEFORE DoneEvent.
-//   - Cap or fatal error (MaxIters, tool-call cap, LLM failure): emitted
-//     by a deferred Run-level sweep, so it arrives AFTER the
-//     LimitExhaustedEvent / ErrorEvent frame.
-//
-// The second case matters: a consumer that tears down on the first error
-// frame will miss it. Drain the stream to completion if you need the
-// degradation record from failed turns — which is exactly the turn whose
+// consumers are unaffected. It always arrives BEFORE the terminal event,
+// DoneEvent on a final answer and ErrorEvent on a cap or fatal error
+// (after any LimitExhaustedEvent), so a consumer that stops at the
+// terminal event still sees it — failed turns are exactly the ones whose
 // unreliable state most needs repairing.
 //
 // Units lists every degradation of the Run in the order the tools raised
@@ -571,50 +577,71 @@ type ContinuedEvent struct {
 func (ContinuedEvent) isEventPayload()            {}
 func (ContinuedEvent) eventType() StreamEventType { return EventTypeContinued }
 
-// UnknownEvent wraps an event whose Type was not recognized. It preserves
-// the raw wire bytes so forward-compatible consumers can still inspect
-// events produced by a newer version of the framework.
+// UnknownEvent wraps an event whose payload this version cannot decode: a
+// Type it does not recognize (an event from a newer framework version) or a
+// known Type whose payload does not match its schema. RawJSON holds the
+// payload bytes verbatim, and MarshalJSON writes them back unchanged, so a
+// relay that decodes and re-emits events forwards them losslessly.
 type UnknownEvent struct {
-	OriginalType StreamEventType `json:"type"`
-	RawJSON      string          `json:"raw"`
+	OriginalType StreamEventType
+	RawJSON      json.RawMessage
 }
 
 func (UnknownEvent) isEventPayload()              {}
 func (u UnknownEvent) eventType() StreamEventType { return u.OriginalType }
 
+// MarshalJSON writes the original payload bytes back verbatim (null when
+// there were none), so the wire shape survives a decode/encode round trip.
+func (u UnknownEvent) MarshalJSON() ([]byte, error) {
+	if len(u.RawJSON) == 0 {
+		return []byte("null"), nil
+	}
+	return u.RawJSON, nil
+}
+
+// decodeAs decodes raw into a T. An absent payload yields the zero value;
+// a payload that does not match T's schema reports ok=false.
+func decodeAs[T EventPayload](raw []byte) (p T, ok bool) {
+	if len(raw) == 0 {
+		return p, true
+	}
+	return p, json.Unmarshal(raw, &p) == nil
+}
+
+// decodeOrUnknown decodes raw into a T, falling back to an UnknownEvent
+// carrying the raw bytes when they do not match T's schema.
+func decodeOrUnknown[T EventPayload](t StreamEventType, raw []byte) EventPayload {
+	if p, ok := decodeAs[T](raw); ok {
+		return p
+	}
+	return UnknownEvent{OriginalType: t, RawJSON: raw}
+}
+
 // decodePayload constructs a typed payload from a JSON-encoded blob and the
-// declared event type. Errors during inner decoding fall through to an
-// UnknownEvent carrying the raw bytes, so adopters using a forward-compatible
-// reader never crash on an unfamiliar type.
+// declared event type. An unrecognized type, or a payload that fails to
+// decode into its type, yields an UnknownEvent carrying the raw bytes, so a
+// forward-compatible reader never crashes and never sees a plausible-looking
+// event with silently zeroed fields. An absent payload decodes to the
+// type's zero value.
 func decodePayload(t StreamEventType, raw []byte) EventPayload {
 	switch t {
 	case EventTypeContent:
-		var p ContentEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ContentEvent](t, raw)
 	case EventTypeThought:
-		var p ThoughtEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ThoughtEvent](t, raw)
 	case EventTypeToolCall:
-		var p ToolCallEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ToolCallEvent](t, raw)
 	case EventTypeToolProgress:
-		var p ToolProgressEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ToolProgressEvent](t, raw)
 	case EventTypeActionRequired:
-		var p ActionRequiredEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ActionRequiredEvent](t, raw)
 	case EventTypeUsage:
-		var p UsageEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[UsageEvent](t, raw)
 	case EventTypeError:
-		var p ErrorEvent
-		_ = json.Unmarshal(raw, &p)
+		p, ok := decodeAs[ErrorEvent](raw)
+		if !ok {
+			return UnknownEvent{OriginalType: t, RawJSON: raw}
+		}
 		if p.Err == nil && p.Message != "" {
 			p.Err = fmt.Errorf("agent: %s", p.Message)
 		}
@@ -622,74 +649,46 @@ func decodePayload(t StreamEventType, raw []byte) EventPayload {
 	case EventTypeDone:
 		return DoneEvent{}
 	case EventTypeReflected:
-		var p ReflectedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ReflectedEvent](t, raw)
 	case EventTypeToolCallReady:
-		var p ToolCallReadyEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ToolCallReadyEvent](t, raw)
 	case EventTypeTaskList:
-		var p TaskListEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[TaskListEvent](t, raw)
 	case EventTypeMaxItersReached:
-		var p MaxItersReachedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[MaxItersReachedEvent](t, raw)
 	case EventTypeSessionCreated:
-		var p SessionCreatedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[SessionCreatedEvent](t, raw)
 	case EventTypeLimitExhausted:
-		var p LimitExhaustedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[LimitExhaustedEvent](t, raw)
 	case EventTypeHITLDenied:
-		var p HITLDeniedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[HITLDeniedEvent](t, raw)
 	case EventTypeHITLTimedOut:
-		var p HITLTimedOutEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[HITLTimedOutEvent](t, raw)
 	case EventTypeRegenerated:
-		var p RegeneratedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[RegeneratedEvent](t, raw)
 	case EventTypeContinued:
-		var p ContinuedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ContinuedEvent](t, raw)
 	case EventTypeMemoryLoaded:
-		var p MemoryLoadedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[MemoryLoadedEvent](t, raw)
 	case EventTypeMemoryConsolidated:
-		var p MemoryConsolidatedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[MemoryConsolidatedEvent](t, raw)
 	case EventTypeCompacted:
-		var p CompactedEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[CompactedEvent](t, raw)
 	case EventTypeRunCost:
-		var p RunCostEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[RunCostEvent](t, raw)
 	case EventTypeContextTrace:
-		var p ContextTraceEvent
-		_ = json.Unmarshal(raw, &p)
-		return p
+		return decodeOrUnknown[ContextTraceEvent](t, raw)
 	case EventTypeDegraded:
-		var p DegradedEvent
-		_ = json.Unmarshal(raw, &p)
+		p, ok := decodeAs[DegradedEvent](raw)
+		if !ok {
+			return UnknownEvent{OriginalType: t, RawJSON: raw}
+		}
 		if p.Err == nil && len(p.Units) > 0 {
 			p.Err = &DegradedError{Units: p.Units}
 		}
 		return p
 	default:
-		return UnknownEvent{OriginalType: t, RawJSON: string(raw)}
+		return UnknownEvent{OriginalType: t, RawJSON: raw}
 	}
 }
 

@@ -154,12 +154,20 @@ func WithMaxTokenBudget(n int) Option {
 //
 // The cut is request-only. Sessions.History keeps every message, and the
 // memory consolidator still reads the full transcript, so durable facts
-// from dropped turns survive through WithMemoryConsolidator. It always
-// starts at a user message, so tool calls stay paired with their results,
-// and it advances in steps of n/2 to keep the request prefix stable for
-// provider prompt caching; the request holds about n/2 to n messages, more
-// when a single turn is longer than n. Each cut is reported on
-// ContextTraceEvent (WindowStart, WindowDropped).
+// from dropped turns survive through WithMemoryConsolidator. It starts at
+// a user message, or, inside a turn longer than n (an agent's own tool
+// loop), at a round that opens after a complete tool result, with the
+// turn's user message kept right after the system messages; either way
+// tool calls stay paired with their results and the request opens with
+// the user. It advances in steps of n/2 to keep the request prefix stable
+// for provider prompt caching; the request holds about n/2 to n messages,
+// plus at most one round. Each cut is reported on ContextTraceEvent
+// (WindowStart, WindowDropped).
+//
+// A system message stored mid-conversation is a standing instruction: when
+// its turn is cut, the request still carries it, verbatim, right after the
+// system prompt (the newest 8 distinct ones). Put information true only at
+// one moment in WithDynamicContext instead, which is never stored.
 //
 // It composes with WithMaxTokenBudget: the window runs first, then the
 // budget passes trim payloads inside it.
@@ -175,6 +183,9 @@ func WithHistoryWindow(n int) Option {
 // history.Message.Compaction set) right before the first kept message.
 // Requests then carry the summary in the system prompt in place of
 // everything before the record; the summarized messages stay in history.
+// Standing instructions (system messages stored mid-conversation, the
+// newest 8 distinct ones) are not summarized: they are copied verbatim
+// after the record, so requests keep them as instructions.
 //
 // It costs one LLM call per ~n/2 messages, made before the turn's first
 // LLM call and reported on CompactedEvent. A failed call never fails the
@@ -234,8 +245,9 @@ func WithoutToolChainingHint() Option {
 
 // WithSpeculativeTools enables parallel speculation: when a provider
 // surfaces tool_call_ready mid-stream, the loop kicks off safe calls in
-// parallel with the remaining LLM stream. Eligibility excludes
-// HITL-gated tools, plan-mode tools, and <output_of:...>-dependent calls.
+// parallel with the remaining LLM stream. Only tools marked
+// tools.ToolDescriptor.ReadOnly are eligible; HITL-gated tools, plan-mode
+// tools, and <output_of:...>-dependent calls never are.
 // Default: false. Only Anthropic emits the mid-stream signal today.
 func WithSpeculativeTools(enable bool) Option {
 	return func(al *AgentLoop) { al.SpeculativeTools = enable }
@@ -293,11 +305,15 @@ func WithMaxParallelToolCalls(n int) Option {
 	return func(al *AgentLoop) { al.MaxParallelToolCalls = n }
 }
 
-// WithMaxToolCallsPerSession caps cumulative tool calls across all
-// iterations of a single Run. 0 (default) means unlimited. When the cap
-// trips, the loop emits LimitExhaustedEvent and saves history.
-func WithMaxToolCallsPerSession(n int) Option {
-	return func(al *AgentLoop) { al.MaxToolCallsPerSession = n }
+// WithMaxToolCallsPerRun caps cumulative tool calls across all
+// iterations of a single Run. 0 (default) means unlimited. No call runs
+// past the cap. Once it is reached the loop emits LimitExhaustedEvent and,
+// while an iteration is left, makes one closing LLM call with tool calls
+// forbidden so the run ends with an answer from the results it has. A
+// closing reply that is empty or still calls tools, or a cap reached on
+// the last iteration, ends the run with ErrMaxToolCallsPerRun.
+func WithMaxToolCallsPerRun(n int) Option {
+	return func(al *AgentLoop) { al.MaxToolCallsPerRun = n }
 }
 
 // WithRequestInvariant enables a per-call check at the LLM boundary that
@@ -315,8 +331,9 @@ func WithRequestInvariant(onViolation RequestViolationFunc) Option {
 }
 
 // WithoutAutoCacheSystem disables the auto-stamp of CacheHint=true on
-// the first system message of every LLM call. Default behavior is to
-// stamp (Anthropic prompt-cache prefix). Disable when you manage cache
+// the first system message and the last stored message of every LLM call.
+// Default behavior is to stamp both (Anthropic prompt-cache prefix plus a
+// rolling conversation breakpoint). Disable when you manage cache
 // breakpoints by hand.
 func WithoutAutoCacheSystem() Option {
 	return func(al *AgentLoop) { al.AutoCacheSystem = false }

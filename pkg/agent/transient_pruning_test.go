@@ -26,6 +26,7 @@ func TestPruning_DoesNotPersistTrimmedMessages(t *testing.T) {
 	// becomes a soft-trim candidate.
 	seed := []history.Message{
 		{Role: "system", Content: "be helpful"},
+		{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "c1", Name: "fetch", Arguments: "{}"}}},
 		{Role: "tool", ToolCallID: "c1", Content: bigContent},
 		{Role: "user", Content: "first"},
 		{Role: "assistant", Content: "ok"},

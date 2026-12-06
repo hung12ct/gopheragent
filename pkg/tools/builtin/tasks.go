@@ -280,6 +280,7 @@ type listTasksArgs struct{}
 func (t *ListTasksTool) Descriptor() tools.ToolDescriptor {
 	return tools.ToolDescriptor{
 		Name:        listTasksName,
+		ReadOnly:    true,
 		Description: listTasksDescription,
 		Parameters:  tools.SchemaFor[listTasksArgs](),
 		Display:     tools.DefaultDisplay(listTasksName, listTasksDescription),

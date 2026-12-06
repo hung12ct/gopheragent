@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/tools"
@@ -25,6 +27,7 @@ type reflectProvider struct {
 	// asked to review, so a test can prove a rejected round was rolled
 	// back before the next round saw the conversation.
 	critiqued []string
+	usage     TokenUsage // stamped on every call's result
 }
 
 // lastAssistant returns the content of the final assistant message, or ""
@@ -54,7 +57,7 @@ func (p *reflectProvider) GenerateStream(_ context.Context, msgs []history.Messa
 	if text != "" {
 		ch <- Event(ContentEvent{Text: text})
 	}
-	return LLMResult{Content: text}, nil
+	return LLMResult{Content: text, Usage: p.usage}, nil
 }
 
 func TestReflect_DisabledByDefault(t *testing.T) {
@@ -93,10 +96,11 @@ func TestReflect_RevisesFinalAnswer(t *testing.T) {
 	if got := len(p.capturedTools); got != 3 {
 		t.Fatalf("want 3 LLM calls (1 draft + 2 critiques), got %d", got)
 	}
-	// Reflection rounds must be invoked without a tool registry.
+	// Critique rounds offer the draft call's tools so the request prefix,
+	// tools included, stays cacheable.
 	for i := 1; i < len(p.capturedTools); i++ {
-		if p.capturedTools[i] {
-			t.Fatalf("critique call %d received tool registry; expected nil", i)
+		if p.capturedTools[i] != p.capturedTools[0] {
+			t.Fatalf("critique call %d tools = %v, draft call = %v", i, p.capturedTools[i], p.capturedTools[0])
 		}
 	}
 	// History should carry the revised answer, not the draft.
@@ -104,6 +108,45 @@ func TestReflect_RevisesFinalAnswer(t *testing.T) {
 	last := hist[len(hist)-1]
 	if last.Role != "assistant" || last.Content != "revised twice" {
 		t.Fatalf("history last msg: %+v", last)
+	}
+}
+
+// Critique rounds are billed like any call: their usage reaches the
+// stream and the run-cost total.
+func TestReflect_RoundUsageIsRecorded(t *testing.T) {
+	p := &reflectProvider{turns: []string{"draft", "r1", "r2"}, usage: TokenUsage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10}}
+	var usageEvents, costTokens int
+	loop := New(history.NewInMemSessionManager("sys"), tools.NewRegistry(), p,
+		WithPriceTable(PriceTable{"m": {InputPerMTokens: 1}}, "m"),
+		WithOnEvent(func(_ context.Context, _ string, ev StreamEvent) {
+			switch c := ev.Payload.(type) {
+			case UsageEvent:
+				usageEvents++
+			case RunCostEvent:
+				costTokens = c.Usage.TotalTokens
+			}
+		}),
+	)
+	loop.Reflect = 2
+	if _, err := loop.RunIteration(context.Background(), "s1", "q"); err != nil {
+		t.Fatalf("RunIteration: %v", err)
+	}
+	if usageEvents != 3 || costTokens != 30 {
+		t.Fatalf("usage events = %d, run cost tokens = %d; want 3 calls (draft + 2 rounds) and 30 tokens", usageEvents, costTokens)
+	}
+}
+
+func TestReflect_TrailingWhitespaceIsNotARevision(t *testing.T) {
+	// The revision is trimmed; the draft is compared trimmed too, so a model
+	// repeating an answer that ended in a newline revises nothing.
+	p := &reflectProvider{turns: []string{"stable\n", "stable"}}
+	loop := NewAgentLoop(history.NewInMemSessionManager("sys"), tools.NewRegistry(), p)
+	loop.Reflect = 1
+
+	for _, ev := range drainEvents(t, loop, "s1", "hi") {
+		if _, ok := ev.Payload.(ReflectedEvent); ok {
+			t.Fatal("a verbatim repeat of the draft must not emit ReflectedEvent")
+		}
 	}
 }
 
@@ -211,6 +254,57 @@ func TestReflect_ErrorAbortsButKeepsDraft(t *testing.T) {
 	}
 	if resp != "draft answer" {
 		t.Fatalf("want 'draft answer' after failed critique, got %q", resp)
+	}
+}
+
+// flakyCritiqueProvider answers "draft", fails the first critique call
+// with a transient error, then answers "revised".
+type flakyCritiqueProvider struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (p *flakyCritiqueProvider) GenerateStream(_ context.Context, _ []history.Message, _ *tools.Registry, ch chan<- StreamEvent) (LLMResult, error) {
+	p.mu.Lock()
+	n := p.calls
+	p.calls++
+	p.mu.Unlock()
+	text := "revised"
+	switch n {
+	case 0:
+		text = "draft"
+	case 1:
+		return LLMResult{}, errors.New("529 overloaded")
+	}
+	ch <- Event(ContentEvent{Text: text})
+	return LLMResult{Content: text}, nil
+}
+
+// A critique round goes through the same retry path as the main call, so
+// one transient failure does not ship the unreviewed answer.
+func TestReflect_RoundRetriesTransientFailure(t *testing.T) {
+	p := &flakyCritiqueProvider{}
+	loop, _ := setup(p)
+	loop.Reflect = 1
+	loop.Retry = &RetryConfig{MaxRetries: 2, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}
+
+	var answer string
+	var retrySource string
+	for ev := range loop.RunText(context.Background(), "s1", "q") {
+		switch c := ev.Payload.(type) {
+		case ReflectedEvent:
+			answer = c.Text
+		case ThoughtEvent:
+			if strings.Contains(c.Message, "Retrying") {
+				retrySource = ev.Source
+			}
+		}
+	}
+	if answer != "revised" {
+		t.Fatalf("adopted %q, want the retried round's revision", answer)
+	}
+	if retrySource != "reflect:1" {
+		t.Fatalf("retry thought source = %q, want the round's source", retrySource)
 	}
 }
 
@@ -367,6 +461,27 @@ func TestReflect_ScorerErrorDiscardsRevision(t *testing.T) {
 	}
 }
 
+// A non-finite score is unranked: a NaN revision must not be adopted, and
+// must not poison later comparisons (score <= NaN is always false).
+func TestReflect_ScorerNaNIsUnranked(t *testing.T) {
+	provider := &reflectProvider{turns: []string{"original", "nan", "worse"}}
+	loop, _ := setup(provider)
+	loop.Reflect = 2
+	loop.Scorer = scoreByAnswer(map[string]float64{
+		"original": 50,
+		"nan":      math.NaN(),
+		"worse":    10,
+	})
+
+	got, err := loop.RunIteration(context.Background(), "s1", "q")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "original" {
+		t.Fatalf("answer = %q, want the incumbent: NaN and lower scores must both lose", got)
+	}
+}
+
 func TestReflect_NoScorerKeepsLastWinsBehavior(t *testing.T) {
 	provider := &reflectProvider{turns: []string{"original", "second", "third"}}
 	loop, _ := setup(provider)
@@ -398,5 +513,34 @@ func TestReflect_AdoptedRoundCarriesItsScore(t *testing.T) {
 	}
 	if reflected[0].Score == nil || *reflected[0].Score != 7 || reflected[0].Round != 1 {
 		t.Fatalf("event = %+v, want round 1 scored 7", reflected[0])
+	}
+}
+
+// A critique round must stay inside the history window of the call it
+// reviews: sending the whole stored history overflows the context on
+// exactly the sessions the window exists for.
+func TestReflect_CritiqueRespectsHistoryWindow(t *testing.T) {
+	p := &reflectProvider{turns: []string{"draft", "revised"}}
+	sm := history.NewInMemSessionManager("sys")
+	ctx := context.Background()
+	var seed []history.Message
+	seed = append(seed, history.Message{Role: "system", Content: "sys"})
+	for i := range 20 {
+		seed = append(seed,
+			history.Message{Role: "user", Content: fmt.Sprintf("q%d", i)},
+			history.Message{Role: "assistant", Content: fmt.Sprintf("a%d", i)})
+	}
+	_ = sm.SaveHistory(ctx, "s1", seed)
+	loop := NewAgentLoop(sm, tools.NewRegistry(), p)
+	loop.Reflect = 1
+	loop.HistoryWindow = 4
+
+	if _, err := loop.RunIteration(ctx, "s1", "last"); err != nil {
+		t.Fatalf("RunIteration: %v", err)
+	}
+	draft, critique := p.lastMsgLens[0], p.lastMsgLens[1]
+	// The critique adds the answer and the prompt to the draft request.
+	if critique != draft+2 {
+		t.Fatalf("critique sent %d messages, want draft request %d + 2 (stored history is %d)", critique, draft, len(seed)+2)
 	}
 }

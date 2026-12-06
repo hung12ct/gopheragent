@@ -4,13 +4,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
+	"github.com/hung12ct/gopheragent/pkg/llm/internal/retryafter"
 	"google.golang.org/genai"
 )
 
 // classifyErr tags terminal authentication and configuration failures with
-// agent.ErrLLMAuth, leaving every other error untouched.
+// agent.ErrLLMAuth, RESOURCE_EXHAUSTED (429) with agent.ErrLLMRateLimited
+// and UNAVAILABLE (503) with agent.ErrLLMOverloaded, leaving every other
+// error untouched.
 //
 // An invalid key or an unauthorized project fails identically on every
 // attempt, so without the tag a retry loop burns a call budget against a
@@ -18,7 +23,11 @@ import (
 // inside this subpackage: consumers route on the sentinel without linking
 // genai.
 //
-// Returns err unchanged when it is nil or not an auth failure, so call
+// An error whose details carry a google.rpc.RetryInfo (Gemini's 429s do)
+// also gains a RetryAfter() time.Duration method, which the agent's retry
+// layer honors.
+//
+// Returns err unchanged when it is nil or matches none of these, so call
 // sites can wrap unconditionally.
 func classifyErr(err error) error {
 	if err == nil {
@@ -28,14 +37,34 @@ func classifyErr(err error) error {
 	if !errors.As(err, &apiErr) {
 		return err
 	}
+	err = retryafter.Wrap(err, retryDelay(apiErr.Details))
 	switch apiErr.Code {
 	// 401 is a bad or missing key. 403 covers both a key without access to
 	// the model and a Vertex project missing the API enablement, which is
 	// the more common misconfiguration of the two.
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMAuth, err)
+	case http.StatusTooManyRequests:
+		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMRateLimited, err)
+	case http.StatusServiceUnavailable:
+		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMOverloaded, err)
 	}
 	return err
+}
+
+// retryDelay returns the retryDelay of a google.rpc.RetryInfo detail, or 0.
+func retryDelay(details []map[string]any) time.Duration {
+	for _, d := range details {
+		if t, _ := d["@type"].(string); !strings.HasSuffix(t, "google.rpc.RetryInfo") {
+			continue
+		}
+		if v, ok := d["retryDelay"].(string); ok {
+			if delay, err := time.ParseDuration(v); err == nil {
+				return delay
+			}
+		}
+	}
+	return 0
 }
 
 // finishReasonErr returns an *agent.IncompleteResponseError unless the

@@ -170,6 +170,9 @@ func TestIsRetryable_ProviderStopClassification(t *testing.T) {
 		// A policy stop is deterministic: every retry reproduces it.
 		{"content blocked", ErrLLMContentBlocked, false},
 		{"wrapped content blocked", fmt.Errorf("gemini: %w", ErrLLMContentBlocked), false},
+		// A rejected key fails identically on every attempt.
+		{"auth", fmt.Errorf("anthropic: %w: 401", ErrLLMAuth), false},
+		{"context window", fmt.Errorf("anthropic: %w", ErrLLMContextWindow), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -177,5 +180,58 @@ func TestIsRetryable_ProviderStopClassification(t *testing.T) {
 				t.Fatalf("isRetryable(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
+	}
+}
+
+// delay must stay within [75%, 100%] of the capped exponential value and
+// must not write to the config: one RetryConfig is shared by every run.
+func TestRetryDelay_JitterBoundsAndNoMutation(t *testing.T) {
+	r := &RetryConfig{MaxDelay: 3 * time.Second} // BaseDelay unset: default 500ms
+	for attempt, want := range []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 3 * time.Second, 3 * time.Second} {
+		for range 50 {
+			if d := r.delay(attempt); d < want*3/4 || d > want {
+				t.Fatalf("delay(%d) = %v, want within [%v, %v]", attempt, d, want*3/4, want)
+			}
+		}
+	}
+	if r.BaseDelay != 0 {
+		t.Fatalf("delay mutated the shared config: BaseDelay = %v", r.BaseDelay)
+	}
+	if d := r.delay(200); d < 0 || d > r.MaxDelay {
+		t.Fatalf("delay(200) = %v, want capped at %v", d, r.MaxDelay)
+	}
+}
+
+// retryAfterErr is a provider status error carrying a Retry-After hint.
+type retryAfterErr struct{ after time.Duration }
+
+func (e retryAfterErr) Error() string             { return "429 rate limited" }
+func (e retryAfterErr) RetryAfter() time.Duration { return e.after }
+
+// A server's Retry-After wins over a shorter backoff, is found through
+// wrapping, and never exceeds MaxDelay.
+func TestRetryDelay_HonorsRetryAfter(t *testing.T) {
+	r := &RetryConfig{BaseDelay: time.Millisecond, MaxDelay: 10 * time.Second}
+	wrapped := fmt.Errorf("anthropic: %w", retryAfterErr{after: 3 * time.Second})
+	if d := r.retryDelay(0, wrapped); d != 3*time.Second {
+		t.Fatalf("delay = %v, want the 3s Retry-After", d)
+	}
+	if d := r.retryDelay(0, retryAfterErr{after: time.Hour}); d != r.MaxDelay {
+		t.Fatalf("delay = %v, want Retry-After capped at %v", d, r.MaxDelay)
+	}
+	if d := r.retryDelay(0, retryAfterErr{}); d > time.Millisecond {
+		t.Fatalf("delay = %v, want the backoff when Retry-After is absent", d)
+	}
+
+	p := &flakyProvider{failBefore: 1, transient: retryAfterErr{after: 20 * time.Millisecond}, finalText: "ok"}
+	loop, _ := setup(p)
+	var next time.Duration
+	loop.Retry = &RetryConfig{MaxRetries: 1, BaseDelay: time.Millisecond, MaxDelay: time.Second,
+		OnAttempt: func(_ context.Context, _ int, _ error, d time.Duration) { next = d }}
+	if _, err := loop.RunIteration(context.Background(), "s", "hi"); err != nil {
+		t.Fatalf("RunIteration: %v", err)
+	}
+	if next != 20*time.Millisecond {
+		t.Fatalf("loop waited %v, want the provider's Retry-After", next)
 	}
 }

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -17,6 +18,27 @@ func TestPriceTable_Compute(t *testing.T) {
 	// 1M * $3 + 500K * $15 / 1M = $3 + $7.5 = $10.5
 	if got != 10.5 {
 		t.Fatalf("expected $10.50, got %v", got)
+	}
+}
+
+func TestPriceTable_ComputePricesCacheTokens(t *testing.T) {
+	usage := TokenUsage{PromptTokens: 3_000_000, CacheReadTokens: 1_000_000, CacheWriteTokens: 1_000_000}
+	tests := []struct {
+		name    string
+		pricing ModelPricing
+		want    float64
+	}{
+		// 1M uncached * $3 + 1M read * $0.3 + 1M write * $3.75.
+		{"default multipliers", ModelPricing{InputPerMTokens: 3}, 7.05},
+		{"explicit multipliers", ModelPricing{InputPerMTokens: 3, CacheReadMultiplier: 0.5, CacheWriteMultiplier: 1}, 7.5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := PriceTable{"m": tt.pricing}.Compute("m", usage)
+			if diff := got - tt.want; diff > 1e-9 || diff < -1e-9 {
+				t.Fatalf("Compute = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -213,4 +235,36 @@ func (p *usageToolLoopingProvider) GenerateStream(_ context.Context, _ []history
 		ToolCalls: []PendingToolCall{{ID: "c1", Name: "unknown_tool", ArgsJSON: `{}`}},
 		Usage:     p.usage,
 	}, nil
+}
+
+// failingUsageProvider fails after the provider billed some tokens, as a
+// truncated or mid-stream-overloaded call does.
+type failingUsageProvider struct {
+	usage TokenUsage
+}
+
+func (p *failingUsageProvider) GenerateStream(_ context.Context, _ []history.Message, _ *tools.Registry, _ chan<- StreamEvent) (LLMResult, error) {
+	return LLMResult{Usage: p.usage}, errors.New("stream cut")
+}
+
+func TestRunCost_FailedCallUsageIsRecorded(t *testing.T) {
+	prov := &failingUsageProvider{usage: TokenUsage{PromptTokens: 80, CompletionTokens: 20, TotalTokens: 100}}
+	var usage, cost int
+	loop := New(history.NewInMemSessionManager("base"), tools.NewRegistry(), prov,
+		WithPriceTable(PriceTable{"m": {InputPerMTokens: 1, OutputPerMTokens: 2}}, "m"),
+		WithOnEvent(func(_ context.Context, _ string, ev StreamEvent) {
+			switch p := ev.Payload.(type) {
+			case UsageEvent:
+				usage += p.Usage.TotalTokens
+			case RunCostEvent:
+				cost += p.Usage.TotalTokens
+			}
+		}),
+	)
+	if _, err := loop.RunIteration(context.Background(), "s", "hi"); err == nil {
+		t.Fatal("want the provider error")
+	}
+	if usage != 100 || cost != 100 {
+		t.Fatalf("usage event %d tokens, run cost %d tokens; want the failed call's 100 in both", usage, cost)
+	}
 }

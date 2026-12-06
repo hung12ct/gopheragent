@@ -140,3 +140,13 @@ func TestGenerateStream_MixedRawAndPlainToolSchemas(t *testing.T) {
 		t.Fatalf("plain input_schema = %#v, want %#v", got["plain"], plainWire)
 	}
 }
+
+// A tool without parameters has nil Properties; "properties": null is not a
+// valid JSON Schema value, and the input_schema key itself is required.
+func TestGenerateStream_ToolSchemaWithoutPropertiesSendsEmptyObject(t *testing.T) {
+	got := requestInputSchemas(t, map[string]tools.ToolSchema{"ping": {Type: "object"}})["ping"]
+	want := map[string]any{"type": "object", "properties": map[string]any{}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("input_schema = %#v, want %#v", got, want)
+	}
+}

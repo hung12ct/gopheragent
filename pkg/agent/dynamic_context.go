@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 )
@@ -14,8 +13,11 @@ import (
 // Typical use cases: today's date, per-session feature flags, dynamic RAG
 // snippets, per-org prompt variants.
 //
-// Hot-path warning: called on every LLM invocation, which includes retries,
-// Reflect rounds, and every ReAct iteration within a single turn. Do no
+// Hot-path warning: called once per LLM request — every ReAct iteration
+// within a single turn, every retry attempt of it, and every Reflect
+// critique round (whose request is built the same way, so it carries the
+// context the answer was written with; the critique prompt follows the
+// dynamic message). Do no
 // synchronous I/O here — close over pre-computed state or cache externally
 // with a TTL. A function that does a DB round trip will multiply per-turn
 // latency by the iteration count.
@@ -67,17 +69,22 @@ func DynamicContextFuncFromContext(ctx context.Context) DynamicContextFunc {
 	return nil
 }
 
-// dynamicContextSentinel marks an already-injected block so we never
-// double-append on retries within the same iteration. The sentinel is an
-// HTML comment so it is inert to any LLM that surfaces it verbatim.
+// dynamicContextSentinel opens the injected block, so the request
+// invariant can tell the declared injection from content no re-derivation
+// accounts for. The sentinel is an HTML comment so it is inert to any LLM
+// that surfaces it verbatim.
 const dynamicContextSentinel = "<!-- dynamic-context -->"
 
 // withDynamicContext returns msgs augmented with the dynamic context block
 // when AgentLoop.DynamicContext is set and returns a non-empty string. The
 // addition is appended as a new user-role message at the tail, which keeps
 // the historical prefix byte-identical across turns so prompt-cache hits
-// survive dynamic-text rotation. Input slice is never mutated; sentinel
-// check ensures idempotency across retries within the same iteration.
+// survive dynamic-text rotation. Input slice is never mutated.
+//
+// It injects at most once by construction: every request, retries
+// included, is built afresh from the derived history, which never carries
+// the injection. No content scan, so stored text that quotes the sentinel
+// cannot switch the injection off.
 func (al *AgentLoop) withDynamicContext(ctx context.Context, sessionKey string, msgs []history.Message) []history.Message {
 	if al.DynamicContext == nil {
 		return msgs
@@ -85,11 +92,6 @@ func (al *AgentLoop) withDynamicContext(ctx context.Context, sessionKey string, 
 	addition := al.DynamicContext(ctx, sessionKey)
 	if addition == "" {
 		return msgs
-	}
-	for _, m := range msgs {
-		if strings.Contains(m.Content, dynamicContextSentinel) {
-			return msgs
-		}
 	}
 	tagged := dynamicContextSentinel + "\n" + addition
 	out := make([]history.Message, len(msgs), len(msgs)+1)
