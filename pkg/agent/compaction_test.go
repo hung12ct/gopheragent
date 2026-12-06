@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -403,5 +404,23 @@ func TestSplitCarriedSystem_CapsAndKeepsNewest(t *testing.T) {
 	plain := []history.Message{{Role: "user"}, {Role: "assistant"}}
 	if allocs := testing.AllocsPerRun(10, func() { splitCarriedSystem(plain) }); allocs != 0 {
 		t.Fatalf("span without system messages allocated %v times", allocs)
+	}
+}
+
+// After a compaction the carried notes open the tail. When the next cut
+// snaps back to the first user message after them (one long tool-loop
+// turn), only the notes lie before it: there is nothing to summarize, so
+// no compaction may run, or every Run would add a record and re-carry them.
+func TestPlanCompaction_NothingToFoldButCarriedNotes(t *testing.T) {
+	note := history.Message{Role: "system", Content: "Answer in English."}
+	stored := []history.Message{{Role: "system", Content: "sys"}, {Role: "user", Content: "old"}, compactionRecord("S1"), note, {Role: "user", Content: "task"}}
+	for i := range 10 {
+		id := fmt.Sprint("c", i)
+		stored = append(stored,
+			history.Message{Role: "assistant", ToolCalls: []history.ToolCall{{ID: id, Name: "t"}}},
+			history.Message{Role: "tool", ToolCallID: id, Content: "r"})
+	}
+	if p, ok := planCompaction(stored, 8); ok {
+		t.Fatalf("plan = %+v, want none: only carried notes precede the cut", p)
 	}
 }

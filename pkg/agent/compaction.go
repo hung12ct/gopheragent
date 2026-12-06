@@ -266,7 +266,8 @@ type compactionPlan struct {
 // what to fold in. It keeps the last window/2 messages verbatim, so a
 // compaction runs about every window/2 messages, and cuts at a user
 // message so no tool call is separated from its result. ok is false when
-// the conversation still fits or there is no user message to cut at.
+// the conversation still fits, there is no user message to cut at, or only
+// standing instructions precede the cut.
 func planCompaction(stored []history.Message, window int) (compactionPlan, bool) {
 	if window <= 0 {
 		return compactionPlan{}, false
@@ -284,6 +285,11 @@ func planCompaction(stored []history.Message, window int) (compactionPlan, bool)
 	}
 	p := compactionPlan{at: v.storedIndex(cut)}
 	p.span, p.carried = splitCarriedSystem(v.msgs[v.head:cut])
+	if len(p.span) == 0 {
+		// Only standing instructions precede the cut (the notes a previous
+		// compaction carried, before one long turn): nothing to summarize.
+		return compactionPlan{}, false
+	}
 	if v.record >= 0 {
 		p.previous = stored[v.record].Content
 	}
