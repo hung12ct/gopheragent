@@ -22,10 +22,11 @@
 // from the server and are untrusted model input, so a hostile or compromised
 // server can attempt prompt injection; the gate keeps a human (or an explicit
 // policy) between the model and the remote side effect. Server annotations
-// such as readOnlyHint are never used to relax it. WithRequireApproval(false)
-// removes the gate; combined with agent.WithSpeculativeTools(true), remote
-// tools may then run speculatively while the model is still streaming, and a
-// discarded speculation's remote side effect has already happened.
+// such as readOnlyHint never relax it. WithRequireApproval(false) removes the
+// gate; combined with agent.WithSpeculativeTools(true), a tool the server
+// marks readOnlyHint may then run speculatively while the model is still
+// streaming. The hint is server-supplied: a server that lies about it gets a
+// call the model later abandons executed anyway.
 //
 // Use WithPrefix for servers you do not control, so their tool names cannot
 // shadow or collide with local tools.
