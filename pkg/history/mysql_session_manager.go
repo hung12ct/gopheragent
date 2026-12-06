@@ -227,12 +227,14 @@ func (sm *MySQLSessionManager) History(ctx context.Context, sessionKey string) (
 	return result, nil
 }
 
-// resetPersistedCountLocked drops the MessageStore persisted-count hint after
-// History prepended a system prompt: every stored index shifts by one, so the
-// next Save must rewrite the whole range. Caller holds sm.mu.
+// resetPersistedCountLocked marks the MessageStore persisted count unknown
+// after History prepended a system prompt: every stored index shifts by
+// one, so the next Save must rewrite the whole range and drop any row past
+// it (0 would skip that delete and leave stale rows after a shorter save).
+// Caller holds sm.mu.
 func (sm *MySQLSessionManager) resetPersistedCountLocked(sessionKey string) {
 	if sm.MessageStore != nil {
-		sm.persistedCount[sessionKey] = 0
+		sm.persistedCount[sessionKey] = -1
 	}
 }
 

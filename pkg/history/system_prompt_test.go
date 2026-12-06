@@ -86,8 +86,8 @@ func TestMySQLHistory_KeepsCompactionHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkCompactionHeadKept(t, got, "PROMPT")
-	if n := sm.persistedCount["s"]; n != 0 {
-		t.Fatalf("persisted-count hint not reset after prepend: %d", n)
+	if n := sm.persistedCount["s"]; n >= 0 {
+		t.Fatalf("persisted-count hint = %d after prepend, want unknown (negative)", n)
 	}
 }
 

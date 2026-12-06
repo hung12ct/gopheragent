@@ -17,7 +17,10 @@ type MessageStore interface {
 	// count returned by the previous Save (or by Load on a fresh load) —
 	// implementations use it as a hint to skip rewriting messages already
 	// on disk. If the slice is shorter than knownPersistedCount the store
-	// must treat the change as a truncation and remove the orphan tail.
+	// must treat the change as a truncation and remove the orphan tail. A
+	// negative count means the rows on disk are unknown (every index
+	// shifted): the store rewrites the whole slice and removes any row
+	// past it.
 	// Returns the new persisted count (typically len(messages)).
 	Save(ctx context.Context, sessionKey string, messages []Message, knownPersistedCount int) (int, error)
 	// Load returns every message persisted for sessionKey, in order.
