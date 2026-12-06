@@ -82,3 +82,41 @@ func TestSessionLocks_CancelledWaiterAndCleanup(t *testing.T) {
 		t.Fatalf("lock map holds %d entries after release, want 0", n)
 	}
 }
+
+// Continue checks its precondition again once it holds the lock: a Run in
+// flight may have answered the turn while Continue waited.
+func TestContinue_RechecksUnderLock(t *testing.T) {
+	provider := &scriptProvider{turns: []LLMResult{{Content: "should not run"}}}
+	loop, sm := setup(provider)
+	ctx := context.Background()
+	open := []history.Message{{Role: "system", Content: "sys"}, {Role: "user", Content: "q"}}
+	sm.SaveHistory(ctx, "s1", open)
+
+	l, err := loop.runLocks.lock(ctx, "s1") // a Run in flight
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, err := loop.Continue(ctx, "s1")
+	if err != nil {
+		t.Fatalf("Continue: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		var gotErr error
+		for ev := range seq {
+			if p, ok := ev.Payload.(ErrorEvent); ok {
+				gotErr = p.Err
+			}
+		}
+		done <- gotErr
+	}()
+	sm.SaveHistory(ctx, "s1", append(open, history.Message{Role: "assistant", Content: "answered"}))
+	loop.runLocks.unlock("s1", l)
+
+	if err := <-done; !errors.Is(err, ErrNothingToContinue) {
+		t.Fatalf("err = %v, want ErrNothingToContinue", err)
+	}
+	if provider.idx != 0 {
+		t.Fatal("Continue called the LLM on an answered turn")
+	}
+}

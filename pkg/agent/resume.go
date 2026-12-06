@@ -32,7 +32,7 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 	if err != nil {
 		return nil, fmt.Errorf("agent: resume: load history: %w", err)
 	}
-	idx, pending := pendingToolTurn(existing)
+	_, pending := pendingToolTurn(existing)
 	if len(pending) == 0 {
 		return nil, ErrNothingToResume
 	}
@@ -43,14 +43,10 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 		}
 	}
 
-	firstFrame := continuedEvent(idx)
 	emitThoughts := al.EmitThoughts
 	return func(yield func(StreamEvent) bool) {
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		if !yield(firstFrame) {
-			return
-		}
 		internalChan := make(chan StreamEvent, runIterationStreamBuffer)
 		go al.resumeLogicLoop(runCtx, sessionKey, decisions, internalChan)
 		yieldEvents(internalChan, yield, emitThoughts, cancel)
@@ -113,6 +109,7 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToResume)
 		return
 	}
+	streamChan <- continuedEvent(idx)
 
 	st := &iterationState{
 		sessionKey: sessionKey,

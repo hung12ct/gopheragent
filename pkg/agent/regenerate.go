@@ -97,16 +97,11 @@ func (al *AgentLoop) Continue(ctx context.Context, sessionKey string) (iter.Seq[
 	if !canContinue(existing) {
 		return nil, ErrNothingToContinue
 	}
-	resumeFrom := len(existing) - 1
 
-	firstFrame := continuedEvent(resumeFrom)
 	emitThoughts := al.EmitThoughts
 	return func(yield func(StreamEvent) bool) {
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		if !yield(firstFrame) {
-			return
-		}
 		internalChan := make(chan StreamEvent, runIterationStreamBuffer)
 		go al.continueLogicLoop(runCtx, sessionKey, internalChan)
 		yieldEvents(internalChan, yield, emitThoughts, cancel)
@@ -145,6 +140,13 @@ func (al *AgentLoop) continueLogicLoop(ctx context.Context, sessionKey string, s
 		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: continue: load history: %w", err))
 		return
 	}
+	// History may have moved while this run waited for the session lock
+	// (a Run in flight answered the turn).
+	if !canContinue(msgs) {
+		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToContinue)
+		return
+	}
+	streamChan <- continuedEvent(len(msgs) - 1)
 	msgs = patchDanglingToolCalls(msgs)
 	if err := al.saveSession(ctx, sessionKey, msgs); err != nil {
 		al.emitTerminal(ctx, sessionKey, streamChan, err)
