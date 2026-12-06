@@ -797,6 +797,12 @@ func isFreshSessionHistory(msgs []history.Message) bool {
 // result of a call it ran itself) are accepted too. Any other role, notably
 // "assistant", ends the run with ErrInvalidInput and stores nothing.
 //
+// Runs on one session key (Run, Regenerate, Continue, Resume) take turns:
+// a second one waits for the first to finish, or for its own ctx to end.
+// The lock is not reentrant, so a hook, approval handler or tool must not
+// start a run on the key of the run that called it; it would wait for
+// itself. Sub-agents use their own key.
+//
 // Thought events are filtered when AgentLoop.EmitThoughts is false (default).
 // Errors are surfaced as ErrorEvent payloads in-stream; callers that want a
 // terminal Go error type-assert on the payload. For the blocking "return the
