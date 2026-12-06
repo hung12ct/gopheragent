@@ -10,7 +10,10 @@ import (
 )
 
 // classifyErr tags terminal authentication and configuration failures with
-// agent.ErrLLMAuth, leaving every other error untouched.
+// agent.ErrLLMAuth, a rate limit (429) with agent.ErrLLMRateLimited and an
+// overloaded backend (503) with agent.ErrLLMOverloaded, leaving every other
+// error untouched. A 429 for an exhausted quota (insufficient_quota) is a
+// billing state no retry fixes, so it is tagged ErrLLMAuth instead.
 //
 // An invalid key fails identically on every attempt, so without the tag a
 // retry loop burns a call budget against a deterministic config error and
@@ -18,7 +21,7 @@ import (
 // inside this subpackage: consumers route on the sentinel without linking
 // go-openai.
 //
-// Returns err unchanged when it is nil or not an auth failure, so call
+// Returns err unchanged when it is nil or matches none of these, so call
 // sites can wrap unconditionally.
 func classifyErr(err error) error {
 	if err == nil {
@@ -26,29 +29,35 @@ func classifyErr(err error) error {
 	}
 	var apiErr *openai.APIError
 	if errors.As(err, &apiErr) {
-		// 401 is a bad or missing key; 403 is a key that authenticates but
-		// lacks access to the model or project. Both are deterministic.
-		switch apiErr.HTTPStatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			return fmt.Errorf("openai: %w: %w", agent.ErrLLMAuth, err)
-		}
 		// Compat endpoints (Ollama, Groq, vLLM) frequently return the code
-		// without a usable HTTP status, so fall back to it rather than
+		// without a usable HTTP status, so check it first rather than
 		// misclassifying a genuine auth failure as transient.
 		if code, ok := apiErr.Code.(string); ok {
 			switch code {
-			case "invalid_api_key", "account_deactivated":
+			case "invalid_api_key", "account_deactivated", "insufficient_quota":
 				return fmt.Errorf("openai: %w: %w", agent.ErrLLMAuth, err)
 			}
 		}
-		return err
+		return classifyStatus(apiErr.HTTPStatusCode, err)
 	}
 	var reqErr *openai.RequestError
 	if errors.As(err, &reqErr) {
-		switch reqErr.HTTPStatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			return fmt.Errorf("openai: %w: %w", agent.ErrLLMAuth, err)
-		}
+		return classifyStatus(reqErr.HTTPStatusCode, err)
+	}
+	return err
+}
+
+// classifyStatus tags err by its HTTP status. 401 is a bad or missing key;
+// 403 is a key that authenticates but lacks access to the model or
+// project; both are deterministic.
+func classifyStatus(status int, err error) error {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("openai: %w: %w", agent.ErrLLMAuth, err)
+	case http.StatusTooManyRequests:
+		return fmt.Errorf("openai: %w: %w", agent.ErrLLMRateLimited, err)
+	case http.StatusServiceUnavailable:
+		return fmt.Errorf("openai: %w: %w", agent.ErrLLMOverloaded, err)
 	}
 	return err
 }

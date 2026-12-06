@@ -74,9 +74,9 @@ var (
 	ErrLLMAuth = errors.New("agent: LLM provider authentication or configuration failed")
 
 	// ErrLLMOverloaded and ErrLLMRateLimited classify a provider that is
-	// temporarily refusing work: the backend is overloaded (Anthropic 529,
-	// overloaded_error), or the caller exceeded its rate limit (429,
-	// rate_limit_error). Both are transient, unlike ErrLLMAuth, and a host
+	// temporarily refusing work: the backend is overloaded (Anthropic 529 or
+	// overloaded_error, OpenAI and Gemini 503), or the caller exceeded its
+	// rate limit (429 on every provider, Anthropic's rate_limit_error). Both are transient, unlike ErrLLMAuth, and a host
 	// can route them to back off or fail over to another provider instead of
 	// treating them as a broken request. Providers wrap the original error,
 	// so its details stay reachable through errors.As.

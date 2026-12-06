@@ -13,7 +13,9 @@ import (
 )
 
 // classifyErr tags terminal authentication and configuration failures with
-// agent.ErrLLMAuth, leaving every other error untouched.
+// agent.ErrLLMAuth, RESOURCE_EXHAUSTED (429) with agent.ErrLLMRateLimited
+// and UNAVAILABLE (503) with agent.ErrLLMOverloaded, leaving every other
+// error untouched.
 //
 // An invalid key or an unauthorized project fails identically on every
 // attempt, so without the tag a retry loop burns a call budget against a
@@ -42,6 +44,10 @@ func classifyErr(err error) error {
 	// the more common misconfiguration of the two.
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMAuth, err)
+	case http.StatusTooManyRequests:
+		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMRateLimited, err)
+	case http.StatusServiceUnavailable:
+		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMOverloaded, err)
 	}
 	return err
 }
