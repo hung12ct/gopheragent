@@ -23,9 +23,6 @@ type streamDrainer struct {
 	// iteration's tool-call budget (which applyToolCallBudget drops) never
 	// start.
 	ready int
-	// specSlots bounds concurrent speculations by MaxParallelToolCalls;
-	// nil when uncapped. Allocated on the first speculation only.
-	specSlots chan struct{}
 }
 
 // newStreamDrainer constructs a drainer for one LLM call.
@@ -106,12 +103,15 @@ func (d *streamDrainer) acquireSpecSlot() (release func(), ok bool) {
 	if n <= 0 {
 		return nil, true
 	}
-	if d.specSlots == nil {
-		d.specSlots = make(chan struct{}, n)
+	// The slots live on the iteration, not the drainer: a retried LLM call
+	// gets a new drainer while discarded speculations of the failed attempt
+	// may still be winding down, and they keep counting against the cap.
+	if d.st.specSlots == nil {
+		d.st.specSlots = make(chan struct{}, n)
 	}
 	select {
-	case d.specSlots <- struct{}{}:
-		slots := d.specSlots
+	case d.st.specSlots <- struct{}{}:
+		slots := d.st.specSlots
 		return func() { <-slots }, true
 	default:
 		return nil, false

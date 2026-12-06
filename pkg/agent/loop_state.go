@@ -20,6 +20,11 @@ type iterationState struct {
 	specMu     *sync.Mutex
 	tracker    *loopDetector
 	budget     toolCallBudget
+	// specSlots bounds concurrent speculations by MaxParallelToolCalls
+	// across the iteration's LLM attempts; nil when uncapped. Allocated on
+	// the first speculation, and used only by the drainer goroutine of the
+	// current attempt.
+	specSlots chan struct{}
 
 	// permVerdicts caches the permission verdict taken when a call was
 	// considered for speculation, keyed by call ID, so the wave executor

@@ -106,7 +106,7 @@ func (r *refSubstituter) run() (string, error) {
 	strStart, cursor := -1, 0
 	for i := 0; i < len(src); i++ {
 		c := src[i]
-		if c == '<' && !esc {
+		if c == '<' && !esc && strings.HasPrefix(src[i:], refOpen) {
 			if m := refAtPattern.FindStringSubmatchIndex(src[i:]); m != nil {
 				end := i + m[1]
 				id, path := src[i+m[2]:i+m[3]], ""
