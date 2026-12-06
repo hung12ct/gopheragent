@@ -2,6 +2,49 @@
 
 All notable changes to GopherAgent are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow [Semantic Versioning](https://semver.org/) — pre-1.0, breaking API changes only require a minor bump.
 
+## [v0.49.0] — 2026-12-06
+
+A correctness, cost and consistency pass over the loop, the providers, context management and tools.
+
+### Added
+
+- **Prompt-cache tokens are reported and priced.** `TokenUsage.CacheReadTokens` / `CacheWriteTokens` are filled by all three providers (`PromptTokens` still includes them), and `ModelPricing.CacheReadMultiplier` / `CacheWriteMultiplier` (defaults `DefaultCacheReadMultiplier` 0.1 and `DefaultCacheWriteMultiplier` 1.25) price them, so `RunCostEvent` no longer bills cached input at the full rate. (`pkg/agent/cost.go`, `pkg/llm/*`)
+- **`AutoCacheSystem` also caches the conversation.** A second breakpoint goes on the last stored message of each request, so a tool loop reads its history from the cache instead of paying full price for it on every call. Anthropic caps breakpoints at the API limit of four, keeping system ones first, then the newest. (`pkg/agent/llm_call.go`, `pkg/llm/anthropic`)
+- **LLM retries honor Retry-After.** Provider errors expose `RetryAfter() time.Duration`: Anthropic from the response header, OpenAI through the HTTP client, Gemini from `RetryInfo`. Backoff is jittered. (`pkg/agent/retry.go`, `pkg/llm/internal/retryafter`)
+- **`ErrLLMRateLimited` and `ErrLLMOverloaded`** tag 429 and overload responses (Anthropic 529 and in-stream errors, OpenAI and Gemini 503) on every provider, so a host can back off or fail over with `errors.Is`. An OpenAI `insufficient_quota` 429 is `ErrLLMAuth`, since no retry fixes it.
+- **`ErrLLMContextWindow` / `IncompleteContextWindow`** classify a context-window stop, which is not retried.
+- **`ErrSaveHistory`.** Every failed session save ends the run with it, before any tool runs whose call could not be recorded and instead of Done after an answer that was not stored. Each wave's results are saved before the next wave runs.
+- **`ErrToolPanicked`.** A panicking tool is recovered and reported as that call's error instead of crashing the process.
+- **`WithNoToolCalls(ctx)`** asks the provider to forbid tool calls while still declaring the tools, so the cached prefix holds: Anthropic and OpenAI `tool_choice: none`, Gemini function-calling mode `NONE`.
+- **`history.SniffImageMIME`.** Providers detect the image type from the bytes instead of assuming PNG.
+- **Anthropic keeps thinking across tool-loop turns.** Thinking blocks are stored in `ProviderMeta` (new on `LLMResult` and `history.Message`) and replayed, and thinking deltas stream as `ThoughtEvent`.
+- **`ContextChangeImagesDropped`.** When a request is still over `MaxTokenBudget` after the emergency prune, the images of older messages are replaced by a text note, reported with this reason.
+
+### Changed (breaking)
+
+- **`MaxToolCallsPerSession` is now `MaxToolCallsPerRun`.** The option, field, error (`ErrMaxToolCallsPerRun`) and limit kind (`max_tool_calls_per_run`) are renamed. The counter was always per `Run`. No call runs past the cap. When it is spent the loop emits `LimitExhaustedEvent`, then makes one closing call with tool calls forbidden and a transient note, so the run ends with an answer from the results it has. A closing reply that is empty or still calls tools ends the run with `ErrMaxToolCallsPerRun`.
+- **Speculative execution needs `ToolDescriptor.ReadOnly`** (also `FuncToolOpts.ReadOnly`). Only tools marked read-only start while the model is still streaming, and speculation now respects `MaxToolCallsPerTurn` and `MaxParallelToolCalls`. Speculations that no wave awaits are cancelled and reported. Built-in read-only tools are marked; MCP tools follow the server's `readOnlyHint`.
+- **Runs on one session key are serialized.** `Run`, `Regenerate`, `Continue` and `Resume` on the same key wait for each other (or for their ctx) instead of overwriting each other's history. The lock is per process and not reentrant: a hook, approval handler or tool must not start a run on its own key.
+- **`anthropic.DefaultMaxTokens` is a function of the model**, returning the family's output limit (capped at 64000, 32000 for unknown models) instead of a flat 8192. The Anthropic SDK's own retries are off; the agent's `RetryConfig` is the only retry layer.
+- **`ContextTraceEvent.SummaryIndex` is `*int`**, nil when no compaction record applies (index 0 is a valid record position).
+- **`UnknownEvent.RawJSON` is `json.RawMessage`** and re-marshals verbatim.
+- **`RunCostEvent` and degradation events arrive before the terminal event**, not after it.
+- **`RunIteration` returns only the final response's text**, not text streamed by earlier iterations.
+- **`Run` rejects an `assistant` or unknown role** with `ErrInvalidInput` and stores nothing.
+- **An unknown tool name is reported as a `ThoughtEvent`**, with the error returned to the model as the tool result, instead of an `ErrorEvent`.
+- **System messages after the conversation started stay in place.** Anthropic and Gemini used to hoist them into the system prompt, which reordered them and rewrote the cached prefix; they now go out as user text wrapped in `<system>` tags. Blank system messages are dropped.
+- **System messages stored mid-conversation are standing instructions.** When the history window or a compaction leaves their turn out, the newest 8 distinct ones are kept verbatim after the system prompt instead of being dropped or summarized. For information true only at one moment, use `WithDynamicContext`.
+
+### Fixed
+
+- **Loop:** loop detection counts model decisions in call order, per user turn. `Continue` re-checks its precondition once it holds the session lock. The soft landing is announced when `MaxIters` is below its margin. Retry no longer writes the shared `RetryConfig`, and auth errors are not retried. An LLM call is not retried after it announced tool calls. `RunIteration` no longer writes `EmitThoughts`. Usage of failed LLM calls and self-critique rounds is recorded. Self-critique reuses the reviewed request and its tools and retries transient failures. `<output_of:…>` references inside JSON strings are substituted correctly.
+- **Context:** the history window can cut inside a long tool loop, at a round start, keeping the task message. Dangling-call repair turns stray tool results into user text instead of breaking the session. The budget passes compound, spare the current round, never lengthen a tool result, and count images, text parts and tool definitions. A compactor summary cut by its token cap is kept. A leading compaction record is no longer overwritten by the system prompt.
+- **Anthropic:** consecutive same-role messages are merged. Empty text blocks and messages are dropped. A tool call cut by the token cap is dropped. A stream that ends without a stop reason is an error. Parameterless tools send an empty `properties`. Base64 `data:` URIs are sent as base64 images.
+- **OpenAI:** empty or repeated tool-call IDs get a unique ID. Empty tool arguments become `{}` on every provider.
+- **Gemini:** a round's function responses share one user turn.
+- **History:** the MySQL `MessageStore` no longer leaves stale rows after a prompt prepend followed by a shorter save.
+- **Tools:** `WithRateLimit` spreads a concurrent burst, and a cancelled wait no longer delays later calls. Schema validation is compiled once per wrap, accepts `null` for optional properties and reports JSON type names. `SchemaFor` panics on a recursive type instead of overflowing the stack. Argument truncation keeps UTF-8 intact.
+
 ## [v0.48.0] — 2026-11-30
 
 MCP servers as a tool source, and the core changes it needed.
@@ -773,6 +816,7 @@ Multi-user, long-running, audit-friendly chat surface — the foundation for sid
 - README section on the permission flow — documents `RequiresConfirmation` × `ConfirmHITL` × `Permissions` interaction.
 - Enum struct tag support in `tools.SchemaFor[T]()` — emit values into JSON-Schema's `enum` array so providers reject invalid values upstream.
 
+[v0.49.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.49.0
 [v0.48.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.48.0
 [v0.47.1]: https://github.com/hung12ct/gopheragent/releases/tag/v0.47.1
 [v0.47.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.47.0
