@@ -10,12 +10,12 @@ import "encoding/json"
 // If s is not valid JSON, it is returned unchanged so the cache key stays
 // stable even for malformed arguments.
 //
-// Note: numbers decode as float64, so extreme int64 values may lose precision
-// on round-trip. For cache-key purposes this is acceptable — two calls that
-// differ only by float64-representable precision are effectively the same.
+// Numbers keep their exact digits: two IDs above 2^53 that differ in the last
+// digit must not share a key, since a key match answers one call with the
+// other's result.
 func canonicalizeJSON(s string) string {
-	var v any
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
+	v, ok := decodeJSONNumber(s)
+	if !ok {
 		return s
 	}
 	b, err := json.Marshal(v)

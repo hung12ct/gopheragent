@@ -223,3 +223,54 @@ func TestToolCallProviderMetaSurvivesHistoryRoundTrip(t *testing.T) {
 		t.Fatalf("an empty ProviderMeta must be omitted from stored JSON: %s", raw)
 	}
 }
+
+// A policy that gates on an argument only a reference brings in must see the
+// resolved argument both when it parks the call and when it is answered.
+func TestDeferApprovals_CallGatedByAResolvedReference(t *testing.T) {
+	ctx := context.Background()
+	sm := history.NewInMemSessionManager("sys")
+	find := &pathTool{}
+	write := &sideEffectTool{name: "write"}
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{
+			{ID: "c1", Name: "find", ArgsJSON: `{}`},
+			{ID: "c2", Name: "write", ArgsJSON: `{"path":"<output_of:c1>"}`},
+			{ID: "c3", Name: "write", ArgsJSON: `{"path":"/etc/<output_of:c2>"}`},
+		}},
+		{Content: "done"},
+	}}, find, write)
+	rules := &PermissionRuleSet{}
+	if err := rules.AddConfirm(`write(*/etc/*)`); err != nil {
+		t.Fatal(err)
+	}
+	loop.Permissions = rules
+	if _, err := drain(loop.RunText(ctx, "s1", "go")); !errors.Is(err, ErrApprovalPending) {
+		t.Fatalf("terminal error = %v, want ErrApprovalPending", err)
+	}
+
+	// c3 matches the rule too, but nobody can judge it before c2 has run.
+	pending, err := loop.PendingApprovals(ctx, "s1")
+	if err != nil || len(pending) != 1 || pending[0].ID != "c2" || pending[0].ArgsJSON != `{"path":"/etc/passwd"}` {
+		t.Fatalf("PendingApprovals = %+v, %v; want c2 with its resolved path", pending, err)
+	}
+	seq, err := loop.Resume(ctx, "s1", map[string]bool{"c2": true})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if ids, err := drain(seq); !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "c3" {
+		t.Fatalf("after c2: ids=%v err=%v, want c3 to ask now", ids, err)
+	}
+	if write.runs.Load() != 1 {
+		t.Fatalf("write ran %d times, want 1", write.runs.Load())
+	}
+}
+
+type pathTool struct{}
+
+func (*pathTool) Descriptor() tools.ToolDescriptor {
+	return tools.ToolDescriptor{Name: "find", Description: "finds a path"}
+}
+
+func (*pathTool) Execute(context.Context, string) (tools.Result, error) {
+	return tools.Text("/etc/passwd"), nil
+}

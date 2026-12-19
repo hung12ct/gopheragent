@@ -32,11 +32,11 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 	if err != nil {
 		return nil, fmt.Errorf("agent: resume: load history: %w", err)
 	}
-	_, pending := pendingToolTurn(existing)
+	idx, pending := pendingToolTurn(existing)
 	if len(pending) == 0 {
 		return nil, ErrNothingToResume
 	}
-	open := al.approvalsIn(WithSessionKey(ctx, sessionKey), pending)
+	open := al.approvalsIn(WithSessionKey(ctx, sessionKey), existing[idx+1:], pending)
 	for id := range decisions {
 		if !containsCallID(open, id) {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownApproval, id)
@@ -57,20 +57,28 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 // still need a human decision, one entry per distinct call (identical
 // duplicates share the leader's decision). Use it after a restart to ask
 // the user again, or to route an incoming reply to Resume instead of Run.
+//
+// ArgsJSON has its <output_of:...> references resolved, as the call would
+// run. A call that refers to another call still without a result is left
+// out: its arguments are not known yet, and it asks once they are.
 func (al *AgentLoop) PendingApprovals(ctx context.Context, sessionKey string) ([]PendingToolCall, error) {
 	existing, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
 		return nil, fmt.Errorf("agent: pending approvals: load history: %w", err)
 	}
-	_, pending := pendingToolTurn(existing)
-	return al.approvalsIn(WithSessionKey(ctx, sessionKey), pending), nil
+	idx, pending := pendingToolTurn(existing)
+	return al.approvalsIn(WithSessionKey(ctx, sessionKey), existing[idx+1:], pending), nil
 }
 
 // approvalsIn filters pending down to the calls that wait on a decision:
 // duplicates folded into their leader, and calls the gate would not stop
-// (ungated calls from a later wave) left out.
-func (al *AgentLoop) approvalsIn(ctx context.Context, pending []PendingToolCall) []PendingToolCall {
-	leaders, _ := al.splitGatedDuplicates(pending)
+// (ungated calls from a later wave) left out. results are the turn's tool
+// results so far; the gate judges substituted arguments, so references are
+// resolved against them first.
+func (al *AgentLoop) approvalsIn(ctx context.Context, results []history.Message, pending []PendingToolCall) []PendingToolCall {
+	ws := seededWaveState(results, len(results))
+	ready := substituteWaveArgs(ws, pending, func(string, error) {})
+	leaders, _ := al.splitGatedDuplicates(ctx, ready)
 	var out []PendingToolCall
 	for _, tc := range leaders {
 		if al.needsApproval(ctx, tc) {

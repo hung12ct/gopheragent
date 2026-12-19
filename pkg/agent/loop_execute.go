@@ -67,7 +67,7 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 			}))
 		})
 
-		dispatch, dups := al.splitGatedDuplicates(substitutedWave)
+		dispatch, dups := al.splitGatedDuplicates(ctx, substitutedWave)
 		sem := al.toolCallSemaphore(len(dispatch))
 		var wg sync.WaitGroup
 		for _, tc := range dispatch {
@@ -120,13 +120,13 @@ type gatedDuplicate struct {
 	leaderID string
 }
 
-// splitGatedDuplicates removes calls to RequiresConfirmation tools that
-// repeat an earlier call in the wave with the same name and canonical args.
-// Models occasionally emit the same gated call twice in one turn; gating
-// each one asks the user the same question twice and, once approved, runs
-// the side effect twice. Ungated tools are left alone so read-only fan-out
-// keeps its existing behavior.
-func (al *AgentLoop) splitGatedDuplicates(wave []PendingToolCall) ([]PendingToolCall, []gatedDuplicate) {
+// splitGatedDuplicates removes gated calls that repeat an earlier call in
+// the wave with the same name and canonical args. Models occasionally emit
+// the same gated call twice in one turn; gating each one asks the user the
+// same question twice and, once approved, runs the side effect twice.
+// Ungated calls are left alone so read-only fan-out keeps its existing
+// behavior.
+func (al *AgentLoop) splitGatedDuplicates(ctx context.Context, wave []PendingToolCall) ([]PendingToolCall, []gatedDuplicate) {
 	if len(wave) < 2 {
 		return wave, nil
 	}
@@ -134,15 +134,15 @@ func (al *AgentLoop) splitGatedDuplicates(wave []PendingToolCall) ([]PendingTool
 	var dups []gatedDuplicate
 	var out []PendingToolCall
 	for i, tc := range wave {
-		tool, ok := al.Tools.Get(tc.Name)
-		if !ok || !tool.Descriptor().RequiresConfirmation {
+		if !sharesToolName(wave, i) {
 			if dups != nil {
 				out = append(out, tc)
 			}
 			continue
 		}
 		key := toolCacheKey(tc.Name, tc.ArgsJSON)
-		if leaderID, dup := seen[key]; dup {
+		leaderID, dup := seen[key]
+		if dup && al.foldsDuplicate(ctx, tc) {
 			if dups == nil {
 				out = append(make([]PendingToolCall, 0, len(wave)), wave[:i]...)
 			}
@@ -152,7 +152,9 @@ func (al *AgentLoop) splitGatedDuplicates(wave []PendingToolCall) ([]PendingTool
 		if seen == nil {
 			seen = make(map[string]string, 2)
 		}
-		seen[key] = tc.ID
+		if !dup {
+			seen[key] = tc.ID
+		}
 		if dups != nil {
 			out = append(out, tc)
 		}
@@ -161,6 +163,29 @@ func (al *AgentLoop) splitGatedDuplicates(wave []PendingToolCall) ([]PendingTool
 		return wave, nil
 	}
 	return out, dups
+}
+
+// sharesToolName reports whether another call in wave uses wave[i]'s tool,
+// so the common wave of distinct tools builds no argument keys.
+func sharesToolName(wave []PendingToolCall, i int) bool {
+	for j := range wave {
+		if j != i && wave[j].Name == wave[i].Name {
+			return true
+		}
+	}
+	return false
+}
+
+// foldsDuplicate reports whether a repeat of tc reuses the first call's
+// result: its tool always asks for confirmation, or the policy makes this
+// call ask. The policy is consulted only for an actual repeat.
+func (al *AgentLoop) foldsDuplicate(ctx context.Context, tc PendingToolCall) bool {
+	tool, ok := al.Tools.Get(tc.Name)
+	if !ok {
+		return false
+	}
+	return tool.Descriptor().RequiresConfirmation ||
+		(al.Permissions != nil && al.Permissions.Check(ctx, tc.Name, tc.ArgsJSON) == PermissionConfirm)
 }
 
 // copyDuplicateResults records each duplicate's reply as a copy of its

@@ -52,3 +52,9 @@ func TestToolCacheKey_DifferentName(t *testing.T) {
 		t.Fatal("different tool names must produce different keys")
 	}
 }
+
+func TestToolCacheKey_KeepsLargeIntegersApart(t *testing.T) {
+	if toolCacheKey("del", `{"id":9007199254740993}`) == toolCacheKey("del", `{"id":9007199254740992}`) {
+		t.Fatal("IDs above 2^53 that differ share a key")
+	}
+}
