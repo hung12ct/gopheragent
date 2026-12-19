@@ -555,8 +555,9 @@ func (HITLTimedOutEvent) isEventPayload()            {}
 func (HITLTimedOutEvent) eventType() StreamEventType { return EventTypeHITLTimedOut }
 
 // RegeneratedEvent is the typed payload of EventTypeRegenerated.
-// PreviousAssistantIndex is the index of the final assistant message in the
-// pre-regenerate history — UIs mark that bubble as superseded. TruncatedAt is
+// PreviousAssistantIndex is the index, in the pre-regenerate history, of the
+// final assistant message of the replayed turn — UIs mark that bubble as
+// superseded. It is -1 when the turn ended before any answer. TruncatedAt is
 // the length of the rewound prefix (msgs[:TruncatedAt] is what survived the
 // safe-boundary truncation).
 type RegeneratedEvent struct {

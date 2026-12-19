@@ -18,7 +18,8 @@ import (
 // history when no user message exists. The truncation is persisted via
 // SaveHistory before the loop starts so a crash mid-replay never leaves a
 // hybrid history. BeforeHooks fire with the recovered user message's
-// Content, matching the RunIteration contract. Per-session counters
+// Content before the truncation, so a refused Regenerate keeps the answer
+// it would have replaced. Per-session counters
 // (BudgetTracker) are NOT rewound automatically; MaxToolCallsPerRun counts
 // per Run, so the replay starts from zero.
 //
@@ -55,6 +56,7 @@ func (al *AgentLoop) regenerateLogicLoop(ctx context.Context, sessionKey string,
 		return
 	}
 	defer unlock()
+	ctx = WithSessionKey(ctx, sessionKey)
 
 	existing, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
@@ -67,13 +69,15 @@ func (al *AgentLoop) regenerateLogicLoop(ctx context.Context, sessionKey string,
 		return
 	}
 	userMsg := existing[userIdx]
-	truncatedAt := history.SafeTruncate(existing, userIdx)
-	if err := al.saveSession(ctx, sessionKey, existing[:truncatedAt:truncatedAt]); err != nil {
-		al.emitTerminal(ctx, sessionKey, streamChan, err)
+	if !al.passBeforeHooks(ctx, sessionKey, userMsg.Content, streamChan) {
 		return
 	}
-	streamChan <- regeneratedEvent(lastAssistantIndex(existing), truncatedAt)
-	al.runTurn(ctx, sessionKey, userMsg, streamChan)
+	truncatedAt := history.SafeTruncate(existing, userIdx)
+	rewind := &RegeneratedEvent{
+		PreviousAssistantIndex: supersededAnswerIndex(existing, userIdx),
+		TruncatedAt:            truncatedAt,
+	}
+	al.runTurn(ctx, sessionKey, existing[:truncatedAt:truncatedAt], userMsg, rewind, streamChan)
 }
 
 // Continue resumes the agent loop on sessionKey's current persisted history
@@ -146,20 +150,18 @@ func (al *AgentLoop) continueLogicLoop(ctx context.Context, sessionKey string, s
 		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToContinue)
 		return
 	}
+	if !al.passBeforeHooks(ctx, sessionKey, latestUserMessage(msgs), streamChan) {
+		return
+	}
 	streamChan <- continuedEvent(len(msgs) - 1)
 	msgs = patchDanglingToolCalls(msgs)
 	if err := al.saveSession(ctx, sessionKey, msgs); err != nil {
 		al.emitTerminal(ctx, sessionKey, streamChan, err)
 		return
 	}
+	ctx = al.withRunMemory(ctx, sessionKey, streamChan)
 
 	al.iterateMessages(ctx, sessionKey, streamChan, msgs)
-}
-
-// regeneratedEvent builds the typed transition frame emitted at the start of
-// a Regenerate stream.
-func regeneratedEvent(previousAssistantIndex, truncatedAt int) StreamEvent {
-	return Event(RegeneratedEvent{PreviousAssistantIndex: previousAssistantIndex, TruncatedAt: truncatedAt})
 }
 
 // continuedEvent builds the typed transition frame emitted at the start of a
@@ -178,11 +180,11 @@ func lastUserIndex(msgs []history.Message) int {
 	return -1
 }
 
-// lastAssistantIndex returns the highest index of an "assistant" message, or
-// -1 when none exists. Used to populate RegeneratedEvent.PreviousAssistantIndex
-// so UIs can mark the superseded bubble without scanning history themselves.
-func lastAssistantIndex(msgs []history.Message) int {
-	for i := len(msgs) - 1; i >= 0; i-- {
+// supersededAnswerIndex returns the index of the last assistant message
+// after the user message at userIdx, or -1 when that turn never got one: an
+// earlier turn's answer survives the rewind and is not superseded.
+func supersededAnswerIndex(msgs []history.Message, userIdx int) int {
+	for i := len(msgs) - 1; i > userIdx; i-- {
 		if msgs[i].Role == "assistant" {
 			return i
 		}

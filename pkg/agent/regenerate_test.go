@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
+	"github.com/hung12ct/gopheragent/pkg/memory"
 )
 
 // drainSeq collects every event from seq. Helper for Regenerate / Continue
@@ -215,5 +216,108 @@ func TestRegenerate_TruncationIsToolPairSafe(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestRegenerate_RefusedByHookKeepsTheAnswer(t *testing.T) {
+	ctx := context.Background()
+	loop, sm := setup(&scriptProvider{turns: []LLMResult{{Content: "first"}}})
+	if _, err := loop.RunIteration(ctx, "s1", "q"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	loop.BeforeHooks = []Hook{func(context.Context, string, string) error { return errors.New("slow down") }}
+
+	seq, err := loop.Regenerate(ctx, "s1")
+	if err != nil {
+		t.Fatalf("Regenerate: %v", err)
+	}
+	if _, err := drain(seq); !errors.Is(err, ErrHookRejected) {
+		t.Fatalf("err = %v, want ErrHookRejected", err)
+	}
+	if got, _ := sm.History(ctx, "s1"); len(got) != 3 || got[2].Content != "first" {
+		t.Fatalf("history = %+v, want it untouched", got)
+	}
+}
+
+func TestRegenerate_UnansweredTurnSupersedesNothing(t *testing.T) {
+	ctx := context.Background()
+	loop, sm := setup(&scriptProvider{turns: []LLMResult{{Content: "new"}, {Content: "new"}}})
+	for key, seed := range map[string][]history.Message{
+		"later": {{Role: "system", Content: "sys"}, {Role: "user", Content: "a"}, {Role: "assistant", Content: "b"}, {Role: "user", Content: "c"}},
+		"first": {{Role: "system", Content: "sys"}, {Role: "user", Content: "a"}},
+	} {
+		if err := sm.SaveHistory(ctx, key, seed); err != nil {
+			t.Fatal(err)
+		}
+		seq, err := loop.Regenerate(ctx, key)
+		if err != nil {
+			t.Fatalf("Regenerate: %v", err)
+		}
+		for i, ev := range drainSeq(seq) {
+			switch p := ev.Payload.(type) {
+			case RegeneratedEvent:
+				if i != 0 || p.PreviousAssistantIndex != -1 {
+					t.Errorf("%s: frame %d = %+v, want the first frame with index -1", key, i, p)
+				}
+			case SessionCreatedEvent:
+				t.Errorf("%s: announced an existing session as new", key)
+			}
+		}
+	}
+}
+
+// Continue and Resume are runs too: the policy gate and the memory notes
+// apply to them as they do to Run.
+func TestContinueAndResume_RunHooksAndLoadMemory(t *testing.T) {
+	ctx := context.Background()
+	store := memory.NewInMemStore()
+	if err := store.Put(ctx, "u", memory.Note{Key: "k", Content: "likes tea"}); err != nil {
+		t.Fatal(err)
+	}
+	seed := []history.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "wipe it"},
+		{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "c1", Name: "wipe", Arguments: `{}`}}},
+	}
+	for name, start := range map[string]func(*AgentLoop) (iter.Seq[StreamEvent], error){
+		"continue": func(al *AgentLoop) (iter.Seq[StreamEvent], error) { return al.Continue(ctx, "s1") },
+		"resume": func(al *AgentLoop) (iter.Seq[StreamEvent], error) {
+			return al.Resume(ctx, "s1", map[string]bool{"c1": true})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider := &capturingProvider{}
+			wipe := &sideEffectTool{name: "wipe", confirm: true}
+			loop, sm := setup(provider, wipe)
+			loop.Memory = store
+			loop.MemoryScopeFn = func(context.Context, string) string { return "u" }
+			if err := sm.SaveHistory(ctx, "s1", seed); err != nil {
+				t.Fatal(err)
+			}
+
+			var input string
+			loop.BeforeHooks = []Hook{func(_ context.Context, _, in string) error { input = in; return errors.New("no") }}
+			seq, err := start(loop)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := drain(seq); !errors.Is(err, ErrHookRejected) {
+				t.Fatalf("err = %v, want ErrHookRejected", err)
+			}
+			if got, _ := sm.History(ctx, "s1"); input != "wipe it" || len(got) != len(seed) || wipe.runs.Load() != 0 {
+				t.Fatalf("hook input %q, history %d messages, %d runs; want the user's text and nothing changed", input, len(got), wipe.runs.Load())
+			}
+
+			loop.BeforeHooks = nil
+			if seq, err = start(loop); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := drain(seq); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			if sys := provider.seenMsgs[0][0].Content; !strings.Contains(sys, "likes tea") {
+				t.Fatalf("system prompt %q lacks the memory notes", sys)
+			}
+		})
 	}
 }

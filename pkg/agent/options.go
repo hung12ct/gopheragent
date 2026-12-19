@@ -88,9 +88,9 @@ func WithEmitThoughts(emit bool) Option {
 	return func(al *AgentLoop) { al.EmitThoughts = emit }
 }
 
-// WithBeforeHook registers a hook that fires before every iteration. Hooks
-// can veto by returning a non-nil error (HookRejectedError surfaces it to
-// the stream). Multiple registrations append; hooks fire in registration
+// WithBeforeHook registers a hook that fires once at the start of every Run,
+// Regenerate, Continue and Resume. Hooks can veto by returning a non-nil
+// error (HookRejectedError surfaces it to the stream). See Hook. Multiple registrations append; hooks fire in registration
 // order. nil hooks are silently dropped.
 func WithBeforeHook(h Hook) Option {
 	return func(al *AgentLoop) {

@@ -21,7 +21,14 @@ import (
 	"github.com/hung12ct/gopheragent/pkg/tools"
 )
 
-// Hook defines a middleware function that runs before the agent loop.
+// Hook is a policy gate that runs once at the start of every run, before
+// anything is stored or spent; an error refuses the run and leaves the
+// session as it was. userInput is the text the run answers: the new message
+// for Run, the replayed one for Regenerate, and the latest stored user
+// message for Continue and Resume, so neither bypasses the gate.
+//
+// Except on Run, the history is already loaded when hooks fire, so a hook
+// that writes to the session's history then has its write overwritten.
 type Hook func(ctx context.Context, sessionKey string, userInput string) error
 
 // ConfirmFunc is called when a tool declares RequiresConfirmation().
@@ -510,7 +517,7 @@ type AgentLoop struct {
 	AutoCacheSystem bool
 
 	// Memory, when non-nil, enables cross-session note injection. On
-	// every Run the loop reads notes for the resolved scope (bounded
+	// every run the loop reads notes for the resolved scope (bounded
 	// by MemoryCfg), formats them with memory.FormatNotes, and
 	// appends the block to the system message via a sentinel-tagged
 	// path that's idempotent across LLM retries within an iteration
@@ -976,12 +983,6 @@ func (al *AgentLoop) runLogicLoop(ctx context.Context, sessionKey string, userMs
 		return
 	}
 	defer unlock()
-	al.runTurn(ctx, sessionKey, userMsg, streamChan)
-}
-
-// runTurn is runLogicLoop's body; the caller holds sessionKey's run lock
-// and closes streamChan.
-func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg history.Message, streamChan chan<- StreamEvent) {
 	ctx = WithSessionKey(ctx, sessionKey)
 	switch userMsg.Role {
 	case "user", "system", "tool":
@@ -990,19 +991,39 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg his
 		return
 	}
 
+	if !al.passBeforeHooks(ctx, sessionKey, userMsg.Content, streamChan) {
+		return
+	}
+	existing, err := al.Sessions.History(ctx, sessionKey)
+	if err != nil {
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: load history: %w", err))
+		return
+	}
+	al.runTurn(ctx, sessionKey, existing, userMsg, nil, streamChan)
+}
+
+// passBeforeHooks runs the BeforeHooks on input, the text the run answers.
+// On a refusal it ends the run and reports false. Every entry point calls it
+// before it changes the session. Hooks see text only; a message's Parts are
+// in session history once the run has stored it.
+func (al *AgentLoop) passBeforeHooks(ctx context.Context, sessionKey, input string, streamChan chan<- StreamEvent) bool {
 	for _, hook := range al.BeforeHooks {
 		if hook == nil {
 			continue
 		}
-		// Hooks predate multimodal input; pass the text Content so the
-		// existing string-based contract is preserved. Parts are visible
-		// in session history once SetHistory writes the message below.
-		if err := hook(ctx, sessionKey, userMsg.Content); err != nil {
+		if err := hook(ctx, sessionKey, input); err != nil {
 			al.emitTerminal(ctx, sessionKey, streamChan, &HookRejectedError{Cause: err})
-			return
+			return false
 		}
 	}
+	return true
+}
 
+// runTurn appends userMsg to existing and runs the turn. rewind is non-nil
+// for a Regenerate, whose existing is already cut: the cut is stored here,
+// once nothing can refuse the run any more. The caller has run the
+// BeforeHooks, holds sessionKey's run lock and closes streamChan.
+func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, existing []history.Message, userMsg history.Message, rewind *RegeneratedEvent, streamChan chan<- StreamEvent) {
 	// Per-Run cost accumulator: stashed on ctx so callLLM can bump it
 	// from any iteration without threading new params. emitTerminal
 	// reports it before every terminal event; the deferred emitCost is a
@@ -1020,34 +1041,17 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg his
 	ctx, sweepDegraded = al.installDegradationAccumulator(ctx, sessionKey, streamChan)
 	defer sweepDegraded()
 
-	// Load memory notes once per Run and stash on ctx; buildMsgsForLLM
-	// reads the cached value on every iteration so notes show up on every
-	// LLM call without re-hitting the Store. Persisted history is left
-	// untouched — session managers that rewrite the system prompt on read
-	// (e.g. InMem) would otherwise erase the injection between turns.
-	//
-	// Emits MemoryLoadedEvent with the resolved scope so adopters get an
-	// audit signal even when zero notes load (store error, fresh scope).
-	// Scope=="" means fail-closed (resolver returned "" — typically an
-	// unauthenticated request); skip the event entirely in that case so
-	// audit logs only record real attempts.
-	if scope, notes, count := al.loadMemoryForRun(ctx, sessionKey); scope != "" {
-		if notes != "" {
-			ctx = withMemoryNotes(ctx, notes)
+	if rewind != nil {
+		if err := al.saveSession(ctx, sessionKey, existing); err != nil {
+			al.emitTerminal(ctx, sessionKey, streamChan, err)
+			return
 		}
-		al.emit(ctx, sessionKey, streamChan, Event(MemoryLoadedEvent{
-			Scope:           scope,
-			NoteCount:       count,
-			EstimatedTokens: len(notes) / memoryCharsPerToken,
-		}))
+		streamChan <- Event(*rewind)
 	}
+	ctx = al.withRunMemory(ctx, sessionKey, streamChan)
 
-	existing, err := al.Sessions.History(ctx, sessionKey)
-	if err != nil {
-		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: load history: %w", err))
-		return
-	}
-	if isFreshSessionHistory(existing) {
+	// A rewind can leave only the system prompt, but the session is not new.
+	if rewind == nil && isFreshSessionHistory(existing) {
 		al.emit(ctx, sessionKey, streamChan, Event(SessionCreatedEvent{SessionKey: sessionKey}))
 	}
 	existing = al.compactHistory(ctx, sessionKey, streamChan, existing)

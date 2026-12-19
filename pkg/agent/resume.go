@@ -117,7 +117,11 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToResume)
 		return
 	}
+	if !al.passBeforeHooks(ctx, sessionKey, latestUserMessage(msgs), streamChan) {
+		return
+	}
 	streamChan <- continuedEvent(idx)
+	ctx = al.withRunMemory(ctx, sessionKey, streamChan)
 
 	st := &iterationState{
 		sessionKey: sessionKey,

@@ -119,6 +119,34 @@ func (al *AgentLoop) loadMemoryForRun(ctx context.Context, sessionKey string) (s
 	return scope, memory.FormatNotes(notes), len(notes)
 }
 
+// withRunMemory loads the memory notes for a run, whichever entry point
+// started it, and stashes them on ctx; buildMsgsForLLM reads the cached
+// value on every iteration so notes show up on every LLM call without
+// re-hitting the Store. Persisted history is left untouched — session
+// managers that rewrite the system prompt on read (e.g. InMem) would
+// otherwise erase the injection between turns.
+//
+// Emits MemoryLoadedEvent with the resolved scope so adopters get an audit
+// signal even when zero notes load (store error, fresh scope). Scope==""
+// means fail-closed (resolver returned "" — typically an unauthenticated
+// request); the event is skipped in that case so audit logs only record
+// real attempts.
+func (al *AgentLoop) withRunMemory(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent) context.Context {
+	scope, notes, count := al.loadMemoryForRun(ctx, sessionKey)
+	if scope == "" {
+		return ctx
+	}
+	if notes != "" {
+		ctx = withMemoryNotes(ctx, notes)
+	}
+	al.emit(ctx, sessionKey, streamChan, Event(MemoryLoadedEvent{
+		Scope:           scope,
+		NoteCount:       count,
+		EstimatedTokens: len(notes) / memoryCharsPerToken,
+	}))
+	return ctx
+}
+
 // loadMemoryNotes returns just the formatted block. Kept as a thin
 // wrapper so tests targeting the loader contract don't need to track
 // the scope/count return shape. Internal callers prefer
