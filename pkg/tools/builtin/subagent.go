@@ -97,7 +97,7 @@ func (t *CallSubAgentTool) Execute(ctx context.Context, inputJSON string) (tools
 	// agent name is fixed: input.AgentName is model-generated, and the name is
 	// a metric label, so a free-form value would make cardinality unbounded.
 	// The persona stays visible in the worker's session key on the span.
-	workerLoop.Configure(agent.WithTelemetryFromContext(ctx), agent.WithAgentName(subAgentTelemetryName))
+	workerLoop.Configure(agent.WithTelemetryFromContext(ctx), agent.WithPricingFromContext(ctx), agent.WithAgentName(subAgentTelemetryName))
 
 	instruction := fmt.Sprintf("[%s Sub-Agent Task]\n%s", input.AgentName, input.TaskDescription)
 

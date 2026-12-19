@@ -89,6 +89,29 @@ func (pt PriceTable) Compute(model string, usage TokenUsage) float64 {
 	return (weighted*p.InputPerMTokens + float64(out)*p.OutputPerMTokens) / 1_000_000
 }
 
+// pricingKey is the ctx-value key carrying the parent loop's pricing to the
+// sub-agent tools it runs.
+type pricingKey struct{}
+
+type pricing struct {
+	table PriceTable
+	model string
+}
+
+// WithPricingFromContext gives a sub-agent's loop the PriceTable and model of
+// the loop running the current tool, so the usage it forwards carries dollars
+// and counts against the parent's BudgetTracker.BudgetUSD. A worker on
+// another model is estimated at the parent's rates unless its provider
+// reports its own charge. It changes nothing when the parent has no table.
+func WithPricingFromContext(ctx context.Context) Option {
+	p, ok := ctx.Value(pricingKey{}).(pricing)
+	return func(al *AgentLoop) {
+		if ok {
+			al.PriceTable, al.PriceModel = p.table, p.model
+		}
+	}
+}
+
 // runCostKey is the ctx-value key for the per-Run usage accumulator.
 type runCostKey struct{}
 

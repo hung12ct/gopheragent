@@ -435,16 +435,17 @@ func (al *AgentLoop) runToolBody(ctx context.Context, st *iterationState, tool t
 }
 
 // toolCallContext carries what a running tool may use: progress and
-// sub-agent event forwarding (non-blocking, a slow reader drops them),
-// dynamic context, HITL and the call's correlation ID.
+// sub-agent event forwarding (non-blocking: a slow reader misses events, the
+// EventHandlers never do, since a budget counts on them), dynamic context,
+// HITL, pricing and the call's correlation ID.
 func (al *AgentLoop) toolCallContext(ctx context.Context, st *iterationState, toolName, callID string) context.Context {
 	forward := func(ev StreamEvent) {
 		select {
 		case st.streamChan <- ev:
-			for _, h := range al.EventHandlers {
-				safeCallHandler(h, ctx, st.sessionKey, ev)
-			}
 		default:
+		}
+		for _, h := range al.EventHandlers {
+			safeCallHandler(h, ctx, st.sessionKey, ev)
 		}
 	}
 	toolCtx := tools.WithProgressFunc(ctx, func(msg string) {
@@ -453,6 +454,9 @@ func (al *AgentLoop) toolCallContext(ctx context.Context, st *iterationState, to
 	toolCtx = WithDynamicContextFunc(toolCtx, al.DynamicContext)
 	toolCtx = WithConfirmHITL(toolCtx, al.ConfirmHITL)
 	toolCtx = WithConfirmHITLTimeout(toolCtx, al.ConfirmHITLTimeout)
+	if al.PriceTable != nil {
+		toolCtx = context.WithValue(toolCtx, pricingKey{}, pricing{table: al.PriceTable, model: al.PriceModel})
+	}
 	toolCtx = tools.WithToolCallID(toolCtx, callID)
 	return WithSubAgentEmitter(toolCtx, forward)
 }
