@@ -107,8 +107,9 @@ type Store interface {
 	// new state lands without a window where deletions and inserts are
 	// observable separately. CreatedAt timestamps are preserved when an
 	// incoming note's Key matches an existing one; new keys get a
-	// fresh CreatedAt. UpdatedAt is stamped on every entry. An empty
-	// slice clears the scope.
+	// fresh CreatedAt. UpdatedAt is stamped on every entry so that List
+	// returns the notes in the order given: the caller ranks them, and the
+	// loader keeps the first ones that fit. An empty slice clears the scope.
 	ReplaceAll(ctx context.Context, scope string, notes []Note) error
 }
 

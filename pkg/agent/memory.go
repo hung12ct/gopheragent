@@ -398,6 +398,7 @@ Curation rules:
 - MERGE notes that overlap (same fact, different wording → one note with the clearest phrasing).
 - ADD new durable facts, preferences, corrections, or learned mistakes the transcript reveals.
 - DROP notes that are session-specific or unlikely to apply again.
+- ORDER the notes most important first; when space is short, the last ones are left out.
 - Prefer fewer, denser, higher-signal notes over many overlapping ones.
 - Use STABLE, descriptive keys ("jira.default_workspace", not "pref_2026_05_20"). Prefer to overwrite an existing key by reusing it rather than inventing a new one for the same fact.
 
