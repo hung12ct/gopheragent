@@ -320,3 +320,10 @@ func contains(xs []string, x string) bool {
 	}
 	return false
 }
+
+func TestEventHandler_SkipsASpentBudget(t *testing.T) {
+	// A nil Emitter panics if the handler tries to record anything.
+	h := EventHandler(nil)
+	err := &agent.HookRejectedError{Cause: agent.ErrBudgetExhausted}
+	h(context.Background(), "s1", agent.Event(agent.ErrorEvent{Err: err, Message: err.Error()}))
+}

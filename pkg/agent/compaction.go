@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -89,6 +90,10 @@ type Compactor struct {
 	// MaxSummaryRunes caps the summary; longer output is cut. 0 applies
 	// a default of 6000.
 	MaxSummaryRunes int
+	// PriceModel is the key the summarizer's calls are priced under in the
+	// agent's PriceTable. Set it when LLM is not the agent's own model;
+	// empty uses the agent's PriceModel.
+	PriceModel string
 }
 
 var errEmptySummary = errors.New("agent: compactor: provider returned an empty summary")
@@ -234,6 +239,7 @@ func (al *AgentLoop) compactHistory(ctx context.Context, sessionKey string, stre
 	}
 	span, omitted := boundSpan(plan.span, compactionInputRunes)
 	summary, usage, err := al.Compactor.summarize(ctx, plan.previous, span)
+	al.recordUsage(ctx, sessionKey, streamChan, cmp.Or(al.Compactor.PriceModel, al.PriceModel), usage)
 	ev := CompactedEvent{Index: plan.at, Summarized: len(span), Omitted: omitted, Usage: usage}
 	if err != nil {
 		ev.Index, ev.Error = 0, err.Error()

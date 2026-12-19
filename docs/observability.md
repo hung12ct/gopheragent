@@ -264,8 +264,8 @@ Independently of OTLP, a `BudgetTracker` exposes per-session token usage as a
 Prometheus/OpenMetrics text endpoint:
 
 ```go
-bt := agent.NewBudgetTracker(100_000)
-loop.OnEvent(bt.Handler())
+bt := agent.NewBudgetTracker(100_000) // tokens per session; bt.BudgetUSD caps dollars
+loop := agent.New(sm, reg, provider, agent.WithBudget(bt))
 http.Handle("/metrics", agentmetrics.Handler(bt))
 ```
 

@@ -75,8 +75,10 @@ system prompt in place of everything before the record. Without
   never sent as a second one, because some providers keep only one. It is
   framed as a record of what was said, not instructions, and cannot close its
   own frame.
-- **Billable.** The summarizer runs on the compactor's own LLM, so its token
-  usage is reported on `CompactedEvent.Usage` and not in the turn's usage.
+- **Billed to the run.** The summarizer's usage is emitted as a `UsageEvent`
+  like any other call, so it counts in `RunCostEvent` and against a
+  `BudgetTracker`. `CompactedEvent.Usage` repeats it; add up one or the other.
+  Set `Compactor.PriceModel` when the summarizer is not the agent's model.
 
 The default prompt keeps goals and their status, established facts and
 decisions, open threads, exact identifiers (names, IDs, paths, amounts) and the

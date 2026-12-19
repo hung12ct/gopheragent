@@ -219,9 +219,13 @@ type ActionRequiredEvent struct {
 func (ActionRequiredEvent) isEventPayload()            {}
 func (ActionRequiredEvent) eventType() StreamEventType { return EventTypeActionRequired }
 
-// UsageEvent reports token accounting from the most recent LLM call.
+// UsageEvent reports token accounting from one LLM call the run made: a
+// main call, a self-critique round or a history compaction. USD is the
+// call's cost: what the provider billed (Usage.CostUSD), else the PriceTable
+// estimate, else zero.
 type UsageEvent struct {
 	Usage TokenUsage `json:"usage"`
+	USD   float64    `json:"usd,omitempty"`
 }
 
 func (UsageEvent) isEventPayload()            {}
@@ -407,8 +411,8 @@ func (MemoryConsolidatedEvent) eventType() StreamEventType { return EventTypeMem
 // failure). Summarized is how many messages the summarizer read; Omitted
 // is how many older ones were left out to bound its input, which only
 // happens on the first compaction of a long pre-existing session. Usage
-// is the summarizer call's token usage, reported here because it runs on
-// the Compactor's own LLM and is not part of the turn's usage events.
+// is the summarizer call's token usage; the same usage also arrives as a
+// UsageEvent, so add up one or the other.
 //
 // On failure Error is set and no record is written: the turn proceeds on
 // the previous summary plus the plain window, and the next Run retries.

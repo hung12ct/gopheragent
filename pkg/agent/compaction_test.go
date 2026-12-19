@@ -454,3 +454,29 @@ func TestPlanCompaction_CarriedNotesKeepTheCadence(t *testing.T) {
 		t.Fatalf("%d compactions over 30 turns, want about one per %d messages", compactions, window/2)
 	}
 }
+
+func TestCompactor_SpendCountsInTheRunAndTheBudget(t *testing.T) {
+	loop, sm := setup(&capturingProvider{})
+	loop.HistoryWindow = 8
+	loop.Compactor = &Compactor{LLM: &summaryProvider{summary: "s"}, PriceModel: "small"}
+	bt := NewBudgetTracker(0)
+	WithBudget(bt)(loop)
+	WithPriceTable(PriceTable{"big": {InputPerMTokens: 1e6}, "small": {InputPerMTokens: 1e4}}, "big")(loop)
+	if err := sm.SaveHistory(context.Background(), "s1", chatHistory(10)); err != nil {
+		t.Fatal(err)
+	}
+
+	var run RunCostEvent
+	for _, ev := range runCollect(t, loop, "s1", "hi") {
+		if p, ok := ev.Payload.(RunCostEvent); ok {
+			run = p
+		}
+	}
+	// The summarizer's 300 prompt tokens at the small model's rate.
+	if run.USD != 3 || run.Usage.TotalTokens != 340 {
+		t.Fatalf("RunCostEvent = %+v, want the summarizer's 340 tokens at $3", run)
+	}
+	if got := bt.Usage("s1"); got.TotalTokens != 340 || got.CostUSD != 3 {
+		t.Fatalf("budget usage = %+v, want the summarizer's", got)
+	}
+}

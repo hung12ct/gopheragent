@@ -174,7 +174,7 @@ func (a *reflectAttempt) call(ctx context.Context) (bool, error) {
 	res, err := a.al.LLM.GenerateStream(a.al.llmCallContext(ctx, a.st), a.msgs, a.st.reqTools, pChan)
 	close(pChan)
 	<-done
-	a.al.recordUsage(ctx, a.st, res.Usage)
+	a.al.recordUsage(ctx, a.st.sessionKey, a.st.streamChan, a.al.PriceModel, res.Usage)
 	a.res = res
 	return a.emitted, err
 }
