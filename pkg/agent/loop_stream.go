@@ -70,8 +70,8 @@ type SessionManager interface {
 // SessionForker is the optional capability for backends that support
 // forking a session at a given message index. Used by ForkAtLastUser and
 // any "branch this conversation" UI flow. Backends without forking simply
-// don't implement this interface; callers type-assert and report a clear
-// error when the capability is missing.
+// don't implement this interface; callers type-assert, and ForkAtLastUser
+// falls back to a load and a save.
 type SessionForker interface {
 	// Fork creates a new session whose message history is a copy of the first
 	// atIndex messages from sessionKey. atIndex is clamped to the source length
