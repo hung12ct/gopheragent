@@ -343,8 +343,8 @@ type AgentLoop struct {
 	OnToolResult ToolResultHook
 
 	// ToolSelector, when non-nil, filters the tool list presented to the LLM
-	// each turn by semantic similarity between the latest user message and
-	// tool descriptions. Reduces prompt-token cost and improves tool-choice
+	// by semantic similarity between the latest user message and tool
+	// descriptions. It selects once per run, at the first LLM call. Reduces prompt-token cost and improves tool-choice
 	// accuracy for large catalogs (50+ tools). See tools.NewSelector. A nil
 	// selector means every registered tool is presented every turn (default).
 	ToolSelector *tools.Selector
@@ -1176,14 +1176,15 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 
 	loopTracker := loopDetectorFromHistory(msgs)
 	totalToolCalls := 0
+	run := &runState{}
 	for iteration := 0; iteration < al.MaxIters; iteration++ {
-		scheduled, done := al.runIteration(ctx, sessionKey, streamChan, &msgs, iteration, loopTracker, al.toolCallBudgetFor(totalToolCalls))
+		scheduled, done := al.runIteration(ctx, sessionKey, streamChan, &msgs, iteration, loopTracker, al.toolCallBudgetFor(totalToolCalls), run)
 		if done {
 			return
 		}
 		totalToolCalls += scheduled
 		if al.MaxToolCallsPerRun > 0 && totalToolCalls >= al.MaxToolCallsPerRun {
-			al.closeAtToolCap(ctx, sessionKey, streamChan, &msgs, iteration+1, loopTracker, totalToolCalls)
+			al.closeAtToolCap(ctx, sessionKey, streamChan, &msgs, iteration+1, loopTracker, totalToolCalls, run)
 			return
 		}
 	}
@@ -1202,10 +1203,10 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 // than an error over work that succeeded. A closing reply that is empty or
 // still calls tools stores nothing and ends with ErrMaxToolCallsPerRun, as
 // does a cap spent on the last iteration.
-func (al *AgentLoop) closeAtToolCap(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector, used int) {
+func (al *AgentLoop) closeAtToolCap(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector, used int, run *runState) {
 	al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxToolCallsPerRun, al.MaxToolCallsPerRun, used))
 	if iteration < al.MaxIters {
-		al.runIteration(ctx, sessionKey, streamChan, msgs, iteration, tracker, toolCallBudget{runCap: al.MaxToolCallsPerRun, closing: true})
+		al.runIteration(ctx, sessionKey, streamChan, msgs, iteration, tracker, toolCallBudget{runCap: al.MaxToolCallsPerRun, closing: true}, run)
 		return
 	}
 	saveErr := al.saveSession(ctx, sessionKey, *msgs)

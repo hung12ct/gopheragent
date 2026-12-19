@@ -112,7 +112,7 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 	done := make(chan struct{})
 	go drainer.drain(pChan, done)
 
-	toolsForCall := al.selectToolsForCall(ctx, st.sessionKey, st.streamChan, msgs)
+	toolsForCall := al.selectToolsForCall(ctx, st, msgs)
 	st.reqMsgs, st.reqTools = msgs, toolsForCall
 	msgsForLLM := al.buildMsgsForLLM(ctx, st.sessionKey, st.iteration, msgs)
 	if al.RequestInvariant != nil {
@@ -154,26 +154,36 @@ func (al *AgentLoop) recordUsage(ctx context.Context, st *iterationState, u Toke
 }
 
 // selectToolsForCall picks the tool registry presented to the LLM for
-// the current call: starts from al.Tools, adds the exit_plan_mode
-// sentinel when plan mode is active, then optionally narrows via
-// ToolSelector. Selector errors fall back to the full registry with a
-// thought event for visibility.
-func (al *AgentLoop) selectToolsForCall(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs []history.Message) *tools.Registry {
+// the current call: al.Tools, narrowed by the ToolSelector when one is set,
+// plus exit_plan_mode while plan mode is active. The plan tool goes on after
+// the selection, which would otherwise drop it and leave the model no way
+// out of plan mode.
+func (al *AgentLoop) selectToolsForCall(ctx context.Context, st *iterationState, msgs []history.Message) *tools.Registry {
 	toolsForCall := al.Tools
-	if al.IsPlanMode(sessionKey) {
-		toolsForCall = withPlanModeTool(toolsForCall)
-	}
 	if al.ToolSelector != nil {
-		query := latestUserMessage(msgs)
-		if filtered, selErr := al.ToolSelector.SelectRegistry(ctx, query); selErr == nil && filtered != nil {
-			toolsForCall = filtered
-		} else if selErr != nil {
-			al.emit(ctx, sessionKey, streamChan, Event(ThoughtEvent{
-				Message: fmt.Sprintf("Tool selector error, falling back to full registry: %v", selErr),
-			}))
+		if st.run.selection == nil {
+			st.run.selection = al.runToolSelector(ctx, st, msgs)
 		}
+		toolsForCall = st.run.selection
+	}
+	if al.IsPlanMode(st.sessionKey) {
+		toolsForCall = withPlanModeTool(toolsForCall, al.Tools)
 	}
 	return toolsForCall
+}
+
+// runToolSelector embeds the latest user message and returns the matching
+// tools. A selector error falls back to the full registry, for the whole
+// run, with a thought event for visibility.
+func (al *AgentLoop) runToolSelector(ctx context.Context, st *iterationState, msgs []history.Message) *tools.Registry {
+	filtered, err := al.ToolSelector.SelectRegistry(ctx, latestUserMessage(msgs))
+	if err != nil {
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
+			Message: fmt.Sprintf("Tool selector error, falling back to full registry: %v", err),
+		}))
+		return al.Tools
+	}
+	return filtered
 }
 
 // buildMsgsForLLM produces the slice handed to LLM.GenerateStream by

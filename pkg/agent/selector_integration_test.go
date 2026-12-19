@@ -113,3 +113,60 @@ func (t *descTool) Descriptor() tools.ToolDescriptor {
 func (t *descTool) Execute(_ context.Context, _ string) (tools.Result, error) {
 	return tools.Result{}, nil
 }
+
+type countingEmbed struct {
+	keywordEmbed
+	calls int
+}
+
+func (e *countingEmbed) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	e.calls++
+	return e.keywordEmbed.Embed(ctx, texts)
+}
+
+// toolNameProvider runs scripted turns and records the tools each call offered.
+type toolNameProvider struct {
+	scriptProvider
+	seen []string
+}
+
+func (p *toolNameProvider) GenerateStream(ctx context.Context, msgs []history.Message, reg *tools.Registry, ch chan<- StreamEvent) (LLMResult, error) {
+	var names []string
+	for _, tl := range reg.All() {
+		names = append(names, tl.Descriptor().Name)
+	}
+	p.seen = append(p.seen, strings.Join(names, ","))
+	return p.scriptProvider.GenerateStream(ctx, msgs, reg, ch)
+}
+
+func TestAgentLoop_ToolSelector_SelectsOncePerRunAndKeepsThePlanTool(t *testing.T) {
+	ctx := context.Background()
+	provider := &toolNameProvider{scriptProvider: scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{{ID: "p1", Name: ExitPlanModeToolName, ArgsJSON: `{"plan":"- look"}`}}},
+		{ToolCalls: []PendingToolCall{{ID: "c1", Name: "get_weather", ArgsJSON: `{}`}}},
+		{Content: "sunny"},
+	}}}
+	loop, _ := setup(provider,
+		&descTool{name: "get_weather", desc: "returns the weather forecast"},
+		&descTool{name: "lookup_order", desc: "fetches order details"})
+	embed := &countingEmbed{}
+	sel, err := tools.NewSelector(ctx, loop.Tools, embed, 1)
+	if err != nil {
+		t.Fatalf("NewSelector: %v", err)
+	}
+	loop.ToolSelector = sel
+	loop.SetPlanMode("s1", true)
+	loop.ConfirmPlan = func(context.Context, PlanProposal) bool { return true }
+	embed.calls = 0
+
+	if _, err := loop.RunIteration(ctx, "s1", "weather?"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	want := []string{"exit_plan_mode,get_weather", "get_weather", "get_weather"}
+	if strings.Join(provider.seen, "|") != strings.Join(want, "|") {
+		t.Fatalf("tools offered = %q, want %q", provider.seen, want)
+	}
+	if embed.calls != 1 {
+		t.Fatalf("query embedded %d times in one run, want 1", embed.calls)
+	}
+}

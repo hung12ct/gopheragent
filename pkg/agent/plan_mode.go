@@ -73,15 +73,21 @@ func (t *planModeTool) Execute(_ context.Context, _ string) (tools.Result, error
 }
 
 // withPlanModeTool returns a registry that includes exit_plan_mode,
-// cloning the original only if the tool is not already registered.
-func withPlanModeTool(reg *tools.Registry) *tools.Registry {
+// cloning the original only if the tool is not already registered. The tool
+// is the host's own when all, the unfiltered registry, has one (it may take
+// a structured plan), else the built-in.
+func withPlanModeTool(reg, all *tools.Registry) *tools.Registry {
 	if _, ok := reg.Get(ExitPlanModeToolName); ok {
 		return reg
+	}
+	var planTool tools.Tool = &planModeTool{}
+	if custom, ok := all.Get(ExitPlanModeToolName); ok {
+		planTool = custom
 	}
 	clone := reg.Clone()
 	// Failure means exit_plan_mode landed in reg between Get and Clone; the
 	// clone then already carries it, which is the desired state.
-	_ = clone.Register(&planModeTool{})
+	_ = clone.Register(planTool)
 	return clone
 }
 
