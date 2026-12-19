@@ -321,3 +321,47 @@ func TestContinueAndResume_RunHooksAndLoadMemory(t *testing.T) {
 		})
 	}
 }
+
+// saveSpy records the role of the last message of each save.
+type saveSpy struct {
+	SessionManager
+	tails []string
+}
+
+func (s *saveSpy) SaveHistory(ctx context.Context, key string, msgs []history.Message) error {
+	s.tails = append(s.tails, msgs[len(msgs)-1].Role)
+	return s.SessionManager.SaveHistory(ctx, key, msgs)
+}
+
+func TestRegenerate_NeverStoresHistoryWithoutTheQuestion(t *testing.T) {
+	ctx := context.Background()
+	loop, sm := setup(&scriptProvider{turns: []LLMResult{{Content: "a1"}, {Content: "a2"}}})
+	if _, err := loop.RunIteration(ctx, "s1", "q"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	regenerate := func() error {
+		seq, err := loop.Regenerate(ctx, "s1")
+		if err != nil {
+			t.Fatalf("Regenerate: %v", err)
+		}
+		_, err = drain(seq)
+		return err
+	}
+
+	loop.Sessions = &failingSaves{InMemSessionManager: sm}
+	if err := regenerate(); !errors.Is(err, ErrSaveHistory) {
+		t.Fatalf("err = %v, want ErrSaveHistory", err)
+	}
+	if got, _ := sm.History(ctx, "s1"); len(got) != 3 || got[2].Content != "a1" {
+		t.Fatalf("history = %+v, want it untouched", got)
+	}
+
+	spy := &saveSpy{SessionManager: sm}
+	loop.Sessions = spy
+	if err := regenerate(); err != nil {
+		t.Fatalf("regenerate: %v", err)
+	}
+	if len(spy.tails) != 2 || spy.tails[0] != "user" || spy.tails[1] != "assistant" {
+		t.Fatalf("saves ended with %v, want [user assistant]", spy.tails)
+	}
+}

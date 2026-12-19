@@ -1026,8 +1026,9 @@ func (al *AgentLoop) passBeforeHooks(ctx context.Context, sessionKey, input stri
 }
 
 // runTurn appends userMsg to existing and runs the turn. rewind is non-nil
-// for a Regenerate, whose existing is already cut: the cut is stored here,
-// once nothing can refuse the run any more. The caller has run the
+// for a Regenerate, whose existing is already cut. The cut is stored in the
+// same save as userMsg, so a failed save or a crash leaves the old history,
+// never one without the user's message. The caller has run the
 // BeforeHooks, holds sessionKey's run lock and closes streamChan.
 func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, existing []history.Message, userMsg history.Message, rewind *RegeneratedEvent, streamChan chan<- StreamEvent) {
 	// Per-Run cost accumulator: stashed on ctx so callLLM can bump it
@@ -1052,10 +1053,6 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, existing []
 		return
 	}
 	if rewind != nil {
-		if err := al.saveSession(ctx, sessionKey, existing); err != nil {
-			al.emitTerminal(ctx, sessionKey, streamChan, err)
-			return
-		}
 		streamChan <- Event(*rewind)
 	}
 	ctx = al.withRunMemory(ctx, sessionKey, streamChan)

@@ -15,9 +15,10 @@ import (
 // superseded before replacement content arrives.
 //
 // Returns ErrNothingToRegenerate (and a nil iterator) without touching
-// history when no user message exists. The truncation is persisted via
-// SaveHistory before the loop starts so a crash mid-replay never leaves a
-// hybrid history. BeforeHooks fire with the recovered user message's
+// history when no user message exists. The truncation and the replayed
+// message are persisted in one SaveHistory before the first LLM call. If
+// that save fails, the stream ends with ErrSaveHistory after the Regenerated
+// frame and the old history, its answer included, still stands. BeforeHooks fire with the recovered user message's
 // Content before the truncation, so a refused Regenerate keeps the answer
 // it would have replaced. Per-session counters
 // (BudgetTracker) are NOT rewound automatically; MaxToolCallsPerRun counts
