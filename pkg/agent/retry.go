@@ -156,7 +156,8 @@ func (r *RetryConfig) maxDelay() time.Duration {
 // message the adapter cannot render (the same bytes fail the same way), and
 // an auth or configuration rejection (a bad key fails every attempt), and a
 // context-window stop (the same request overflows the same window; the fix
-// is a smaller request, not another attempt).
+// is a smaller request, not another attempt), and a BeforeLLMHook refusal
+// (no call was made; a spent budget stays spent).
 func isRetryable(err error) bool {
 	if err == nil {
 		return false
@@ -166,5 +167,6 @@ func isRetryable(err error) bool {
 		!errors.Is(err, ErrLLMContentBlocked) &&
 		!errors.Is(err, ErrUnrenderablePart) &&
 		!errors.Is(err, ErrLLMAuth) &&
+		!errors.Is(err, ErrHookRejected) &&
 		!errors.Is(err, ErrLLMContextWindow)
 }

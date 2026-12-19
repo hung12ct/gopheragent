@@ -102,8 +102,8 @@ func WithBeforeHook(h Hook) Option {
 }
 
 // WithBeforeLLMHook registers a per-call gate that fires right before every
-// GenerateStream invocation (including retries). Return non-nil to abort
-// the iteration — typical use is per-session spend caps via
+// GenerateStream invocation (including retries and self-critique rounds).
+// Return non-nil to refuse the call — typical use is per-session spend caps via
 // BudgetTracker.Guard.
 func WithBeforeLLMHook(h BeforeLLMHook) Option {
 	return func(al *AgentLoop) {

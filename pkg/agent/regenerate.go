@@ -161,7 +161,7 @@ func (al *AgentLoop) continueLogicLoop(ctx context.Context, sessionKey string, s
 	}
 	ctx = al.withRunMemory(ctx, sessionKey, streamChan)
 
-	al.iterateMessages(ctx, sessionKey, streamChan, msgs)
+	al.iterateMessages(ctx, sessionKey, streamChan, msgs, &runState{})
 }
 
 // continuedEvent builds the typed transition frame emitted at the start of a

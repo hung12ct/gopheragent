@@ -142,7 +142,7 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 	if done, _ := al.recordToolTurn(ctx, st, &turn, calls, nil, ws); done {
 		return
 	}
-	al.iterateMessages(ctx, sessionKey, streamChan, turn)
+	al.iterateMessages(ctx, sessionKey, streamChan, turn, &runState{})
 	al.fireConsolidator(ctx, sessionKey)
 }
 

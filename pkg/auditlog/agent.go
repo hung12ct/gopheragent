@@ -265,7 +265,8 @@ func (p *auditedPermissions) Check(ctx context.Context, toolName, argsJSON strin
 }
 
 // EventHandler records security-relevant loop events: a request rejected by a
-// policy hook becomes a SecurityViolation. Register it with
+// policy hook becomes a SecurityViolation. A spent budget (ErrBudgetExhausted)
+// is a spending limit, not a violation, and is not recorded. Register it with
 // loop.OnEvent(auditlog.EventHandler(client)).
 func EventHandler(e Emitter, opts ...Option) agent.EventHandler {
 	o := newOptions(opts)
@@ -275,7 +276,7 @@ func EventHandler(e Emitter, opts ...Option) agent.EventHandler {
 			return
 		}
 		var hr *agent.HookRejectedError
-		if !errors.As(p.Err, &hr) {
+		if !errors.As(p.Err, &hr) || errors.Is(hr, agent.ErrBudgetExhausted) {
 			return
 		}
 		c := o.common(ctx)

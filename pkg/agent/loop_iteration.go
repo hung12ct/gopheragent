@@ -123,7 +123,10 @@ func (al *AgentLoop) endOnLLMError(ctx context.Context, sessionKey string, strea
 		al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(cancelErr, saveErr))
 		return cancelErr
 	}
-	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(&LLMFailureError{Cause: err}, saveErr))
+	if !errors.Is(err, ErrHookRejected) { // a refused call is not a failed one
+		err = &LLMFailureError{Cause: err}
+	}
+	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(err, saveErr))
 	return err
 }
 

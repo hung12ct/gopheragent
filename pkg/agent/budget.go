@@ -97,7 +97,7 @@ func (bt *BudgetTracker) Guard() BeforeLLMHook {
 		spent := bt.usage[sessionKey].TotalTokens
 		bt.mu.RUnlock()
 		if spent >= bt.Budget {
-			return fmt.Errorf("agent: token budget exhausted for session %q (spent %d of %d)", sessionKey, spent, bt.Budget)
+			return fmt.Errorf("%w for session %q (spent %d of %d tokens)", ErrBudgetExhausted, sessionKey, spent, bt.Budget)
 		}
 		return nil
 	}

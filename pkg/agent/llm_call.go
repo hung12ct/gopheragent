@@ -98,13 +98,10 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 	clear(st.permVerdicts)
 	st.specMu.Unlock()
 
-	for _, h := range al.BeforeLLMHooks {
-		if h == nil {
-			continue
-		}
-		if err := h(ctx, st.sessionKey, estimateTokens(msgs)); err != nil {
-			return "", LLMResult{}, false, err
-		}
+	if st.run.llmChecked {
+		st.run.llmChecked = false
+	} else if err := al.checkBeforeLLM(ctx, st.sessionKey, msgs); err != nil {
+		return "", LLMResult{}, false, err
 	}
 
 	pChan := make(chan StreamEvent, llmProviderBuffer)
@@ -119,14 +116,7 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 		st.sentMessages = msgsForLLM
 	}
 
-	llmCtx := ctx
-	if al.ThinkingBudget > 0 {
-		llmCtx = WithThinkingBudget(llmCtx, al.ThinkingBudget)
-	}
-	if st.budget.closing {
-		llmCtx = WithNoToolCalls(llmCtx)
-	}
-	res, err := al.LLM.GenerateStream(llmCtx, msgsForLLM, toolsForCall, pChan)
+	res, err := al.LLM.GenerateStream(al.llmCallContext(ctx, st), msgsForLLM, toolsForCall, pChan)
 	close(pChan)
 	<-done
 
@@ -136,6 +126,53 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 	}
 	al.recordUsage(ctx, st, res.Usage)
 	return content, res, drainer.contentEmitted(), err
+}
+
+// llmCallContext carries the per-call settings a provider reads from ctx.
+// Main calls and self-critique rounds share it: a round sent with other
+// settings would miss the prompt cache of the call it reviews.
+func (al *AgentLoop) llmCallContext(ctx context.Context, st *iterationState) context.Context {
+	if al.ThinkingBudget > 0 {
+		ctx = WithThinkingBudget(ctx, al.ThinkingBudget)
+	}
+	if st.budget.closing {
+		ctx = WithNoToolCalls(ctx)
+	}
+	return ctx
+}
+
+// checkBeforeLLM runs the BeforeLLMHooks for one call over msgs.
+func (al *AgentLoop) checkBeforeLLM(ctx context.Context, sessionKey string, msgs []history.Message) error {
+	if len(al.BeforeLLMHooks) == 0 {
+		return nil
+	}
+	estimated := estimateTokens(msgs)
+	for _, h := range al.BeforeLLMHooks {
+		if h == nil {
+			continue
+		}
+		if err := h(ctx, sessionKey, estimated); err != nil {
+			return &HookRejectedError{Cause: err}
+		}
+	}
+	return nil
+}
+
+// precheckLLM runs the BeforeLLMHooks for a run's first call before the run
+// stores its input, so a session that is refused (a spent budget) does not
+// collect unanswered user messages. On a refusal it ends the run and reports
+// false; otherwise the first call skips its own check.
+func (al *AgentLoop) precheckLLM(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, run *runState, existing []history.Message, userMsg history.Message) bool {
+	if len(al.BeforeLLMHooks) == 0 {
+		return true
+	}
+	msgs := append(slices.Clip(existing), userMsg)
+	if err := al.checkBeforeLLM(ctx, sessionKey, deriveRequestMessages(msgs, al.requestPolicy()).messages); err != nil {
+		al.emitTerminal(ctx, sessionKey, streamChan, err)
+		return false
+	}
+	run.llmChecked = true
+	return true
 }
 
 // recordUsage emits a UsageEvent and feeds the run-cost accumulator for one

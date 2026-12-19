@@ -193,8 +193,13 @@ type LLMResult struct {
 	ProviderMeta []byte
 }
 
-// BeforeLLMHook fires immediately before each GenerateStream call. Returning
-// an error aborts the iteration (the loop emits an error event and exits).
+// BeforeLLMHook fires before each GenerateStream call the loop makes,
+// retries and self-critique rounds included. Returning an error stops the
+// call: the run ends with a HookRejectedError, never retried, and a critique
+// round is dropped with the answer kept. For the first call of a Run or
+// Regenerate it fires before the run stores anything, so a refused session
+// is left as it was; that one check also covers the history compaction that
+// may precede the call.
 // Use for per-session budget enforcement, rate limiting, or policy checks.
 // estimatedTokens is a rough (chars/4) pre-call estimate of the prompt size.
 type BeforeLLMHook func(ctx context.Context, sessionKey string, estimatedTokens int) error
@@ -331,8 +336,9 @@ type AgentLoop struct {
 	// Retries are skipped when content has already started streaming to the client.
 	Retry *RetryConfig
 
-	// BeforeLLMHooks fire right before every GenerateStream call (including
-	// retries). Any non-nil error aborts the iteration. Useful for per-session
+	// BeforeLLMHooks fire before every GenerateStream call (including
+	// retries and self-critique rounds). Any non-nil error stops the call.
+	// See BeforeLLMHook. Useful for per-session
 	// spend caps and policy enforcement; pair with a BudgetTracker for a
 	// ready-made implementation.
 	BeforeLLMHooks []BeforeLLMHook
@@ -1041,6 +1047,10 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, existing []
 	ctx, sweepDegraded = al.installDegradationAccumulator(ctx, sessionKey, streamChan)
 	defer sweepDegraded()
 
+	run := &runState{}
+	if !al.precheckLLM(ctx, sessionKey, streamChan, run, existing, userMsg) {
+		return
+	}
 	if rewind != nil {
 		if err := al.saveSession(ctx, sessionKey, existing); err != nil {
 			al.emitTerminal(ctx, sessionKey, streamChan, err)
@@ -1062,7 +1072,7 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, existing []
 		return
 	}
 
-	al.iterateMessages(ctx, sessionKey, streamChan, msgs)
+	al.iterateMessages(ctx, sessionKey, streamChan, msgs, run)
 	al.fireConsolidator(ctx, sessionKey)
 }
 
@@ -1172,7 +1182,7 @@ func (al *AgentLoop) emitPostStream(ctx context.Context, sessionKey string, ev S
 // SetHistory) before invoking it. iterateMessages drives the loop to a
 // terminal frame — final answer, fatal error, cap exhaustion, or
 // MaxIters — and never returns without emitting one.
-func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs []history.Message) {
+func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs []history.Message, run *runState) {
 	// Root span for the whole turn so all iteration/LLM/tool spans share one
 	// trace ID; correlate turns of a conversation by the session.key attribute.
 	ctx, endRun := al.startRunSpan(ctx, sessionKey)
@@ -1180,7 +1190,6 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 
 	loopTracker := loopDetectorFromHistory(msgs)
 	totalToolCalls := 0
-	run := &runState{}
 	for iteration := 0; iteration < al.MaxIters; iteration++ {
 		scheduled, done := al.runIteration(ctx, sessionKey, streamChan, &msgs, iteration, loopTracker, al.toolCallBudgetFor(totalToolCalls), run)
 		if done {

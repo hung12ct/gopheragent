@@ -47,11 +47,17 @@ var (
 	// and so adopters can route on the cause (e.g. retry vs. abort).
 	ErrHITLTimedOut = errors.New("agent: human approval timed out")
 
-	// ErrHookRejected is returned when a BeforeHook rejects the request.
+	// ErrHookRejected is returned when a BeforeHook or a BeforeLLMHook
+	// rejects the request.
 	ErrHookRejected = errors.New("agent: request rejected by policy hook")
 
 	// ErrLLMFailure is returned when the LLM provider returns an error during generation.
 	ErrLLMFailure = errors.New("agent: LLM generation failed")
+
+	// ErrBudgetExhausted is returned by BudgetTracker.Guard once a session
+	// has spent its budget. A run it stops ends with a HookRejectedError
+	// that wraps it.
+	ErrBudgetExhausted = errors.New("agent: budget exhausted")
 
 	// ErrLLMAuth is returned when the provider rejects the request for
 	// authentication or configuration reasons — a missing, invalid, or
