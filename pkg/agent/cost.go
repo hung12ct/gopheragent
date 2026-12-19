@@ -19,6 +19,12 @@ import (
 // DefaultCacheReadMultiplier / DefaultCacheWriteMultiplier, Anthropic's
 // 5-minute cache rates; OpenAI and Gemini bill cache writes at the plain
 // input rate, so set CacheWriteMultiplier to 1 for them.
+//
+// The cache-read rate differs by model, and reads dominate a tool loop, so
+// take it from the pricing page rather than rely on the default. As of
+// 2026-12 Claude Opus 5.5 and Sonnet 5.5 bill reads at 0.05 times the input
+// rate, Claude Fable 5.1 / 5.2 and Mythos 5.1 / 5.2 at 0.025; the default
+// would estimate those reads at two and four times their price.
 type ModelPricing struct {
 	InputPerMTokens      float64
 	OutputPerMTokens     float64
