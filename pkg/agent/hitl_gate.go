@@ -78,7 +78,7 @@ func (al *AgentLoop) runHITLGate(ctx context.Context, sessionKey string, streamC
 	}
 
 	confirmCtx, endWait := al.startHITLSpan(confirmCtx, tc)
-	if al.ConfirmHITL(confirmCtx, tc.Name, tc.ArgsJSON) {
+	if al.askHITL(confirmCtx, tc) {
 		endWait("approved")
 		return hitlApproved
 	}
@@ -103,6 +103,21 @@ func (al *AgentLoop) runHITLGate(ctx context.Context, sessionKey string, streamC
 	}
 	al.emit(ctx, sessionKey, streamChan, Event(HITLDeniedEvent{Tool: tc.Name, Args: tc.ArgsJSON}))
 	return hitlDenied
+}
+
+// askHITL runs ConfirmHITL and returns its answer, or false once ctx ends. A
+// callback blocked on something that ignores ctx must not hold the wave past
+// the timeout or a cancelled run, so it runs on its own goroutine: it may
+// outlive the gate, and an answer that comes late is discarded.
+func (al *AgentLoop) askHITL(ctx context.Context, tc PendingToolCall) bool {
+	answer := make(chan bool, 1)
+	go func() { answer <- al.ConfirmHITL(ctx, tc.Name, tc.ArgsJSON) }()
+	select {
+	case approved := <-answer:
+		return approved
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // warnMissingConfirmHITLOnce logs a one-time warning the first time a

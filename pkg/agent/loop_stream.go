@@ -277,10 +277,12 @@ type AgentLoop struct {
 	// ConfirmHITLTimeout caps how long the HITL gate waits for ConfirmHITL
 	// to return. Zero (default) means no timeout — the gate blocks until the
 	// callback returns or ctx is cancelled. When set, the gate wraps the
-	// callback ctx with this deadline; a ConfirmHITL that respects ctx will
-	// return false on expiry, the gate emits EventTypeHITLTimedOut, and the
-	// model receives a timeout-specific directive (distinct from a user
-	// denial) so it can ask the user to retry rather than seek an alternative.
+	// callback ctx with this deadline; on expiry the gate emits
+	// EventTypeHITLTimedOut, and the model receives a timeout-specific
+	// directive (distinct from a user denial) so it can ask the user to retry
+	// rather than seek an alternative. The gate does not wait for a callback
+	// that ignores its ctx: it keeps running and its late answer is
+	// discarded, so watch ctx to take the prompt down.
 	ConfirmHITLTimeout time.Duration
 
 	// DeferApprovals makes the HITL gate durable. A call that needs approval
