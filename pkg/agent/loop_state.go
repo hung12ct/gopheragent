@@ -20,6 +20,7 @@ type iterationState struct {
 	specMu     *sync.Mutex
 	tracker    *loopDetector
 	budget     toolCallBudget
+	run        *runState
 	// specSlots bounds concurrent speculations by MaxParallelToolCalls
 	// across the iteration's LLM attempts; nil when uncapped. Allocated on
 	// the first speculation, and used only by the drainer goroutine of the

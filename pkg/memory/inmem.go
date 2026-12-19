@@ -186,8 +186,9 @@ func (s *InMemStore) Delete(_ context.Context, scope, key string) error {
 
 // ReplaceAll atomically swaps every note under scope. CreatedAt is
 // preserved from the prior state when a key matches; new keys get a
-// fresh stamp. UpdatedAt is stamped on every entry. An empty notes
-// slice clears the scope.
+// fresh stamp. UpdatedAt is stamped on every entry, one nanosecond older
+// per position, so List returns the notes in the order given and eviction
+// drops the last ones first. An empty notes slice clears the scope.
 //
 // Used by the Consolidator's merge path: one LLM call produces the
 // curated full set, ReplaceAll publishes it without exposing a window
@@ -202,7 +203,7 @@ func (s *InMemStore) ReplaceAll(_ context.Context, scope string, notes []Note) e
 	}
 	prior := s.notes[scope]
 	next := make(map[string]Note, len(notes))
-	for _, n := range notes {
+	for i, n := range notes {
 		if n.Key == "" {
 			return fmt.Errorf("memory: note key is required (ReplaceAll)")
 		}
@@ -211,7 +212,7 @@ func (s *InMemStore) ReplaceAll(_ context.Context, scope string, notes []Note) e
 		} else if n.CreatedAt.IsZero() {
 			n.CreatedAt = now
 		}
-		n.UpdatedAt = now
+		n.UpdatedAt = now.Add(-time.Duration(i))
 		next[n.Key] = n
 	}
 	// Hard-cap apply: if maxPerScope set and the merged result is

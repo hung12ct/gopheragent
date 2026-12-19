@@ -25,7 +25,7 @@ import (
 //  5. tool-call budget split + assistant msg append
 //  6. tool-wave execution
 //  7. fatal-error gate / dropped-call synthesis / tool-result drain
-func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector, budget toolCallBudget) (int, bool) {
+func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector, budget toolCallBudget, run *runState) (int, bool) {
 	if ctx.Err() != nil {
 		// Persist before signaling so adopters that read history on the
 		// terminal event observe the durable state, not a partial in-memory
@@ -60,6 +60,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		specMu:     &specMu,
 		tracker:    tracker,
 		budget:     budget,
+		run:        run,
 	}
 	// Catch-all: no speculation outlives the iteration. The terminal paths
 	// below discard explicitly before emitting, so a finished speculation's
@@ -122,7 +123,10 @@ func (al *AgentLoop) endOnLLMError(ctx context.Context, sessionKey string, strea
 		al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(cancelErr, saveErr))
 		return cancelErr
 	}
-	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(&LLMFailureError{Cause: err}, saveErr))
+	if !errors.Is(err, ErrHookRejected) { // a refused call is not a failed one
+		err = &LLMFailureError{Cause: err}
+	}
+	al.emitTerminal(ctx, sessionKey, streamChan, withSaveErr(err, saveErr))
 	return err
 }
 

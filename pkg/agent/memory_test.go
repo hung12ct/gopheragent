@@ -779,3 +779,28 @@ type consolidatorPanicProvider struct{}
 func (p *consolidatorPanicProvider) GenerateStream(_ context.Context, _ []history.Message, _ *tools.Registry, _ chan<- StreamEvent) (LLMResult, error) {
 	panic("provider should not be called for short transcripts")
 }
+
+// Notes and summaries are model-written: quoting a hint's marker must not
+// switch the hint off.
+func TestBuildMsgsForLLM_QuotedMarkersDoNotSuppressHints(t *testing.T) {
+	loop, _ := setup(&scriptProvider{}, &echoTool{name: "a"}, &echoTool{name: "b"})
+	loop.SetPlanMode("s1", true)
+	quoted := "user pastes <output_of:x> and PLAN MODE: examples"
+	ctx := withMemoryNotes(context.Background(), memory.FormatNotes([]memory.Note{{Key: "k", Content: quoted}}))
+
+	for name, system := range map[string]string{
+		"note":    "sys",
+		"summary": "sys\n\n" + summaryOpen + quoted + summaryClose,
+	} {
+		got := loop.buildMsgsForLLM(ctx, "s1", 0, []history.Message{{Role: "system", Content: system}, {Role: "user", Content: "hi"}})[0].Content
+		if !strings.Contains(got, ToolChainingHint()) {
+			t.Errorf("%s: the chaining hint is missing", name)
+		}
+		if !strings.Contains(got, planModeHint) {
+			t.Errorf("%s: the plan-mode hint is missing", name)
+		}
+		if !strings.Contains(got, "- "+quoted) {
+			t.Errorf("%s: the memory note is missing", name)
+		}
+	}
+}

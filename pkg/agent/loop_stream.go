@@ -21,7 +21,14 @@ import (
 	"github.com/hung12ct/gopheragent/pkg/tools"
 )
 
-// Hook defines a middleware function that runs before the agent loop.
+// Hook is a policy gate that runs once at the start of every run, before
+// anything is stored or spent; an error refuses the run and leaves the
+// session as it was. userInput is the text the run answers: the new message
+// for Run, the replayed one for Regenerate, and the latest stored user
+// message for Continue and Resume, so neither bypasses the gate.
+//
+// Except on Run, the history is already loaded when hooks fire, so a hook
+// that writes to the session's history then has its write overwritten.
 type Hook func(ctx context.Context, sessionKey string, userInput string) error
 
 // ConfirmFunc is called when a tool declares RequiresConfirmation().
@@ -70,8 +77,8 @@ type SessionManager interface {
 // SessionForker is the optional capability for backends that support
 // forking a session at a given message index. Used by ForkAtLastUser and
 // any "branch this conversation" UI flow. Backends without forking simply
-// don't implement this interface; callers type-assert and report a clear
-// error when the capability is missing.
+// don't implement this interface; callers type-assert, and ForkAtLastUser
+// falls back to a load and a save.
 type SessionForker interface {
 	// Fork creates a new session whose message history is a copy of the first
 	// atIndex messages from sessionKey. atIndex is clamped to the source length
@@ -186,8 +193,13 @@ type LLMResult struct {
 	ProviderMeta []byte
 }
 
-// BeforeLLMHook fires immediately before each GenerateStream call. Returning
-// an error aborts the iteration (the loop emits an error event and exits).
+// BeforeLLMHook fires before each GenerateStream call the loop makes,
+// retries and self-critique rounds included. Returning an error stops the
+// call: the run ends with a HookRejectedError, never retried, and a critique
+// round is dropped with the answer kept. For the first call of a Run or
+// Regenerate it fires before the run stores anything, so a refused session
+// is left as it was; that one check also covers the history compaction that
+// may precede the call.
 // Use for per-session budget enforcement, rate limiting, or policy checks.
 // estimatedTokens is a rough (chars/4) pre-call estimate of the prompt size.
 type BeforeLLMHook func(ctx context.Context, sessionKey string, estimatedTokens int) error
@@ -277,10 +289,13 @@ type AgentLoop struct {
 	// ConfirmHITLTimeout caps how long the HITL gate waits for ConfirmHITL
 	// to return. Zero (default) means no timeout — the gate blocks until the
 	// callback returns or ctx is cancelled. When set, the gate wraps the
-	// callback ctx with this deadline; a ConfirmHITL that respects ctx will
-	// return false on expiry, the gate emits EventTypeHITLTimedOut, and the
-	// model receives a timeout-specific directive (distinct from a user
-	// denial) so it can ask the user to retry rather than seek an alternative.
+	// callback ctx with this deadline; on expiry the gate emits
+	// EventTypeHITLTimedOut, and the model receives a timeout-specific
+	// directive (distinct from a user denial) so it can ask the user to retry
+	// rather than seek an alternative. A callback that ignores its ctx is
+	// abandoned a second after the deadline: it keeps running, its late answer
+	// is discarded, and the next call's prompt can open while it still waits,
+	// so watch ctx to take the prompt down.
 	ConfirmHITLTimeout time.Duration
 
 	// DeferApprovals makes the HITL gate durable. A call that needs approval
@@ -322,8 +337,9 @@ type AgentLoop struct {
 	// Retries are skipped when content has already started streaming to the client.
 	Retry *RetryConfig
 
-	// BeforeLLMHooks fire right before every GenerateStream call (including
-	// retries). Any non-nil error aborts the iteration. Useful for per-session
+	// BeforeLLMHooks fire before every GenerateStream call (including
+	// retries and self-critique rounds). Any non-nil error stops the call.
+	// See BeforeLLMHook. Useful for per-session
 	// spend caps and policy enforcement; pair with a BudgetTracker for a
 	// ready-made implementation.
 	BeforeLLMHooks []BeforeLLMHook
@@ -341,8 +357,8 @@ type AgentLoop struct {
 	OnToolResult ToolResultHook
 
 	// ToolSelector, when non-nil, filters the tool list presented to the LLM
-	// each turn by semantic similarity between the latest user message and
-	// tool descriptions. Reduces prompt-token cost and improves tool-choice
+	// by semantic similarity between the latest user message and tool
+	// descriptions. It selects once per run, at the first LLM call. Reduces prompt-token cost and improves tool-choice
 	// accuracy for large catalogs (50+ tools). See tools.NewSelector. A nil
 	// selector means every registered tool is presented every turn (default).
 	ToolSelector *tools.Selector
@@ -508,7 +524,7 @@ type AgentLoop struct {
 	AutoCacheSystem bool
 
 	// Memory, when non-nil, enables cross-session note injection. On
-	// every Run the loop reads notes for the resolved scope (bounded
+	// every run the loop reads notes for the resolved scope (bounded
 	// by MemoryCfg), formats them with memory.FormatNotes, and
 	// appends the block to the system message via a sentinel-tagged
 	// path that's idempotent across LLM retries within an iteration
@@ -974,12 +990,6 @@ func (al *AgentLoop) runLogicLoop(ctx context.Context, sessionKey string, userMs
 		return
 	}
 	defer unlock()
-	al.runTurn(ctx, sessionKey, userMsg, streamChan)
-}
-
-// runTurn is runLogicLoop's body; the caller holds sessionKey's run lock
-// and closes streamChan.
-func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg history.Message, streamChan chan<- StreamEvent) {
 	ctx = WithSessionKey(ctx, sessionKey)
 	switch userMsg.Role {
 	case "user", "system", "tool":
@@ -988,19 +998,40 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg his
 		return
 	}
 
+	if !al.passBeforeHooks(ctx, sessionKey, userMsg.Content, streamChan) {
+		return
+	}
+	existing, err := al.Sessions.History(ctx, sessionKey)
+	if err != nil {
+		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: load history: %w", err))
+		return
+	}
+	al.runTurn(ctx, sessionKey, existing, userMsg, nil, streamChan)
+}
+
+// passBeforeHooks runs the BeforeHooks on input, the text the run answers.
+// On a refusal it ends the run and reports false. Every entry point calls it
+// before it changes the session. Hooks see text only; a message's Parts are
+// in session history once the run has stored it.
+func (al *AgentLoop) passBeforeHooks(ctx context.Context, sessionKey, input string, streamChan chan<- StreamEvent) bool {
 	for _, hook := range al.BeforeHooks {
 		if hook == nil {
 			continue
 		}
-		// Hooks predate multimodal input; pass the text Content so the
-		// existing string-based contract is preserved. Parts are visible
-		// in session history once SetHistory writes the message below.
-		if err := hook(ctx, sessionKey, userMsg.Content); err != nil {
+		if err := hook(ctx, sessionKey, input); err != nil {
 			al.emitTerminal(ctx, sessionKey, streamChan, &HookRejectedError{Cause: err})
-			return
+			return false
 		}
 	}
+	return true
+}
 
+// runTurn appends userMsg to existing and runs the turn. rewind is non-nil
+// for a Regenerate, whose existing is already cut. The cut is stored in the
+// same save as userMsg, so a failed save or a crash leaves the old history,
+// never one without the user's message. The caller has run the
+// BeforeHooks, holds sessionKey's run lock and closes streamChan.
+func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, existing []history.Message, userMsg history.Message, rewind *RegeneratedEvent, streamChan chan<- StreamEvent) {
 	// Per-Run cost accumulator: stashed on ctx so callLLM can bump it
 	// from any iteration without threading new params. emitTerminal
 	// reports it before every terminal event; the deferred emitCost is a
@@ -1018,34 +1049,17 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg his
 	ctx, sweepDegraded = al.installDegradationAccumulator(ctx, sessionKey, streamChan)
 	defer sweepDegraded()
 
-	// Load memory notes once per Run and stash on ctx; buildMsgsForLLM
-	// reads the cached value on every iteration so notes show up on every
-	// LLM call without re-hitting the Store. Persisted history is left
-	// untouched — session managers that rewrite the system prompt on read
-	// (e.g. InMem) would otherwise erase the injection between turns.
-	//
-	// Emits MemoryLoadedEvent with the resolved scope so adopters get an
-	// audit signal even when zero notes load (store error, fresh scope).
-	// Scope=="" means fail-closed (resolver returned "" — typically an
-	// unauthenticated request); skip the event entirely in that case so
-	// audit logs only record real attempts.
-	if scope, notes, count := al.loadMemoryForRun(ctx, sessionKey); scope != "" {
-		if notes != "" {
-			ctx = withMemoryNotes(ctx, notes)
-		}
-		al.emit(ctx, sessionKey, streamChan, Event(MemoryLoadedEvent{
-			Scope:           scope,
-			NoteCount:       count,
-			EstimatedTokens: len(notes) / memoryCharsPerToken,
-		}))
-	}
-
-	existing, err := al.Sessions.History(ctx, sessionKey)
-	if err != nil {
-		al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("agent: load history: %w", err))
+	run := &runState{}
+	if !al.precheckLLM(ctx, sessionKey, streamChan, run, existing, userMsg) {
 		return
 	}
-	if isFreshSessionHistory(existing) {
+	if rewind != nil {
+		streamChan <- Event(*rewind)
+	}
+	ctx = al.withRunMemory(ctx, sessionKey, streamChan)
+
+	// A rewind can leave only the system prompt, but the session is not new.
+	if rewind == nil && isFreshSessionHistory(existing) {
 		al.emit(ctx, sessionKey, streamChan, Event(SessionCreatedEvent{SessionKey: sessionKey}))
 	}
 	existing = al.compactHistory(ctx, sessionKey, streamChan, existing)
@@ -1056,7 +1070,7 @@ func (al *AgentLoop) runTurn(ctx context.Context, sessionKey string, userMsg his
 		return
 	}
 
-	al.iterateMessages(ctx, sessionKey, streamChan, msgs)
+	al.iterateMessages(ctx, sessionKey, streamChan, msgs, run)
 	al.fireConsolidator(ctx, sessionKey)
 }
 
@@ -1166,7 +1180,7 @@ func (al *AgentLoop) emitPostStream(ctx context.Context, sessionKey string, ev S
 // SetHistory) before invoking it. iterateMessages drives the loop to a
 // terminal frame — final answer, fatal error, cap exhaustion, or
 // MaxIters — and never returns without emitting one.
-func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs []history.Message) {
+func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs []history.Message, run *runState) {
 	// Root span for the whole turn so all iteration/LLM/tool spans share one
 	// trace ID; correlate turns of a conversation by the session.key attribute.
 	ctx, endRun := al.startRunSpan(ctx, sessionKey)
@@ -1175,13 +1189,13 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 	loopTracker := loopDetectorFromHistory(msgs)
 	totalToolCalls := 0
 	for iteration := 0; iteration < al.MaxIters; iteration++ {
-		scheduled, done := al.runIteration(ctx, sessionKey, streamChan, &msgs, iteration, loopTracker, al.toolCallBudgetFor(totalToolCalls))
+		scheduled, done := al.runIteration(ctx, sessionKey, streamChan, &msgs, iteration, loopTracker, al.toolCallBudgetFor(totalToolCalls), run)
 		if done {
 			return
 		}
 		totalToolCalls += scheduled
 		if al.MaxToolCallsPerRun > 0 && totalToolCalls >= al.MaxToolCallsPerRun {
-			al.closeAtToolCap(ctx, sessionKey, streamChan, &msgs, iteration+1, loopTracker, totalToolCalls)
+			al.closeAtToolCap(ctx, sessionKey, streamChan, &msgs, iteration+1, loopTracker, totalToolCalls, run)
 			return
 		}
 	}
@@ -1200,10 +1214,10 @@ func (al *AgentLoop) iterateMessages(ctx context.Context, sessionKey string, str
 // than an error over work that succeeded. A closing reply that is empty or
 // still calls tools stores nothing and ends with ErrMaxToolCallsPerRun, as
 // does a cap spent on the last iteration.
-func (al *AgentLoop) closeAtToolCap(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector, used int) {
+func (al *AgentLoop) closeAtToolCap(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs *[]history.Message, iteration int, tracker *loopDetector, used int, run *runState) {
 	al.emit(ctx, sessionKey, streamChan, limitExhaustedEvent(LimitKindMaxToolCallsPerRun, al.MaxToolCallsPerRun, used))
 	if iteration < al.MaxIters {
-		al.runIteration(ctx, sessionKey, streamChan, msgs, iteration, tracker, toolCallBudget{runCap: al.MaxToolCallsPerRun, closing: true})
+		al.runIteration(ctx, sessionKey, streamChan, msgs, iteration, tracker, toolCallBudget{runCap: al.MaxToolCallsPerRun, closing: true}, run)
 		return
 	}
 	saveErr := al.saveSession(ctx, sessionKey, *msgs)

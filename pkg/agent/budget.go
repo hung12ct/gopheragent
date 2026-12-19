@@ -7,30 +7,34 @@ import (
 	"sync"
 )
 
-// BudgetTracker enforces per-session token budgets. It plugs into an AgentLoop
-// in two places:
+// BudgetTracker enforces per-session budgets in tokens (Budget), dollars
+// (BudgetUSD) or both. WithBudget wires it into an AgentLoop: Handler adds up
+// the UsageEvent of each LLM call, and Guard, a BeforeLLMHook, denies new
+// calls once the session has spent its budget.
 //
-//   - Register Handler as an EventHandler to accumulate token usage from the
-//     "usage" StreamEvent that providers emit after each LLM call.
-//   - Register Guard as a BeforeLLMHook to deny new LLM calls once the running
-//     total for a session exceeds the budget.
-//
-// The default behavior is to count TotalTokens against a single shared budget
-// per session. Supply a CostFunc to convert tokens into dollars (or any other
-// currency) when you need finer-grained control.
+// Spend lives in memory. To keep a cap across restarts, persist Usage (or
+// Snapshot) and load it back with Charge.
 //
 // BudgetTracker is safe for concurrent use.
 //
 // Example:
 //
-//	bt := agent.NewBudgetTracker(100_000) // 100k tokens per session
-//	loop.OnEvent(bt.Handler())
-//	loop.BeforeLLMHooks = append(loop.BeforeLLMHooks, bt.Guard())
+//	bt := agent.NewBudgetTracker(0)
+//	bt.BudgetUSD = 2.50 // per session
+//	loop := agent.New(sm, reg, provider,
+//	    agent.WithPriceTable(prices, model), agent.WithBudget(bt))
 type BudgetTracker struct {
 	// Budget is the maximum cumulative TotalTokens permitted per session.
 	// A value of 0 disables enforcement (Guard always returns nil) but the
 	// Handler still records usage so callers can inspect via Usage.
 	Budget int
+
+	// BudgetUSD is the maximum cumulative dollars permitted per session. A
+	// cached prompt token counts in full against Budget but costs a fraction
+	// of a fresh one, so this is the closer cap on spend. It needs priced
+	// calls: a PriceTable, or a provider that reports its charge; otherwise
+	// it never trips. 0 disables it. Set it before the tracker is in use.
+	BudgetUSD float64
 
 	mu    sync.RWMutex
 	usage map[string]TokenUsage
@@ -45,8 +49,20 @@ func NewBudgetTracker(budget int) *BudgetTracker {
 	}
 }
 
-// Snapshot returns a copy of the per-session token usage recorded by the
-// tracker. The returned map is safe for the caller to read and mutate; it
+// WithBudget enforces bt on the loop: it registers both bt.Handler, which
+// counts, and bt.Guard, which denies. A nil bt is ignored.
+func WithBudget(bt *BudgetTracker) Option {
+	return func(al *AgentLoop) {
+		if bt == nil {
+			return
+		}
+		al.EventHandlers = append(al.EventHandlers, bt.Handler())
+		al.BeforeLLMHooks = append(al.BeforeLLMHooks, bt.Guard())
+	}
+}
+
+// Snapshot returns a copy of the per-session usage recorded by the tracker.
+// CostUSD is each session's dollars, billed or estimated. The returned map is safe for the caller to read and mutate; it
 // reflects the state at the moment of the call.
 func (bt *BudgetTracker) Snapshot() map[string]TokenUsage {
 	bt.mu.RLock()
@@ -56,48 +72,55 @@ func (bt *BudgetTracker) Snapshot() map[string]TokenUsage {
 	return out
 }
 
-// Handler returns an EventHandler that accumulates token usage for each
-// "usage" StreamEvent. Register it with loop.OnEvent.
+// Handler returns an EventHandler that charges each UsageEvent to its
+// session, in tokens and in dollars (UsageEvent.USD). Register it with
+// loop.OnEvent, or use WithBudget.
 func (bt *BudgetTracker) Handler() EventHandler {
 	return func(_ context.Context, sessionKey string, ev StreamEvent) {
 		p, ok := ev.Payload.(UsageEvent)
 		if !ok {
 			return
 		}
-		delta := p.Usage
-		// Negative charges are dropped rather than accumulated, so a
-		// buggy provider cannot refund a session's spend through the
-		// usage stream. Same clamp as runCostAcc.add.
-		cost := delta.CostUSD
-		if cost < 0 {
-			cost = 0
+		spent := p.Usage
+		if p.USD > 0 {
+			spent.CostUSD = p.USD
 		}
-		bt.mu.Lock()
-		cur := bt.usage[sessionKey]
-		cur.PromptTokens += delta.PromptTokens
-		cur.CompletionTokens += delta.CompletionTokens
-		cur.TotalTokens += delta.TotalTokens
-		cur.CacheReadTokens += delta.CacheReadTokens
-		cur.CacheWriteTokens += delta.CacheWriteTokens
-		cur.CostUSD += cost
-		bt.usage[sessionKey] = cur
-		bt.mu.Unlock()
+		bt.Charge(sessionKey, spent)
 	}
 }
 
+// Charge adds spent to a session's total, CostUSD being its dollars. Use it
+// to load persisted spend at startup, or to bill work done outside the loop.
+// A negative or non-finite CostUSD is ignored, so a buggy provider can
+// neither refund a session nor break its dollar total.
+func (bt *BudgetTracker) Charge(sessionKey string, spent TokenUsage) {
+	bt.mu.Lock()
+	defer bt.mu.Unlock()
+	cur := bt.usage[sessionKey]
+	cur.PromptTokens += spent.PromptTokens
+	cur.CompletionTokens += spent.CompletionTokens
+	cur.TotalTokens += spent.TotalTokens
+	cur.CacheReadTokens += spent.CacheReadTokens
+	cur.CacheWriteTokens += spent.CacheWriteTokens
+	cur.CostUSD += validUSD(spent.CostUSD)
+	bt.usage[sessionKey] = cur
+}
+
 // Guard returns a BeforeLLMHook that denies the next LLM call once the
-// session's cumulative TotalTokens exceeds Budget. Append it to
-// loop.BeforeLLMHooks.
+// session's spend reaches Budget or BudgetUSD, with an error wrapping
+// ErrBudgetExhausted. Append it to loop.BeforeLLMHooks, or use WithBudget;
+// without the Handler it has nothing to count and never denies.
 func (bt *BudgetTracker) Guard() BeforeLLMHook {
 	return func(_ context.Context, sessionKey string, _ int) error {
-		if bt.Budget <= 0 {
+		if bt.Budget <= 0 && bt.BudgetUSD <= 0 {
 			return nil
 		}
-		bt.mu.RLock()
-		spent := bt.usage[sessionKey].TotalTokens
-		bt.mu.RUnlock()
-		if spent >= bt.Budget {
-			return fmt.Errorf("agent: token budget exhausted for session %q (spent %d of %d)", sessionKey, spent, bt.Budget)
+		spent := bt.Usage(sessionKey)
+		if bt.Budget > 0 && spent.TotalTokens >= bt.Budget {
+			return fmt.Errorf("%w for session %q (spent %d of %d tokens)", ErrBudgetExhausted, sessionKey, spent.TotalTokens, bt.Budget)
+		}
+		if bt.BudgetUSD > 0 && spent.CostUSD >= bt.BudgetUSD {
+			return fmt.Errorf("%w for session %q (spent $%.4f of $%.4f)", ErrBudgetExhausted, sessionKey, spent.CostUSD, bt.BudgetUSD)
 		}
 		return nil
 	}
@@ -135,6 +158,9 @@ func (bt *BudgetTracker) Reset(sessionKey string) {
 //   - Sub-agent worker failed cleanly and the parent decides not to retry;
 //     refund so the parent's session budget doesn't burn capacity on a
 //     dropped result.
+//
+// To refund a whole run, pass its RunCostEvent.Usage with CostUSD set to
+// RunCostEvent.USD, which includes estimated dollars.
 //
 // Floors at zero per field so a buggy caller can't push the counter negative
 // (which would then under-count future legitimate usage). Refunding a session

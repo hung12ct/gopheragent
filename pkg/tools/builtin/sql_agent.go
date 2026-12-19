@@ -450,7 +450,7 @@ func (t *CallSQLAgentTool) runOnce(ctx context.Context, query string, idx int) s
 
 	subAgent := agent.NewAgentLoop(t.sessionManager, sqlTools, t.provider)
 	subAgent.DynamicContext = agent.DynamicContextFuncFromContext(ctx)
-	subAgent.Configure(agent.WithTelemetryFromContext(ctx), agent.WithAgentName("sql_agent"))
+	subAgent.Configure(agent.WithTelemetryFromContext(ctx), agent.WithPricingFromContext(ctx), agent.WithAgentName("sql_agent"))
 	// Propagate the parent loop's HITL gate so RequiresConfirmation on
 	// execute_sql surfaces through the same approval path as the outer
 	// call_sql_agent boundary. Nil-safe — when the parent has no
@@ -467,6 +467,10 @@ func (t *CallSQLAgentTool) runOnce(ctx context.Context, query string, idx int) s
 		})
 	}
 
+	// Only usage goes upstream, so the parent's budget counts this worker.
+	emitter := agent.SubAgentEmitterFromContext(ctx)
+	parentKey, _ := agent.SessionKeyFromContext(ctx)
+
 	var finalResult strings.Builder
 	var hitlEvent agent.StreamEvent
 	for event := range subAgent.RunText(ctx, subSessionKey, query) {
@@ -476,6 +480,10 @@ func (t *CallSQLAgentTool) runOnce(ctx context.Context, query string, idx int) s
 		switch p := event.Payload.(type) {
 		case agent.ContentEvent:
 			finalResult.WriteString(p.Text)
+		case agent.UsageEvent:
+			if emitter != nil {
+				emitter(agent.DecorateForwardedEvent(event, "subagent:sql_agent", parentKey))
+			}
 		case agent.HITLDeniedEvent, agent.HITLTimedOutEvent:
 			_ = p
 			// Latch the most recent HITL signal so the candidate report

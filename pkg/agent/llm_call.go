@@ -98,13 +98,10 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 	clear(st.permVerdicts)
 	st.specMu.Unlock()
 
-	for _, h := range al.BeforeLLMHooks {
-		if h == nil {
-			continue
-		}
-		if err := h(ctx, st.sessionKey, estimateTokens(msgs)); err != nil {
-			return "", LLMResult{}, false, err
-		}
+	if st.run.llmChecked {
+		st.run.llmChecked = false
+	} else if err := al.checkBeforeLLM(ctx, st.sessionKey, msgs); err != nil {
+		return "", LLMResult{}, false, err
 	}
 
 	pChan := make(chan StreamEvent, llmProviderBuffer)
@@ -112,21 +109,14 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 	done := make(chan struct{})
 	go drainer.drain(pChan, done)
 
-	toolsForCall := al.selectToolsForCall(ctx, st.sessionKey, st.streamChan, msgs)
+	toolsForCall := al.selectToolsForCall(ctx, st, msgs)
 	st.reqMsgs, st.reqTools = msgs, toolsForCall
 	msgsForLLM := al.buildMsgsForLLM(ctx, st.sessionKey, st.iteration, msgs)
 	if al.RequestInvariant != nil {
 		st.sentMessages = msgsForLLM
 	}
 
-	llmCtx := ctx
-	if al.ThinkingBudget > 0 {
-		llmCtx = WithThinkingBudget(llmCtx, al.ThinkingBudget)
-	}
-	if st.budget.closing {
-		llmCtx = WithNoToolCalls(llmCtx)
-	}
-	res, err := al.LLM.GenerateStream(llmCtx, msgsForLLM, toolsForCall, pChan)
+	res, err := al.LLM.GenerateStream(al.llmCallContext(ctx, st), msgsForLLM, toolsForCall, pChan)
 	close(pChan)
 	<-done
 
@@ -134,51 +124,110 @@ func (al *AgentLoop) callLLM(ctx context.Context, st *iterationState, msgs []his
 	if content == "" {
 		content = res.Content
 	}
-	al.recordUsage(ctx, st, res.Usage)
+	al.recordUsage(ctx, st.sessionKey, st.streamChan, al.PriceModel, res.Usage)
 	return content, res, drainer.contentEmitted(), err
 }
 
+// llmCallContext carries the per-call settings a provider reads from ctx.
+// Main calls and self-critique rounds share it: a round sent with other
+// settings would miss the prompt cache of the call it reviews.
+func (al *AgentLoop) llmCallContext(ctx context.Context, st *iterationState) context.Context {
+	if al.ThinkingBudget > 0 {
+		ctx = WithThinkingBudget(ctx, al.ThinkingBudget)
+	}
+	if st.budget.closing {
+		ctx = WithNoToolCalls(ctx)
+	}
+	return ctx
+}
+
+// checkBeforeLLM runs the BeforeLLMHooks for one call over msgs.
+func (al *AgentLoop) checkBeforeLLM(ctx context.Context, sessionKey string, msgs []history.Message) error {
+	if len(al.BeforeLLMHooks) == 0 {
+		return nil
+	}
+	estimated := estimateTokens(msgs)
+	for _, h := range al.BeforeLLMHooks {
+		if h == nil {
+			continue
+		}
+		if err := h(ctx, sessionKey, estimated); err != nil {
+			return &HookRejectedError{Cause: err}
+		}
+	}
+	return nil
+}
+
+// precheckLLM runs the BeforeLLMHooks for a run's first call before the run
+// stores its input, so a session that is refused (a spent budget) does not
+// collect unanswered user messages. On a refusal it ends the run and reports
+// false; otherwise the first call skips its own check.
+func (al *AgentLoop) precheckLLM(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, run *runState, existing []history.Message, userMsg history.Message) bool {
+	if len(al.BeforeLLMHooks) == 0 {
+		return true
+	}
+	msgs := append(slices.Clip(existing), userMsg)
+	if err := al.checkBeforeLLM(ctx, sessionKey, deriveRequestMessages(msgs, al.requestPolicy()).messages); err != nil {
+		al.emitTerminal(ctx, sessionKey, streamChan, err)
+		return false
+	}
+	run.llmChecked = true
+	return true
+}
+
 // recordUsage emits a UsageEvent and feeds the run-cost accumulator for one
-// provider call. It runs whether or not the call failed: a call cut short
+// provider call, priced as model. It runs whether or not the call failed: a call cut short
 // by truncation or a mid-stream error was still billed for what it
 // produced. A gateway can bill a call it reports no token counts for, so
 // cost alone is enough to make the usage worth recording.
-func (al *AgentLoop) recordUsage(ctx context.Context, st *iterationState, u TokenUsage) {
+func (al *AgentLoop) recordUsage(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, model string, u TokenUsage) {
+	u.CostUSD = validUSD(u.CostUSD)
 	if u.TotalTokens <= 0 && u.CostUSD <= 0 {
 		return
 	}
-	al.emit(ctx, st.sessionKey, st.streamChan, Event(UsageEvent{Usage: u}))
+	usd := al.PriceTable.charge(model, u)
+	al.emit(ctx, sessionKey, streamChan, Event(UsageEvent{Usage: u, USD: usd}))
 	if acc := runCostAccFromContext(ctx); acc != nil {
-		acc.add(u)
+		acc.add(u, usd)
 	}
 }
 
 // selectToolsForCall picks the tool registry presented to the LLM for
-// the current call: starts from al.Tools, adds the exit_plan_mode
-// sentinel when plan mode is active, then optionally narrows via
-// ToolSelector. Selector errors fall back to the full registry with a
-// thought event for visibility.
-func (al *AgentLoop) selectToolsForCall(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent, msgs []history.Message) *tools.Registry {
+// the current call: al.Tools, narrowed by the ToolSelector when one is set,
+// plus exit_plan_mode while plan mode is active. The plan tool goes on after
+// the selection, which would otherwise drop it and leave the model no way
+// out of plan mode.
+func (al *AgentLoop) selectToolsForCall(ctx context.Context, st *iterationState, msgs []history.Message) *tools.Registry {
 	toolsForCall := al.Tools
-	if al.IsPlanMode(sessionKey) {
-		toolsForCall = withPlanModeTool(toolsForCall)
-	}
 	if al.ToolSelector != nil {
-		query := latestUserMessage(msgs)
-		if filtered, selErr := al.ToolSelector.SelectRegistry(ctx, query); selErr == nil && filtered != nil {
-			toolsForCall = filtered
-		} else if selErr != nil {
-			al.emit(ctx, sessionKey, streamChan, Event(ThoughtEvent{
-				Message: fmt.Sprintf("Tool selector error, falling back to full registry: %v", selErr),
-			}))
+		if st.run.selection == nil {
+			st.run.selection = al.runToolSelector(ctx, st, msgs)
 		}
+		toolsForCall = st.run.selection
+	}
+	if al.IsPlanMode(st.sessionKey) {
+		toolsForCall = withPlanModeTool(toolsForCall, al.Tools)
 	}
 	return toolsForCall
 }
 
+// runToolSelector embeds the latest user message and returns the matching
+// tools. A selector error falls back to the full registry, for the whole
+// run, with a thought event for visibility.
+func (al *AgentLoop) runToolSelector(ctx context.Context, st *iterationState, msgs []history.Message) *tools.Registry {
+	filtered, err := al.ToolSelector.SelectRegistry(ctx, latestUserMessage(msgs))
+	if err != nil {
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
+			Message: fmt.Sprintf("Tool selector error, falling back to full registry: %v", err),
+		}))
+		return al.Tools
+	}
+	return filtered
+}
+
 // buildMsgsForLLM produces the slice handed to LLM.GenerateStream by
 // chaining the system-prompt augmentations (soft landing, tool chaining
-// hint, plan mode hint, dynamic context) and stamping the AutoCacheSystem
+// hint, plan mode hint, memory notes, dynamic context) and stamping the AutoCacheSystem
 // breakpoints when enabled. The returned slice is safe to pass to
 // providers — the caller's msgs is never mutated even when the chain takes
 // the alias fast path.
@@ -190,9 +239,13 @@ func (al *AgentLoop) buildMsgsForLLM(ctx context.Context, sessionKey string, ite
 		msgs, owned = withTailCacheHint(msgs)
 	}
 	msgsForLLM := withSoftLandingHint(iteration, al.MaxIters, msgs)
-	msgsForLLM = al.withMemoryNotesInSystem(ctx, msgsForLLM)
+	// Hints go on before the memory notes: each hint is skipped when the
+	// system prompt already carries its marker, and a note is model-written
+	// text that may quote one. It also keeps the prefix that all users share
+	// ahead of the per-scope part.
 	msgsForLLM = al.withToolChainingHint(msgsForLLM)
 	msgsForLLM = al.withPlanModeHint(sessionKey, msgsForLLM)
+	msgsForLLM = al.withMemoryNotesInSystem(ctx, msgsForLLM)
 	msgsForLLM = al.withDynamicContext(ctx, sessionKey, msgsForLLM)
 	if al.AutoCacheSystem && len(msgsForLLM) > 0 && msgsForLLM[0].Role == "system" && !msgsForLLM[0].CacheHint {
 		// Copy before stamping unless the slice is already ours:

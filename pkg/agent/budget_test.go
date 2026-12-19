@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -197,5 +199,47 @@ func TestBudgetTracker_ConcurrentAccess(t *testing.T) {
 	// 50 accumulate calls of 2 total = 100.
 	if got := bt.Usage("s").TotalTokens; got != 100 {
 		t.Fatalf("expected 100 after 50 concurrent adds, got %d", got)
+	}
+}
+
+func TestWithBudget_CapsEstimatedDollars(t *testing.T) {
+	provider := &reflectProvider{usage: TokenUsage{PromptTokens: 1_000_000, TotalTokens: 1_000_000}}
+	bt := NewBudgetTracker(0)
+	bt.BudgetUSD = 5
+	loop, _ := setup(provider)
+	WithBudget(bt)(loop)
+	WithPriceTable(PriceTable{"m": {InputPerMTokens: 3}}, "m")(loop)
+
+	ctx := context.Background()
+	for i := range 2 { // $3 each
+		if _, err := loop.RunIteration(ctx, "s1", "q"); err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+	}
+	if _, err := loop.RunIteration(ctx, "s1", "q"); !errors.Is(err, ErrBudgetExhausted) || !errors.Is(err, ErrHookRejected) {
+		t.Fatalf("err = %v, want ErrBudgetExhausted as a hook rejection", err)
+	}
+	if got := bt.Usage("s1").CostUSD; got != 6 {
+		t.Fatalf("spent $%v, want $6", got)
+	}
+
+	// A restarted process loads the spend back and still refuses.
+	restored := NewBudgetTracker(0)
+	restored.BudgetUSD = 5
+	for key, spent := range bt.Snapshot() {
+		restored.Charge(key, spent)
+	}
+	if err := restored.Guard()(ctx, "s1", 0); !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("restored guard = %v, want ErrBudgetExhausted", err)
+	}
+}
+
+func TestBudgetTracker_IgnoresNonFiniteCharges(t *testing.T) {
+	bt := NewBudgetTracker(0)
+	for _, usd := range []float64{0.5, math.NaN(), math.Inf(1), -1} {
+		bt.Charge("s", TokenUsage{CostUSD: usd})
+	}
+	if got := bt.Usage("s").CostUSD; got != 0.5 {
+		t.Fatalf("CostUSD = %v, want 0.5", got)
 	}
 }

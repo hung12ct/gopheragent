@@ -119,6 +119,34 @@ func (al *AgentLoop) loadMemoryForRun(ctx context.Context, sessionKey string) (s
 	return scope, memory.FormatNotes(notes), len(notes)
 }
 
+// withRunMemory loads the memory notes for a run, whichever entry point
+// started it, and stashes them on ctx; buildMsgsForLLM reads the cached
+// value on every iteration so notes show up on every LLM call without
+// re-hitting the Store. Persisted history is left untouched — session
+// managers that rewrite the system prompt on read (e.g. InMem) would
+// otherwise erase the injection between turns.
+//
+// Emits MemoryLoadedEvent with the resolved scope so adopters get an audit
+// signal even when zero notes load (store error, fresh scope). Scope==""
+// means fail-closed (resolver returned "" — typically an unauthenticated
+// request); the event is skipped in that case so audit logs only record
+// real attempts.
+func (al *AgentLoop) withRunMemory(ctx context.Context, sessionKey string, streamChan chan<- StreamEvent) context.Context {
+	scope, notes, count := al.loadMemoryForRun(ctx, sessionKey)
+	if scope == "" {
+		return ctx
+	}
+	if notes != "" {
+		ctx = withMemoryNotes(ctx, notes)
+	}
+	al.emit(ctx, sessionKey, streamChan, Event(MemoryLoadedEvent{
+		Scope:           scope,
+		NoteCount:       count,
+		EstimatedTokens: len(notes) / memoryCharsPerToken,
+	}))
+	return ctx
+}
+
 // loadMemoryNotes returns just the formatted block. Kept as a thin
 // wrapper so tests targeting the loader contract don't need to track
 // the scope/count return shape. Internal callers prefer
@@ -195,7 +223,7 @@ const memoryNotesSentinel = "<!-- memory-notes -->"
 // appended to the first system message's Content. The sentinel makes
 // repeat injection idempotent; the input slice is never mutated.
 //
-// Notes are appended after the base system prompt. Anthropic's prompt
+// Notes are appended after the base system prompt and the loop's hints. Anthropic's prompt
 // cache matches a contiguous prefix from byte 0, so any change to the
 // notes block does invalidate the cached region — but notes only mutate
 // between sessions (consolidator writes), never within one Run, so the
@@ -398,6 +426,7 @@ Curation rules:
 - MERGE notes that overlap (same fact, different wording → one note with the clearest phrasing).
 - ADD new durable facts, preferences, corrections, or learned mistakes the transcript reveals.
 - DROP notes that are session-specific or unlikely to apply again.
+- ORDER the notes most important first; when space is short, the last ones are left out.
 - Prefer fewer, denser, higher-signal notes over many overlapping ones.
 - Use STABLE, descriptive keys ("jira.default_workspace", not "pref_2026_05_20"). Prefer to overwrite an existing key by reusing it rather than inventing a new one for the same fact.
 

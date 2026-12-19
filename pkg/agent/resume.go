@@ -32,11 +32,11 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 	if err != nil {
 		return nil, fmt.Errorf("agent: resume: load history: %w", err)
 	}
-	_, pending := pendingToolTurn(existing)
+	idx, pending := pendingToolTurn(existing)
 	if len(pending) == 0 {
 		return nil, ErrNothingToResume
 	}
-	open := al.approvalsIn(WithSessionKey(ctx, sessionKey), pending)
+	open := al.approvalsIn(WithSessionKey(ctx, sessionKey), existing[idx:])
 	for id := range decisions {
 		if !containsCallID(open, id) {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownApproval, id)
@@ -57,24 +57,39 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 // still need a human decision, one entry per distinct call (identical
 // duplicates share the leader's decision). Use it after a restart to ask
 // the user again, or to route an incoming reply to Resume instead of Run.
+//
+// ArgsJSON has its <output_of:...> references resolved, as the call would
+// run. A call that refers to another call still without a result is left
+// out: its arguments are not known yet, and it asks once they are.
 func (al *AgentLoop) PendingApprovals(ctx context.Context, sessionKey string) ([]PendingToolCall, error) {
 	existing, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
 		return nil, fmt.Errorf("agent: pending approvals: load history: %w", err)
 	}
-	_, pending := pendingToolTurn(existing)
-	return al.approvalsIn(WithSessionKey(ctx, sessionKey), pending), nil
+	idx, pending := pendingToolTurn(existing)
+	if len(pending) == 0 {
+		return nil, nil
+	}
+	return al.approvalsIn(WithSessionKey(ctx, sessionKey), existing[idx:]), nil
 }
 
-// approvalsIn filters pending down to the calls that wait on a decision:
-// duplicates folded into their leader, and calls the gate would not stop
-// (ungated calls from a later wave) left out.
-func (al *AgentLoop) approvalsIn(ctx context.Context, pending []PendingToolCall) []PendingToolCall {
-	leaders, _ := al.splitGatedDuplicates(pending)
+// approvalsIn lists the calls of turn that wait on a decision. turn is the
+// assistant message that made the calls and the results so far. It walks the
+// same waves as executeToolWaves, with references resolved and duplicates
+// folded wave by wave, so it names exactly the calls execution would ask
+// about; calls the gate would not stop are left out.
+func (al *AgentLoop) approvalsIn(ctx context.Context, turn []history.Message) []PendingToolCall {
+	calls := pendingCallsOf(turn[0])
+	ws := seededWaveState(turn[1:], len(calls))
+	waves, _ := toolWaves(calls)
 	var out []PendingToolCall
-	for _, tc := range leaders {
-		if al.needsApproval(ctx, tc) {
-			out = append(out, tc)
+	for _, wave := range waves {
+		ready := substituteWaveArgs(ws, ws.unfinished(wave), func(string, error) {})
+		leaders, _ := al.splitGatedDuplicates(ctx, nil, ready)
+		for _, tc := range leaders {
+			if al.needsApproval(ctx, tc) {
+				out = append(out, tc)
+			}
 		}
 	}
 	return out
@@ -109,7 +124,11 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToResume)
 		return
 	}
+	if !al.passBeforeHooks(ctx, sessionKey, latestUserMessage(msgs), streamChan) {
+		return
+	}
 	streamChan <- continuedEvent(idx)
+	ctx = al.withRunMemory(ctx, sessionKey, streamChan)
 
 	st := &iterationState{
 		sessionKey: sessionKey,
@@ -130,7 +149,7 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 	if done, _ := al.recordToolTurn(ctx, st, &turn, calls, nil, ws); done {
 		return
 	}
-	al.iterateMessages(ctx, sessionKey, streamChan, turn)
+	al.iterateMessages(ctx, sessionKey, streamChan, turn, &runState{})
 	al.fireConsolidator(ctx, sessionKey)
 }
 
@@ -174,13 +193,15 @@ func pendingCallsOf(m history.Message) []PendingToolCall {
 
 // seededWaveState returns a waveState holding the tool results already in
 // history, so executeToolWaves skips those calls and <output_of:...>
-// references to them still resolve.
+// references to them still resolve. They resolve to the tool's own result,
+// as in the live run: an anti-loop warning stored after it is not part of
+// the value, and would change arguments a human already approved.
 func seededWaveState(results []history.Message, capacity int) *waveState {
 	ws := newWaveState(capacity)
 	for _, m := range results {
 		ws.toolMsgs[m.ToolCallID] = m
 		if !m.IsError {
-			ws.resultsByID[m.ToolCallID] = m.Content
+			ws.resultsByID[m.ToolCallID] = stripLoopWarning(m.Content)
 		}
 	}
 	return ws

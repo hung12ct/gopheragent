@@ -165,16 +165,16 @@ type reflectAttempt struct {
 func (a *reflectAttempt) call(ctx context.Context) (bool, error) {
 	a.buf.Reset()
 	a.emitted = false
+	if err := a.al.checkBeforeLLM(ctx, a.st.sessionKey, a.msgs); err != nil {
+		return false, err
+	}
 	pChan := make(chan StreamEvent, 32)
 	done := make(chan struct{})
 	go a.forward(ctx, pChan, done)
-	if a.st.budget.closing {
-		ctx = WithNoToolCalls(ctx) // critique the closing answer under the same rule
-	}
-	res, err := a.al.LLM.GenerateStream(ctx, a.msgs, a.st.reqTools, pChan)
+	res, err := a.al.LLM.GenerateStream(a.al.llmCallContext(ctx, a.st), a.msgs, a.st.reqTools, pChan)
 	close(pChan)
 	<-done
-	a.al.recordUsage(ctx, a.st, res.Usage)
+	a.al.recordUsage(ctx, a.st.sessionKey, a.st.streamChan, a.al.PriceModel, res.Usage)
 	a.res = res
 	return a.emitted, err
 }
@@ -203,7 +203,7 @@ func (a *reflectAttempt) forward(ctx context.Context, pChan <-chan StreamEvent, 
 		select {
 		case a.st.streamChan <- tagged:
 			for _, h := range a.al.EventHandlers {
-				h(ctx, a.st.sessionKey, tagged)
+				safeCallHandler(h, ctx, a.st.sessionKey, tagged)
 			}
 		case <-ctx.Done():
 			for range pChan {

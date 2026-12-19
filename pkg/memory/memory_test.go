@@ -361,3 +361,24 @@ func TestFormatNotes_SkipsEmptyContent(t *testing.T) {
 func keyOf(i int) string {
 	return "k-" + strconv.Itoa(i)
 }
+
+func TestInMemStore_ReplaceAllKeepsTheGivenOrder(t *testing.T) {
+	ctx := context.Background()
+	s := NewInMemStore(WithMaxNotesPerScope(3))
+	if err := s.ReplaceAll(ctx, "u", []Note{
+		{Key: "a", Content: "1"}, {Key: "z", Content: "2"}, {Key: "m", Content: "3"}, {Key: "q", Content: "4"},
+	}); err != nil {
+		t.Fatalf("ReplaceAll: %v", err)
+	}
+	notes, err := s.List(ctx, "u", ListOpts{})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var got string
+	for _, n := range notes {
+		got += n.Key
+	}
+	if got != "azm" {
+		t.Fatalf("order = %q, want %q (given order, the last note evicted)", got, "azm")
+	}
+}

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -46,5 +47,35 @@ func TestForkAtLastUser_ErrorsWhenNoUserMessages(t *testing.T) {
 		t.Fatal("expected error, got nil")
 	} else if !strings.Contains(err.Error(), "no user messages") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestForkAtLastUser_StoreWithoutFork(t *testing.T) {
+	ctx := context.Background()
+	inner := history.NewInMemSessionManager("sys")
+	sm := struct{ SessionManager }{inner} // hides Fork
+	if _, ok := any(sm).(SessionForker); ok {
+		t.Fatal("test store must not implement SessionForker")
+	}
+	seed := []history.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "one"},
+		{Role: "assistant", Content: "first"},
+		{Role: "user", Content: "two"},
+		{Role: "assistant", Content: "second"},
+	}
+	if err := inner.SaveHistory(ctx, "parent", seed); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	key, err := ForkAtLastUser(ctx, sm, "parent")
+	if err != nil || key == "parent" {
+		t.Fatalf("ForkAtLastUser = %q, %v", key, err)
+	}
+	got, _ := inner.History(ctx, key)
+	if len(got) != 3 || got[2].Content != "first" {
+		t.Fatalf("fork = %+v, want everything before the last user message", got)
+	}
+	if src, _ := inner.History(ctx, "parent"); len(src) != len(seed) {
+		t.Fatalf("fork changed its source: %d messages", len(src))
 	}
 }

@@ -116,3 +116,52 @@ func TestToolWaves_DuplicatesNotMergedWhenUngatedOrArgsDiffer(t *testing.T) {
 		t.Fatalf("ungated tool ran %d times, want 2", n)
 	}
 }
+
+func TestDuplicateCallsGatedByPolicyAskAndRunOnce(t *testing.T) {
+	write := &sideEffectTool{name: "write"}
+	loop, _ := setup(&scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{
+			{ID: "c1", Name: "write", ArgsJSON: `{"path":"/etc/x","n":1}`},
+			{ID: "c2", Name: "write", ArgsJSON: `{"n":1,"path":"/etc/x"}`},
+			{ID: "c3", Name: "write", ArgsJSON: `{"path":"/tmp/x"}`},
+			{ID: "c4", Name: "write", ArgsJSON: `{"path":"/tmp/x"}`},
+		}},
+		{Content: "ok"},
+	}}, write)
+	rules := &PermissionRuleSet{}
+	if err := rules.AddConfirm(`write(*/etc/*)`); err != nil {
+		t.Fatal(err)
+	}
+	loop.Permissions = rules
+	var asked atomic.Int32
+	loop.ConfirmHITL = func(context.Context, string, string) bool { asked.Add(1); return true }
+
+	if _, err := loop.RunIteration(context.Background(), "s1", "go"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if asked.Load() != 1 || write.runs.Load() != 3 {
+		t.Fatalf("asked=%d runs=%d, want 1 question and 3 runs (the gated pair once, the ungated pair twice)", asked.Load(), write.runs.Load())
+	}
+}
+
+type countingPolicy struct{ checks atomic.Int32 }
+
+func (c *countingPolicy) Check(context.Context, string, string) PermissionDecision {
+	c.checks.Add(1)
+	return PermissionDeny
+}
+
+func TestRepeatedCallsAreCheckedAgainstThePolicyOnce(t *testing.T) {
+	loop, _ := setup(&scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{{ID: "1", Name: "write", ArgsJSON: `{}`}, {ID: "2", Name: "write", ArgsJSON: `{}`}}},
+		{Content: "ok"},
+	}}, &sideEffectTool{name: "write"})
+	policy := &countingPolicy{}
+	loop.Permissions = policy
+	if _, err := loop.RunIteration(context.Background(), "s1", "go"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := policy.checks.Load(); got != 2 {
+		t.Fatalf("2 calls made %d policy checks, want 2", got)
+	}
+}
