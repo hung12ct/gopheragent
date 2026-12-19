@@ -36,7 +36,7 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 	if len(pending) == 0 {
 		return nil, ErrNothingToResume
 	}
-	open := al.approvalsIn(WithSessionKey(ctx, sessionKey), existing[idx+1:], pending)
+	open := al.approvalsIn(WithSessionKey(ctx, sessionKey), existing[idx:])
 	for id := range decisions {
 		if !containsCallID(open, id) {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownApproval, id)
@@ -67,22 +67,29 @@ func (al *AgentLoop) PendingApprovals(ctx context.Context, sessionKey string) ([
 		return nil, fmt.Errorf("agent: pending approvals: load history: %w", err)
 	}
 	idx, pending := pendingToolTurn(existing)
-	return al.approvalsIn(WithSessionKey(ctx, sessionKey), existing[idx+1:], pending), nil
+	if len(pending) == 0 {
+		return nil, nil
+	}
+	return al.approvalsIn(WithSessionKey(ctx, sessionKey), existing[idx:]), nil
 }
 
-// approvalsIn filters pending down to the calls that wait on a decision:
-// duplicates folded into their leader, and calls the gate would not stop
-// (ungated calls from a later wave) left out. results are the turn's tool
-// results so far; the gate judges substituted arguments, so references are
-// resolved against them first.
-func (al *AgentLoop) approvalsIn(ctx context.Context, results []history.Message, pending []PendingToolCall) []PendingToolCall {
-	ws := seededWaveState(results, len(results))
-	ready := substituteWaveArgs(ws, pending, func(string, error) {})
-	leaders, _ := al.splitGatedDuplicates(ctx, ready)
+// approvalsIn lists the calls of turn that wait on a decision. turn is the
+// assistant message that made the calls and the results so far. It walks the
+// same waves as executeToolWaves, with references resolved and duplicates
+// folded wave by wave, so it names exactly the calls execution would ask
+// about; calls the gate would not stop are left out.
+func (al *AgentLoop) approvalsIn(ctx context.Context, turn []history.Message) []PendingToolCall {
+	calls := pendingCallsOf(turn[0])
+	ws := seededWaveState(turn[1:], len(calls))
+	waves, _ := toolWaves(calls)
 	var out []PendingToolCall
-	for _, tc := range leaders {
-		if al.needsApproval(ctx, tc) {
-			out = append(out, tc)
+	for _, wave := range waves {
+		ready := substituteWaveArgs(ws, ws.unfinished(wave), func(string, error) {})
+		leaders, _ := al.splitGatedDuplicates(ctx, nil, ready)
+		for _, tc := range leaders {
+			if al.needsApproval(ctx, tc) {
+				out = append(out, tc)
+			}
 		}
 	}
 	return out
@@ -186,13 +193,15 @@ func pendingCallsOf(m history.Message) []PendingToolCall {
 
 // seededWaveState returns a waveState holding the tool results already in
 // history, so executeToolWaves skips those calls and <output_of:...>
-// references to them still resolve.
+// references to them still resolve. They resolve to the tool's own result,
+// as in the live run: an anti-loop warning stored after it is not part of
+// the value, and would change arguments a human already approved.
 func seededWaveState(results []history.Message, capacity int) *waveState {
 	ws := newWaveState(capacity)
 	for _, m := range results {
 		ws.toolMsgs[m.ToolCallID] = m
 		if !m.IsError {
-			ws.resultsByID[m.ToolCallID] = m.Content
+			ws.resultsByID[m.ToolCallID] = stripLoopWarning(m.Content)
 		}
 	}
 	return ws

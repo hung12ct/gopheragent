@@ -51,12 +51,11 @@ func (al *AgentLoop) toolCallSemaphore(waveSize int) chan struct{} {
 // leaves any call awaiting a deferred approval ends execution: later waves
 // may depend on it, and Resume runs them once the approval is answered.
 func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, ws *waveState, scheduled []PendingToolCall) {
-	waves, schedErr := scheduleToolCalls(scheduled)
+	waves, schedErr := toolWaves(scheduled)
 	if schedErr != nil {
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 			Message: fmt.Sprintf("Tool scheduler: %v — running all calls in one wave.", schedErr),
 		}))
-		waves = [][]PendingToolCall{scheduled}
 	}
 
 	for i, wave := range waves {
@@ -67,7 +66,7 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 			}))
 		})
 
-		dispatch, dups := al.splitGatedDuplicates(ctx, substitutedWave)
+		dispatch, dups := al.splitGatedDuplicates(ctx, st, substitutedWave)
 		sem := al.toolCallSemaphore(len(dispatch))
 		var wg sync.WaitGroup
 		for _, tc := range dispatch {
@@ -92,6 +91,16 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 			break
 		}
 	}
+}
+
+// toolWaves schedules calls into dependency waves. Calls that cannot be
+// scheduled come back as one wave, with the reason.
+func toolWaves(calls []PendingToolCall) ([][]PendingToolCall, error) {
+	waves, err := scheduleToolCalls(calls)
+	if err != nil {
+		return [][]PendingToolCall{calls}, err
+	}
+	return waves, nil
 }
 
 // checkpointWave saves the turn with the results recorded so far before the
@@ -125,8 +134,8 @@ type gatedDuplicate struct {
 // the same gated call twice in one turn; gating each one asks the user the
 // same question twice and, once approved, runs the side effect twice.
 // Ungated calls are left alone so read-only fan-out keeps its existing
-// behavior.
-func (al *AgentLoop) splitGatedDuplicates(ctx context.Context, wave []PendingToolCall) ([]PendingToolCall, []gatedDuplicate) {
+// behavior. st is nil outside a run (see approvalsIn).
+func (al *AgentLoop) splitGatedDuplicates(ctx context.Context, st *iterationState, wave []PendingToolCall) ([]PendingToolCall, []gatedDuplicate) {
 	if len(wave) < 2 {
 		return wave, nil
 	}
@@ -142,7 +151,7 @@ func (al *AgentLoop) splitGatedDuplicates(ctx context.Context, wave []PendingToo
 		}
 		key := toolCacheKey(tc.Name, tc.ArgsJSON)
 		leaderID, dup := seen[key]
-		if dup && al.foldsDuplicate(ctx, tc) {
+		if dup && al.foldsDuplicate(ctx, st, tc) {
 			if dups == nil {
 				out = append(make([]PendingToolCall, 0, len(wave)), wave[:i]...)
 			}
@@ -178,14 +187,26 @@ func sharesToolName(wave []PendingToolCall, i int) bool {
 
 // foldsDuplicate reports whether a repeat of tc reuses the first call's
 // result: its tool always asks for confirmation, or the policy makes this
-// call ask. The policy is consulted only for an actual repeat.
-func (al *AgentLoop) foldsDuplicate(ctx context.Context, tc PendingToolCall) bool {
+// call ask. The policy is consulted only for an actual repeat, and the
+// verdict is kept for the gate, so a checker that records or counts sees
+// each call once.
+func (al *AgentLoop) foldsDuplicate(ctx context.Context, st *iterationState, tc PendingToolCall) bool {
 	tool, ok := al.Tools.Get(tc.Name)
 	if !ok {
 		return false
 	}
-	return tool.Descriptor().RequiresConfirmation ||
-		(al.Permissions != nil && al.Permissions.Check(ctx, tc.Name, tc.ArgsJSON) == PermissionConfirm)
+	if tool.Descriptor().RequiresConfirmation {
+		return true
+	}
+	if al.Permissions == nil {
+		return false
+	}
+	if st == nil {
+		return al.Permissions.Check(ctx, tc.Name, tc.ArgsJSON) == PermissionConfirm
+	}
+	d := al.permissionFor(ctx, st, tc)
+	st.cacheVerdict(tc.ID, tc.Name, tc.ArgsJSON, d)
+	return d == PermissionConfirm
 }
 
 // copyDuplicateResults records each duplicate's reply as a copy of its

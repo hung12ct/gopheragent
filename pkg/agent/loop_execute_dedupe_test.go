@@ -143,3 +143,25 @@ func TestDuplicateCallsGatedByPolicyAskAndRunOnce(t *testing.T) {
 		t.Fatalf("asked=%d runs=%d, want 1 question and 3 runs (the gated pair once, the ungated pair twice)", asked.Load(), write.runs.Load())
 	}
 }
+
+type countingPolicy struct{ checks atomic.Int32 }
+
+func (c *countingPolicy) Check(context.Context, string, string) PermissionDecision {
+	c.checks.Add(1)
+	return PermissionDeny
+}
+
+func TestRepeatedCallsAreCheckedAgainstThePolicyOnce(t *testing.T) {
+	loop, _ := setup(&scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{{ID: "1", Name: "write", ArgsJSON: `{}`}, {ID: "2", Name: "write", ArgsJSON: `{}`}}},
+		{Content: "ok"},
+	}}, &sideEffectTool{name: "write"})
+	policy := &countingPolicy{}
+	loop.Permissions = policy
+	if _, err := loop.RunIteration(context.Background(), "s1", "go"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := policy.checks.Load(); got != 2 {
+		t.Fatalf("2 calls made %d policy checks, want 2", got)
+	}
+}

@@ -274,3 +274,81 @@ func (*pathTool) Descriptor() tools.ToolDescriptor {
 func (*pathTool) Execute(context.Context, string) (tools.Result, error) {
 	return tools.Text("/etc/passwd"), nil
 }
+
+// argRecorder returns out and keeps the arguments it ran with.
+type argRecorder struct {
+	name, out string
+	confirm   bool
+	args      []string
+}
+
+func (r *argRecorder) Descriptor() tools.ToolDescriptor {
+	return tools.ToolDescriptor{Name: r.name, Description: "records", RequiresConfirmation: r.confirm}
+}
+
+func (r *argRecorder) Execute(_ context.Context, args string) (tools.Result, error) {
+	r.args = append(r.args, args)
+	return tools.Text(r.out), nil
+}
+
+// A call whose reference resolves to the arguments of another gated call
+// runs in a later wave, so it is a question of its own: both IDs stay valid.
+func TestDeferApprovals_DuplicateAcrossWavesStaysResumable(t *testing.T) {
+	ctx := context.Background()
+	sm := history.NewInMemSessionManager("sys")
+	find, write := &argRecorder{name: "find", out: "x"}, &argRecorder{name: "write", out: "ok", confirm: true}
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{
+			{ID: "b", Name: "write", ArgsJSON: `{"p":"<output_of:c>"}`},
+			{ID: "a", Name: "write", ArgsJSON: `{"p":"x"}`},
+			{ID: "c", Name: "find", ArgsJSON: `{}`},
+		}},
+		{Content: "done"},
+	}}, find, write)
+	ids, err := drain(loop.RunText(ctx, "s1", "go"))
+	if !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "a" {
+		t.Fatalf("run asked for %v, err=%v; want [a]", ids, err)
+	}
+	pending, err := loop.PendingApprovals(ctx, "s1")
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("PendingApprovals = %+v, %v; want a and b", pending, err)
+	}
+	seq, err := loop.Resume(ctx, "s1", map[string]bool{"a": true, "b": true})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if _, err := drain(seq); err != nil || len(write.args) != 2 {
+		t.Fatalf("err=%v writes=%v, want both approved calls to run", err, write.args)
+	}
+}
+
+// The anti-loop warning stored with a result must not change the arguments a
+// human approved.
+func TestDeferApprovals_ResumeRunsTheApprovedArguments(t *testing.T) {
+	ctx := context.Background()
+	sm := history.NewInMemSessionManager("sys")
+	find, write := &argRecorder{name: "find", out: `{"id":"abc"}`}, &argRecorder{name: "write", out: "ok", confirm: true}
+	call := func(id string) PendingToolCall { return PendingToolCall{ID: id, Name: "find", ArgsJSON: `{}`} }
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{call("f1")}},
+		{ToolCalls: []PendingToolCall{call("f2")}},
+		{ToolCalls: []PendingToolCall{call("f3"), {ID: "w", Name: "write", ArgsJSON: `{"id":"<output_of:f3.id>"}`}}},
+		{Content: "done"},
+	}}, find, write)
+	var shown string
+	for ev := range loop.RunText(ctx, "s1", "go") {
+		if p, ok := ev.Payload.(ActionRequiredEvent); ok {
+			shown = p.Args
+		}
+	}
+	seq, err := loop.Resume(ctx, "s1", map[string]bool{"w": true})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if _, err := drain(seq); err != nil {
+		t.Fatalf("resumed run: %v", err)
+	}
+	if shown != `{"id":"abc"}` || len(write.args) != 1 || write.args[0] != shown {
+		t.Fatalf("approved %s, executed %v", shown, write.args)
+	}
+}
