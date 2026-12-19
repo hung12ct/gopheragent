@@ -378,3 +378,35 @@ func TestPermissionConfirm_FiresHITLForUngatedTool(t *testing.T) {
 		}
 	})
 }
+
+func TestGlobMatch_QuestionMarkMatchesOneCharacter(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, s string
+		want       bool
+	}{
+		{"?", "é", true},
+		{"??", "é", false},
+		{"/tmp/?.txt", "/tmp/ữ.txt", true},
+		{"*?", "日本", true},
+		{"*?本", "日本", true},
+		{"*??本", "日本", false},
+		{"*é*", "caféine", true},
+	} {
+		if got := globMatch(tc.pattern, tc.s); got != tc.want {
+			t.Errorf("globMatch(%q, %q) = %v, want %v", tc.pattern, tc.s, got, tc.want)
+		}
+	}
+}
+
+func TestParsePermissionRule_RejectsRulesThatCannotMeanWhatTheySay(t *testing.T) {
+	for _, rule := range []string{"shell()", "shell)", "shell(ls"} {
+		if _, err := NewPermissionRuleSet(nil, []string{rule}); err == nil {
+			t.Errorf("rule %q was accepted", rule)
+		}
+	}
+	for _, rule := range []string{"shell", "shell(*)", "shell(f(x))"} {
+		if _, err := NewPermissionRuleSet(nil, []string{rule}); err != nil {
+			t.Errorf("rule %q was rejected: %v", rule, err)
+		}
+	}
+}

@@ -15,12 +15,17 @@ For agents with no human reviewer, pre-approve trusted tools with the
 permission DSL (deny-over-allow ordering):
 
 ```go
-loop.Permissions = agent.NewPermissionRuleSet().
-    Allow("call_sql_agent").     // bypass HITL for this tool
-    Deny("dangerous_tool")       // deny always wins
+rules, err := agent.NewPermissionRuleSet(
+    []string{"call_sql_agent"},             // allow: bypass HITL for this tool
+    []string{"dangerous_tool", "shell(*sudo*)"}, // deny: always wins
+)
+loop.Permissions = rules
 ```
 
-`Allow` / `Deny` accept glob patterns, so you can gate families of tools.
+A rule is a tool name, or `tool(glob)` matched against the call's JSON
+arguments (`*` any sequence, `?` one character). `tool()` is rejected: write
+`tool` to match every call. `rules.AddConfirm` forces approval for matching
+calls of a tool that does not normally ask.
 
 ## Opt a tool out of confirmation
 
@@ -64,6 +69,7 @@ to `Resume` instead of `Run`.
 
 - A new `Run` on the session seals pending calls as cancelled, which is
   how a user moving on reads to the model.
-- `Resume` does not lock the session. Route each session's answers
-  through one goroutine, or an approved call can run twice.
+- Runs on one session are serialized within one `AgentLoop`. With several
+  processes, route each session's answers to one of them, or an approved
+  call can run twice.
 - Sub-agent workers and the plan-mode gate still block on their callbacks.

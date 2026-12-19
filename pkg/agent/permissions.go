@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // PermissionDecision is the outcome of a per-call permission check.
@@ -62,9 +63,10 @@ type PermissionChecker interface {
 // first match wins; if no rule matches the decision is
 // PermissionPrompt and the loop falls back to HITL.
 //
-//	rules := agent.NewPermissionRuleSet().
-//	    Allow(`Bash(*"git status"*)`, `WebFetch(*github.com*)`).
-//	    Deny(`Bash(*"rm -rf"*)`, `Bash(*"sudo "*)`)
+//	rules, err := agent.NewPermissionRuleSet(
+//	    []string{`Bash(*"git status"*)`, `WebFetch(*github.com*)`}, // allow
+//	    []string{`Bash(*"rm -rf"*)`, `Bash(*"sudo "*)`},            // deny
+//	)
 //	loop.Permissions = rules
 type PermissionRuleSet struct {
 	allow   []permissionRule
@@ -89,8 +91,8 @@ type permissionRule struct {
 // an empty ruleset that Check always evaluates to PermissionPrompt.
 //
 //	rs, err := agent.NewPermissionRuleSet(
-//	    []string{"read_file:/etc/*"},
-//	    []string{"write_file:*"},
+//	    []string{"read_file(*/srv/*)"},
+//	    []string{"write_file"},
 //	)
 //	if err != nil { return err }
 func NewPermissionRuleSet(allow, deny []string) (*PermissionRuleSet, error) {
@@ -186,6 +188,10 @@ func (rule permissionRule) matches(toolName, argsJSON string) bool {
 // returns the parsed rule. The glob section uses the last ) in the
 // string as the closer so patterns containing a literal ( are OK as
 // long as they end with a matching ).
+//
+// An empty pattern, "ToolName()", is rejected: it reads as "called with no
+// arguments" but would match every call. So is a ) with no (, which would
+// otherwise become a tool name that never matches.
 func parsePermissionRule(s string) (permissionRule, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -193,6 +199,9 @@ func parsePermissionRule(s string) (permissionRule, error) {
 	}
 	open := strings.Index(s, "(")
 	if open < 0 {
+		if strings.Contains(s, ")") {
+			return permissionRule{}, fmt.Errorf("agent: permission rule %q has ')' without '('", s)
+		}
 		return permissionRule{ToolName: s}, nil
 	}
 	if !strings.HasSuffix(s, ")") {
@@ -202,7 +211,11 @@ func parsePermissionRule(s string) (permissionRule, error) {
 	if name == "" {
 		return permissionRule{}, fmt.Errorf("agent: permission rule %q has empty tool name", s)
 	}
-	return permissionRule{ToolName: name, ArgGlob: s[open+1 : len(s)-1]}, nil
+	glob := s[open+1 : len(s)-1]
+	if glob == "" {
+		return permissionRule{}, fmt.Errorf("agent: permission rule %q has an empty argument pattern; write %q to match every call", s, name)
+	}
+	return permissionRule{ToolName: name, ArgGlob: glob}, nil
 }
 
 func parseRules(patterns []string) ([]permissionRule, error) {
@@ -219,23 +232,29 @@ func parseRules(patterns []string) ([]permissionRule, error) {
 
 // globMatch reports whether s matches pattern. Supports * (any
 // sequence, including empty) and ? (any single character). All other
-// bytes are literal — no character classes, no escaping. The two-
-// pointer algorithm runs in O(len(pattern)+len(s)) amortized.
+// characters are literal — no character classes, no escaping. A character
+// is a UTF-8 rune, so ? matches "é" whole. Greedy two-pointer matching
+// that backtracks to the latest *, without allocating.
 func globMatch(pattern, s string) bool {
 	pi, si := 0, 0
 	starPi, starSi := -1, 0
 	for si < len(s) {
 		switch {
-		case pi < len(pattern) && (pattern[pi] == s[si] || pattern[pi] == '?'):
+		case pi < len(pattern) && pattern[pi] == '?':
+			_, w := utf8.DecodeRuneInString(s[si:])
 			pi++
-			si++
+			si += w
 		case pi < len(pattern) && pattern[pi] == '*':
 			starPi = pi
 			starSi = si
 			pi++
+		case pi < len(pattern) && pattern[pi] == s[si]:
+			pi++
+			si++
 		case starPi >= 0:
 			pi = starPi + 1
-			starSi++
+			_, w := utf8.DecodeRuneInString(s[starSi:])
+			starSi += w
 			si = starSi
 		default:
 			return false
