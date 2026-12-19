@@ -206,19 +206,22 @@ func (t *auditedTool) writeStarted(ctx context.Context, inv ToolInvocation) erro
 }
 
 // AuditConfirm wraps a HITL ConfirmFunc so every human verdict — approved,
-// denied, timed out, or cancelled — is recorded as an ApprovalDecision.
+// denied, timed out, or cancelled — is recorded as an ApprovalDecision. An
+// approval that arrives after ctx has ended is recorded as timed out or
+// cancelled and returned as a refusal, so the record matches what the loop
+// does with it.
 func AuditConfirm(inner agent.ConfirmFunc, e Emitter, opts ...Option) agent.ConfirmFunc {
 	o := newOptions(opts)
 	return func(ctx context.Context, toolName, argsJSON string) bool {
 		approved := inner(ctx, toolName, argsJSON)
 		d := DecisionDenied
-		switch {
+		switch ctxErr := ctx.Err(); {
+		case errors.Is(ctxErr, context.DeadlineExceeded):
+			d, approved = DecisionTimedOut, false
+		case ctxErr != nil:
+			d, approved = DecisionCanceled, false
 		case approved:
 			d = DecisionApproved
-		case errors.Is(ctx.Err(), context.DeadlineExceeded):
-			d = DecisionTimedOut
-		case errors.Is(ctx.Err(), context.Canceled):
-			d = DecisionCanceled
 		}
 		ev := ApprovalDecision{Common: o.common(ctx), Tool: toolName, CallID: tools.ToolCallIDFromContext(ctx), Decision: d}
 		if err := send(ctx, e, ev); err != nil {

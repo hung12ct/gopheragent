@@ -327,3 +327,67 @@ func TestEventHandler_SkipsASpentBudget(t *testing.T) {
 	err := &agent.HookRejectedError{Cause: agent.ErrBudgetExhausted}
 	h(context.Background(), "s1", agent.Event(agent.ErrorEvent{Err: err, Message: err.Error()}))
 }
+
+// gateOnce asks for one gated call, then answers.
+type gateOnce struct{ asked bool }
+
+func (g *gateOnce) GenerateStream(context.Context, []history.Message, *tools.Registry, chan<- agent.StreamEvent) (agent.LLMResult, error) {
+	if !g.asked {
+		g.asked = true
+		return agent.LLMResult{ToolCalls: []agent.PendingToolCall{{ID: "1", Name: "wire", ArgsJSON: "{}"}}}, nil
+	}
+	return agent.LLMResult{Content: "done"}, nil
+}
+
+type gatedTool struct{ runs int }
+
+func (*gatedTool) Descriptor() tools.ToolDescriptor {
+	return tools.ToolDescriptor{Name: "wire", Description: "moves money", RequiresConfirmation: true}
+}
+
+func (g *gatedTool) Execute(context.Context, string) (tools.Result, error) {
+	g.runs++
+	return tools.Text("ok"), nil
+}
+
+type slowEmitter struct{ *fakeEmitter }
+
+func (s slowEmitter) Send(ctx context.Context, evs ...Event) error {
+	time.Sleep(30 * time.Millisecond)
+	return s.fakeEmitter.Send(ctx, evs...)
+}
+
+// The audit trail must say what the gate did: a timeout is on record by the
+// time the run ends, and an approval that comes too late is not an approval.
+func TestAuditConfirm_RecordMatchesTheTimedOutGate(t *testing.T) {
+	run := func(t *testing.T, e Emitter, inner agent.ConfirmFunc) *gatedTool {
+		t.Helper()
+		tool := &gatedTool{}
+		reg := tools.NewRegistry()
+		if err := reg.Register(tool); err != nil {
+			t.Fatal(err)
+		}
+		loop := agent.New(history.NewInMemSessionManager("s"), reg, &gateOnce{},
+			agent.WithHITL(AuditConfirm(inner, e), 5*time.Millisecond))
+		if _, err := loop.RunIteration(actorCtx(), "s1", "go"); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		return tool
+	}
+	check := func(t *testing.T, f *fakeEmitter, tool *gatedTool) {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.events) != 1 || f.events[0].(ApprovalDecision).Decision != DecisionTimedOut || tool.runs != 0 {
+			t.Fatalf("events=%+v runs=%d, want one timed_out record and no execution", f.events, tool.runs)
+		}
+	}
+	t.Run("record written before the run ends", func(t *testing.T) {
+		f := &fakeEmitter{}
+		check(t, f, run(t, slowEmitter{f}, func(ctx context.Context, _, _ string) bool { <-ctx.Done(); return false }))
+	})
+	t.Run("late approval", func(t *testing.T) {
+		f := &fakeEmitter{}
+		check(t, f, run(t, f, func(ctx context.Context, _, _ string) bool { <-ctx.Done(); return true }))
+	})
+}

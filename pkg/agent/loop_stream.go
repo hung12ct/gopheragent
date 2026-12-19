@@ -292,9 +292,10 @@ type AgentLoop struct {
 	// callback ctx with this deadline; on expiry the gate emits
 	// EventTypeHITLTimedOut, and the model receives a timeout-specific
 	// directive (distinct from a user denial) so it can ask the user to retry
-	// rather than seek an alternative. The gate does not wait for a callback
-	// that ignores its ctx: it keeps running and its late answer is
-	// discarded, so watch ctx to take the prompt down.
+	// rather than seek an alternative. A callback that ignores its ctx is
+	// abandoned a second after the deadline: it keeps running, its late answer
+	// is discarded, and the next call's prompt can open while it still waits,
+	// so watch ctx to take the prompt down.
 	ConfirmHITLTimeout time.Duration
 
 	// DeferApprovals makes the HITL gate durable. A call that needs approval

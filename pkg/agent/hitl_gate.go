@@ -105,10 +105,17 @@ func (al *AgentLoop) runHITLGate(ctx context.Context, sessionKey string, streamC
 	return hitlDenied
 }
 
-// askHITL runs ConfirmHITL and returns its answer, or false once ctx ends. A
-// callback blocked on something that ignores ctx must not hold the wave past
-// the timeout or a cancelled run, so it runs on its own goroutine: it may
-// outlive the gate, and an answer that comes late is discarded.
+// hitlReturnGrace is how long the gate waits, once its ctx has ended, for
+// ConfirmHITL to return. A callback that watches ctx returns at once, and the
+// grace lets it finish what it does on the way out, such as writing the
+// audit record of the timeout.
+const hitlReturnGrace = time.Second
+
+// askHITL runs ConfirmHITL and returns its answer. A callback blocked on
+// something that ignores ctx must not hold the wave past the timeout or a
+// cancelled run, so it runs on its own goroutine: hitlReturnGrace after ctx
+// ends the gate stops waiting, the answer is no, and one that comes later
+// is discarded.
 func (al *AgentLoop) askHITL(ctx context.Context, tc PendingToolCall) bool {
 	answer := make(chan bool, 1)
 	go func() { answer <- al.ConfirmHITL(ctx, tc.Name, tc.ArgsJSON) }()
@@ -116,6 +123,13 @@ func (al *AgentLoop) askHITL(ctx context.Context, tc PendingToolCall) bool {
 	case approved := <-answer:
 		return approved
 	case <-ctx.Done():
+	}
+	grace := time.NewTimer(hitlReturnGrace)
+	defer grace.Stop()
+	select {
+	case approved := <-answer:
+		return approved
+	case <-grace.C:
 		return false
 	}
 }
