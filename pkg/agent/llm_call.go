@@ -178,7 +178,7 @@ func (al *AgentLoop) selectToolsForCall(ctx context.Context, sessionKey string, 
 
 // buildMsgsForLLM produces the slice handed to LLM.GenerateStream by
 // chaining the system-prompt augmentations (soft landing, tool chaining
-// hint, plan mode hint, dynamic context) and stamping the AutoCacheSystem
+// hint, plan mode hint, memory notes, dynamic context) and stamping the AutoCacheSystem
 // breakpoints when enabled. The returned slice is safe to pass to
 // providers — the caller's msgs is never mutated even when the chain takes
 // the alias fast path.
@@ -190,9 +190,13 @@ func (al *AgentLoop) buildMsgsForLLM(ctx context.Context, sessionKey string, ite
 		msgs, owned = withTailCacheHint(msgs)
 	}
 	msgsForLLM := withSoftLandingHint(iteration, al.MaxIters, msgs)
-	msgsForLLM = al.withMemoryNotesInSystem(ctx, msgsForLLM)
+	// Hints go on before the memory notes: each hint is skipped when the
+	// system prompt already carries its marker, and a note is model-written
+	// text that may quote one. It also keeps the prefix that all users share
+	// ahead of the per-scope part.
 	msgsForLLM = al.withToolChainingHint(msgsForLLM)
 	msgsForLLM = al.withPlanModeHint(sessionKey, msgsForLLM)
+	msgsForLLM = al.withMemoryNotesInSystem(ctx, msgsForLLM)
 	msgsForLLM = al.withDynamicContext(ctx, sessionKey, msgsForLLM)
 	if al.AutoCacheSystem && len(msgsForLLM) > 0 && msgsForLLM[0].Role == "system" && !msgsForLLM[0].CacheHint {
 		// Copy before stamping unless the slice is already ours:

@@ -195,7 +195,7 @@ const memoryNotesSentinel = "<!-- memory-notes -->"
 // appended to the first system message's Content. The sentinel makes
 // repeat injection idempotent; the input slice is never mutated.
 //
-// Notes are appended after the base system prompt. Anthropic's prompt
+// Notes are appended after the base system prompt and the loop's hints. Anthropic's prompt
 // cache matches a contiguous prefix from byte 0, so any change to the
 // notes block does invalidate the cached region — but notes only mutate
 // between sessions (consolidator writes), never within one Run, so the

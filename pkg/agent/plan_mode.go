@@ -87,13 +87,14 @@ func withPlanModeTool(reg *tools.Registry) *tools.Registry {
 
 // withPlanModeHint returns msgs augmented with the plan-mode instructions
 // when sessionKey is in plan mode. Input slice is never mutated; sentinel
-// check ensures idempotency across retries.
+// check ensures idempotency across retries (a folded compaction summary is
+// not scanned, since it may quote the sentinel).
 func (al *AgentLoop) withPlanModeHint(sessionKey string, msgs []history.Message) []history.Message {
 	if !al.IsPlanMode(sessionKey) {
 		return msgs
 	}
 	for _, m := range msgs {
-		if m.Role == "system" && strings.Contains(m.Content, planModeSentinel) {
+		if m.Role == "system" && strings.Contains(withoutFoldedSummary(m.Content), planModeSentinel) {
 			return msgs
 		}
 	}
