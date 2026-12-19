@@ -2,6 +2,39 @@
 
 All notable changes to GopherAgent are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow [Semantic Versioning](https://semver.org/) — pre-1.0, breaking API changes only require a minor bump.
 
+## [v0.50.0] — 2026-12-19
+
+Hooks, budgets and approvals now cover every way a run can start and agree with what actually runs.
+
+### Added
+
+- **Dollar budgets.** `BudgetTracker.BudgetUSD` caps a session's spend in dollars, next to the token `Budget`. `WithBudget(bt)` wires the tracker into a loop, and `Charge` loads stored spend back after a restart. It needs priced calls: a `PriceTable`, or a provider that reports its charge. (`pkg/agent/budget.go`)
+- **`ErrBudgetExhausted`** identifies a run refused for a spent budget, as opposed to any other hook refusal. The audit log does not record it as a security violation.
+- **`UsageEvent.USD`** carries the dollars of each LLM call: the provider's own charge when reported, otherwise the `PriceTable` estimate.
+- **Sub-agent spend counts against the parent's budget.** `call_sub_agent` and `call_sql_agent` workers take the parent's pricing, and custom sub-agent tools can do the same with `WithPricingFromContext`. A worker on another model is estimated at the parent's rates unless its provider reports a charge. (`pkg/agent/cost.go`)
+- **`Compactor.PriceModel`** prices compaction when the summarizer is a different model from the loop's.
+- **`ForkAtLastUser` works on any session store.** Stores without `Fork` fall back to a load and a save.
+
+### Changed (breaking)
+
+- **`BeforeHooks` also run on `Continue` and `Resume`**, with the latest user text as input. On all four entry points they run before the session changes, so a refused `Regenerate` keeps the old answer. A hook that counts messages will count these runs too.
+- **A `BeforeLLMHook` refusal is a `HookRejectedError`.** It matches `ErrHookRejected`, no longer `ErrLLMFailure`, and is not retried. The first call is checked before the user's message is stored. Self-critique rounds go through the hooks too.
+- **Compaction emits its own `UsageEvent`** and counts in `RunCostEvent` and the budget. Do not also add `CompactedEvent.Usage`.
+- **`tool()` permission rules are rejected.** Write `tool` to match every call.
+- **`PendingApprovals` and `Resume` leave out calls whose arguments are not known yet**, because they refer to a call that has no result. Deciding one early returns `ErrUnknownApproval`; the run asks once the arguments are known.
+
+### Fixed
+
+- **`Resume` could run arguments other than the approved ones.** When a tool result carried an anti-loop warning, an `<output_of:…>` reference to it resolved differently on `Resume`: a human approved `{"id":"abc"}` and the tool ran with `{"id":null}`. (`pkg/agent/resume.go`)
+- **Approvals:** a deferred call gated by the policy on its resolved arguments can be approved. Identical calls gated by the policy ask and run once, as calls to a `RequiresConfirmation` tool already did. Calls that differ only in large integers are no longer taken for duplicates.
+- **`ConfirmHITLTimeout` holds when the callback ignores ctx.** The gate stops waiting one second after the deadline or a cancelled run, and a late answer is discarded. `AuditConfirm` records such a late approval as timed out or cancelled.
+- **`Regenerate`:** the cut and the replayed question are stored in one save, so a failed save no longer loses the question. `PreviousAssistantIndex` is -1 when the replayed turn had no answer, and no `session_created` event is sent.
+- **Memory:** notes are loaded on `Continue` and `Resume`. `InMemStore.ReplaceAll` keeps the given order, so eviction drops the least important note, and the consolidator asks for notes in that order. Notes or summaries that quote a hint no longer suppress it.
+- **Tools:** the `ToolSelector` runs once per run instead of on every LLM call, and `exit_plan_mode` stays available in plan mode whatever it selects.
+- **Events:** `EventHandlers` receive every event a tool or sub-agent forwards, even when a slow reader makes the stream drop it.
+- **Permissions:** `?` in a glob matches one character, not one byte.
+- **Docs:** cache-read rates per model on `ModelPricing`, and permission examples that used an API that does not exist.
+
 ## [v0.49.0] — 2026-12-06
 
 A correctness, cost and consistency pass over the loop, the providers, context management and tools.
@@ -816,6 +849,7 @@ Multi-user, long-running, audit-friendly chat surface — the foundation for sid
 - README section on the permission flow — documents `RequiresConfirmation` × `ConfirmHITL` × `Permissions` interaction.
 - Enum struct tag support in `tools.SchemaFor[T]()` — emit values into JSON-Schema's `enum` array so providers reject invalid values upstream.
 
+[v0.50.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.50.0
 [v0.49.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.49.0
 [v0.48.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.48.0
 [v0.47.1]: https://github.com/hung12ct/gopheragent/releases/tag/v0.47.1
