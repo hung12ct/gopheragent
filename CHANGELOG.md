@@ -2,6 +2,37 @@
 
 All notable changes to GopherAgent are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow [Semantic Versioning](https://semver.org/) — pre-1.0, breaking API changes only require a minor bump.
 
+## [v0.51.0] — 2026-12-20
+
+Background tasks keep their results and stay in their session, and the Gemini provider reports what it was billed, refused or asked to think about.
+
+### Added
+
+- **`tools.Result.Pending`** marks a result that says the work is still under way. The anti-loop detector skips it and it is never cached, so a run can poll `check_async_task` without ending in `ErrLoopDetected`. It is stored as `history.Message.Pending`, so this also holds after `Resume` and `Continue`.
+- **`AgentLoop.Inbox`** is read before every model call, and what it returns joins the run as user messages. Async workers receive their instructions through it. (`pkg/agent/async.go`)
+- **`InMemoryTaskStore.Clear(sessionKey)`** frees a session's task list.
+- **Gemini follows the loop's thinking budget:** a thinking level on Gemini 3, a token budget on 2.5, nothing on other models. Thought summaries stream as `ThoughtEvent`, not as answer text.
+
+### Changed (breaking)
+
+- **`SessionManager` gains `FinishAsyncTask`.** It updates a task only if the session still holds it, so a finished task cannot bring a deleted session back. Custom session stores must add it.
+- **`AsyncTaskManager.UpdateTask` takes the session key first**, and returns an error when the worker's queue is full or the worker has finished.
+- **`StartTask` fails when the task record cannot be read or saved**, instead of starting a worker nobody can find.
+- **The Gemini embedder defaults to `gemini-embedding-2`**, as `text-embedding-004` was shut down on 2026-01-14, and sends no task type. Vectors have 3072 dimensions instead of 768, so an index built with the old default must be embedded again.
+- **Gemini reports a blocked prompt as `ErrLLMContentBlocked`**, and an empty stream with no finish reason as an `IncompleteResponseError`. Both used to be an empty success.
+- **Sub-agent events wait for the reader** instead of being dropped when the stream is slow. Tool progress is still dropped.
+- **`mcptools` skips a tool with a parameter name outside `^[a-zA-Z0-9_.-]{1,64}$`**, with the reason in the returned error. Anthropic refuses every request that carries one.
+
+### Fixed
+
+- **Async tasks:** a session can no longer cancel or steer another session's task. Concurrent tasks of one session no longer lose each other's records. The final write is retried and kept in memory until it succeeds, so a failed save is no longer reported as "Process restarted". Instructions reach a running worker, also while it writes its final answer.
+- **Dynamic context:** async workers apply the caller's `DynamicContext`, and workers call it with the user's session key instead of their own.
+- **Speculative tools** keep the events they emit; they are sent once the call is announced.
+- **`FileSessionManager`:** async tasks are written to disk. The first write after a restart no longer wipes the stored history, title, behavior and tombstone. A save racing a `Delete` no longer brings the file back.
+- **`MySQLSessionManager`:** a history save no longer puts a finished task back to running.
+- **Gemini:** usage includes thinking and tool-use prompt tokens, which cost and budget limits missed. A failed tool result is sent as an error. The model's call IDs are sent back. A call without arguments is `{}`, not `null`. Tool parameters without a plain type reach the model. An invalid API key is `ErrLLMAuth`. The transcriber checks its size limit on the encoded request.
+- **`mcptools`:** an empty text block no longer hides a result's structured content.
+
 ## [v0.50.0] — 2026-12-19
 
 Hooks, budgets and approvals now cover every way a run can start and agree with what actually runs.
@@ -849,6 +880,7 @@ Multi-user, long-running, audit-friendly chat surface — the foundation for sid
 - README section on the permission flow — documents `RequiresConfirmation` × `ConfirmHITL` × `Permissions` interaction.
 - Enum struct tag support in `tools.SchemaFor[T]()` — emit values into JSON-Schema's `enum` array so providers reject invalid values upstream.
 
+[v0.51.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.51.0
 [v0.50.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.50.0
 [v0.49.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.49.0
 [v0.48.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.48.0
