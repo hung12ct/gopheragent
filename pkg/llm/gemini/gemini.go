@@ -142,13 +142,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 			continue
 		}
 		if resp.UsageMetadata != nil {
-			usage = agent.TokenUsage{
-				PromptTokens:     int(resp.UsageMetadata.PromptTokenCount),
-				CompletionTokens: int(resp.UsageMetadata.CandidatesTokenCount),
-				TotalTokens:      int(resp.UsageMetadata.TotalTokenCount),
-				// promptTokenCount already includes the cached part.
-				CacheReadTokens: int(resp.UsageMetadata.CachedContentTokenCount),
-			}
+			usage = usageFrom(resp.UsageMetadata)
 		}
 		if len(resp.Candidates) == 0 {
 			continue
@@ -197,6 +191,21 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		return result, err
 	}
 	return result, nil
+}
+
+// usageFrom maps Gemini's usage metadata. Thought tokens are billed as
+// output and tool-use prompt tokens as input, but the API reports each
+// apart from candidatesTokenCount and promptTokenCount, so both are added
+// back: leaving them out under-reports cost and budget use, most of all on
+// models that think by default.
+func usageFrom(m *genai.GenerateContentResponseUsageMetadata) agent.TokenUsage {
+	return agent.TokenUsage{
+		PromptTokens:     int(m.PromptTokenCount + m.ToolUsePromptTokenCount),
+		CompletionTokens: int(m.CandidatesTokenCount + m.ThoughtsTokenCount),
+		TotalTokens:      int(m.TotalTokenCount),
+		// promptTokenCount already includes the cached part.
+		CacheReadTokens: int(m.CachedContentTokenCount),
+	}
 }
 
 // skipThoughtSignature is the placeholder Gemini accepts in place of a real

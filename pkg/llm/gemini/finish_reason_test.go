@@ -172,3 +172,16 @@ func TestFinishReasonErr_Classification(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateStream_UsageCountsThoughtAndToolUseTokens(t *testing.T) {
+	p := streamProvider(t,
+		`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"toolUsePromptTokenCount":4,"candidatesTokenCount":5,"thoughtsTokenCount":20,"totalTokenCount":39}}`,
+	)
+	res, _, err := runStream(t, p)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Usage.PromptTokens != 14 || res.Usage.CompletionTokens != 25 || res.Usage.TotalTokens != 39 {
+		t.Fatalf("usage = %+v, want prompt 14, completion 25, total 39", res.Usage)
+	}
+}
