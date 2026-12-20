@@ -158,6 +158,7 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, taskID, sessionKey, agen
 	workerLoop := NewAgentLoop(m.Sessions, m.Tools, m.LLM)
 	workerLoop.MaxIters = 20
 	workerLoop.EmitThoughts = false
+	workerLoop.DynamicContext = DynamicContextFuncFromContext(ctx)
 
 	workerLoop.BeforeHooks = append(workerLoop.BeforeHooks, func(hookCtx context.Context, _ string, _ string) error {
 		m.mu.RLock()

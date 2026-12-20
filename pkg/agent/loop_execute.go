@@ -451,7 +451,7 @@ func (al *AgentLoop) toolCallContext(ctx context.Context, st *iterationState, to
 	toolCtx := tools.WithProgressFunc(ctx, func(msg string) {
 		forward(Event(ToolProgressEvent{Name: toolName, ToolCallID: callID, Message: msg}))
 	})
-	toolCtx = WithDynamicContextFunc(toolCtx, al.DynamicContext)
+	toolCtx = WithDynamicContextFunc(toolCtx, bindSessionKey(al.DynamicContext, st.sessionKey))
 	toolCtx = WithConfirmHITL(toolCtx, al.ConfirmHITL)
 	toolCtx = WithConfirmHITLTimeout(toolCtx, al.ConfirmHITLTimeout)
 	if al.PriceTable != nil {
