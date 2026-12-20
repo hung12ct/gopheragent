@@ -354,6 +354,13 @@ type AgentLoop struct {
 	// for the hot-path contract and prompt-cache interaction notes.
 	DynamicContext DynamicContextFunc
 
+	// Inbox, when non-nil, is read at the start of every iteration, before
+	// the model call. Each string it returns is appended to the run's
+	// messages as a user message prefixed "[Update from Main Agent]: ", so
+	// the loop's normal saves persist it. It must not block; return nil when
+	// nothing is waiting. The async task manager uses it to steer workers.
+	Inbox func() []string
+
 	// OnToolResult, when non-nil, runs after every successful tool execution
 	// and may rewrite the result string (or veto it via a non-nil error)
 	// before it reaches the LLM context, the inline-render path, the cache,

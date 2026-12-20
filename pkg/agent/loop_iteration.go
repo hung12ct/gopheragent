@@ -42,6 +42,12 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 	var iterErr error
 	defer func() { endSpan(iterErr) }()
 
+	if al.Inbox != nil {
+		for _, item := range al.Inbox() {
+			*msgs = append(*msgs, history.Message{Role: "user", Content: "[Update from Main Agent]: " + item})
+		}
+	}
+
 	// Pruning is transient: the trimmed slice fuels just this LLM call.
 	// *msgs stays at full fidelity so SetHistory / saveSession persist the
 	// untouched conversation — without this distinction every prune would

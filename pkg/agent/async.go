@@ -17,8 +17,10 @@ type ActiveTask struct {
 	// CancelFunc stops the worker goroutine.
 	CancelFunc context.CancelFunc
 	// InstructionChan delivers steering instructions from the main agent to
-	// the worker. Buffered — senders never block, but excess instructions are
-	// drained at each iteration boundary.
+	// the worker. Buffered; UpdateTask refuses an instruction when it is
+	// full. The worker drains it before each of its model calls (see
+	// AgentLoop.Inbox); an instruction that arrives during its last call is
+	// not read.
 	InstructionChan chan string
 
 	// sessionKey is the parent session that owns the task. Cancel and update
@@ -28,6 +30,19 @@ type ActiveTask struct {
 	// failed. Set (under AsyncTaskManager.mu) only after the worker exited;
 	// SyncTasks keeps retrying it and reports it meanwhile.
 	final *history.AsyncTask
+}
+
+// drain returns every instruction waiting on the channel without blocking.
+func (t *ActiveTask) drain() []string {
+	var out []string
+	for {
+		select {
+		case inst := <-t.InstructionChan:
+			out = append(out, inst)
+		default:
+			return out
+		}
+	}
 }
 
 // AsyncTaskManager owns the lifecycle of background worker agents. Each task
@@ -211,40 +226,7 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, task *ActiveTask, taskID
 	workerLoop.EmitThoughts = false
 	workerLoop.DynamicContext = DynamicContextFuncFromContext(ctx)
 
-	workerLoop.BeforeHooks = append(workerLoop.BeforeHooks, func(hookCtx context.Context, _ string, _ string) error {
-		m.mu.RLock()
-		task, ok := m.ActiveTasks[taskID]
-		m.mu.RUnlock()
-		if !ok {
-			return nil
-		}
-		// Drain all pending instructions so none are lost when multiple
-		// updates arrive during a single iteration.
-		var collected []string
-	drain:
-		for {
-			select {
-			case inst := <-task.InstructionChan:
-				collected = append(collected, inst)
-			default:
-				break drain
-			}
-		}
-		if len(collected) > 0 {
-			msgs, herr := m.Sessions.History(hookCtx, workerSessionKey)
-			if herr != nil {
-				log.Printf("[async] history read failed for worker %q: %v", workerSessionKey, herr)
-				return nil
-			}
-			for _, inst := range collected {
-				msgs = append(msgs, history.Message{Role: "user", Content: "[Update from Main Agent]: " + inst})
-			}
-			if serr := m.Sessions.SaveHistory(hookCtx, workerSessionKey, msgs); serr != nil {
-				log.Printf("[async] history save failed for worker %q: %v", workerSessionKey, serr)
-			}
-		}
-		return nil
-	})
+	workerLoop.Inbox = task.drain
 
 	instruction := fmt.Sprintf("[%s Async Worker]\nTask: %s", agentName, initialDesc)
 	result, err := workerLoop.RunIteration(ctx, workerSessionKey, instruction)

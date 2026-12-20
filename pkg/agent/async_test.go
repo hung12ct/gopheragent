@@ -462,3 +462,65 @@ func TestAsyncTaskManager_FailedFinalSaveIsKeptAndRetried(t *testing.T) {
 		t.Fatalf("expected stored status success, got %+v", tasks[id])
 	}
 }
+
+// steerTool blocks until release is closed, so the test can steer the
+// worker while it is between model calls.
+type steerTool struct{ started, release chan struct{} }
+
+func (s *steerTool) Descriptor() tools.ToolDescriptor {
+	return tools.ToolDescriptor{Name: "wait", Description: "waits", Display: tools.DefaultDisplay("wait", "waits")}
+}
+
+func (s *steerTool) Execute(_ context.Context, _ string) (tools.Result, error) {
+	close(s.started)
+	<-s.release
+	return tools.Text("waited"), nil
+}
+
+// toolThenRecordProvider calls the wait tool once, then records what the
+// model is sent and answers.
+type toolThenRecordProvider struct {
+	mu    sync.Mutex
+	calls int
+	last  []history.Message
+}
+
+func (p *toolThenRecordProvider) GenerateStream(_ context.Context, msgs []history.Message, _ *tools.Registry, ch chan<- StreamEvent) (LLMResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	if p.calls == 1 {
+		return LLMResult{ToolCalls: []PendingToolCall{{ID: "c1", Name: "wait", ArgsJSON: `{}`}}}, nil
+	}
+	p.last = append([]history.Message(nil), msgs...)
+	ch <- Event(ContentEvent{Text: "done"})
+	return LLMResult{Content: "done"}, nil
+}
+
+func TestAsyncTaskManager_UpdateReachesWorkerNextModelCall(t *testing.T) {
+	reg := tools.NewRegistry()
+	tool := &steerTool{started: make(chan struct{}), release: make(chan struct{})}
+	reg.Register(tool)
+	prov := &toolThenRecordProvider{}
+	mgr := NewAsyncTaskManager(history.NewInMemSessionManager("sys"), reg, prov)
+
+	id, err := mgr.StartTask(context.Background(), "parent", "w", "task")
+	if err != nil {
+		t.Fatalf("StartTask: %v", err)
+	}
+	<-tool.started
+	if err := mgr.UpdateTask("parent", id, "go left"); err != nil {
+		t.Fatalf("UpdateTask: %v", err)
+	}
+	close(tool.release)
+	waitInactive(t, mgr, id, false)
+
+	prov.mu.Lock()
+	defer prov.mu.Unlock()
+	for _, m := range prov.last {
+		if m.Role == "user" && m.Content == "[Update from Main Agent]: go left" {
+			return
+		}
+	}
+	t.Fatalf("instruction never reached the model: %+v", prov.last)
+}
