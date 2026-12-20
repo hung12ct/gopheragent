@@ -185,3 +185,25 @@ func TestGenerateStream_UsageCountsThoughtAndToolUseTokens(t *testing.T) {
 		t.Fatalf("usage = %+v, want prompt 14, completion 25, total 39", res.Usage)
 	}
 }
+
+func TestGenerateStream_BlockedPromptIsBlocked(t *testing.T) {
+	p := streamProvider(t,
+		`{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":7,"totalTokenCount":7}}`,
+	)
+	res, _, err := runStream(t, p)
+	if !errors.Is(err, agent.ErrLLMContentBlocked) {
+		t.Fatalf("err = %v, want ErrLLMContentBlocked", err)
+	}
+	if res.Usage.PromptTokens != 7 {
+		t.Fatalf("usage = %+v, want the billed prompt tokens", res.Usage)
+	}
+}
+
+func TestGenerateStream_EmptyStreamWithoutFinishReasonIsIncomplete(t *testing.T) {
+	p := streamProvider(t, `{"usageMetadata":{"promptTokenCount":7,"totalTokenCount":7}}`)
+	_, _, err := runStream(t, p)
+	var inc *agent.IncompleteResponseError
+	if !errors.As(err, &inc) || inc.Kind != agent.IncompleteOther {
+		t.Fatalf("err = %v, want an IncompleteOther response error", err)
+	}
+}

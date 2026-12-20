@@ -128,68 +128,97 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 
 	streamChan <- agent.Event(agent.ThoughtEvent{Message: "Analyzing with Gemini..."})
 
-	var finalContent string
-	var pendingCalls []agent.PendingToolCall
-	var usage agent.TokenUsage
-	var finishReason genai.FinishReason
-
+	acc := streamAcc{out: streamChan}
 	for resp, err := range iter {
 		if err != nil {
 			return agent.LLMResult{}, classifyErr(err)
 		}
-
-		if resp == nil {
-			continue
-		}
-		if resp.UsageMetadata != nil {
-			usage = usageFrom(resp.UsageMetadata)
-		}
-		if len(resp.Candidates) == 0 {
-			continue
-		}
-		// Read the reason before the Content guard below: a stream stopped
-		// by a content filter carries the reason on a candidate whose
-		// Content is nil, so skipping early would drop the only signal.
-		if r := resp.Candidates[0].FinishReason; r != "" {
-			finishReason = r
-		}
-		if resp.Candidates[0].Content == nil {
-			continue
-		}
-
-		for _, part := range resp.Candidates[0].Content.Parts {
-			if part.Text != "" {
-				finalContent += part.Text
-				streamChan <- agent.Event(agent.ContentEvent{Text: part.Text})
-			}
-			if part.FunctionCall != nil {
-				pendingCalls = append(pendingCalls, agent.PendingToolCall{
-					ID:           pendingCallID(part.FunctionCall, pendingCalls),
-					Name:         part.FunctionCall.Name,
-					ArgsJSON:     argsJSON(part.FunctionCall.Args),
-					ProviderMeta: part.ThoughtSignature,
-				})
-			}
-		}
+		acc.add(resp)
 	}
 
 	result := agent.LLMResult{
-		Content:   finalContent,
-		ToolCalls: pendingCalls,
-		Usage:     usage,
+		Content:   acc.content.String(),
+		ToolCalls: acc.calls,
+		Usage:     acc.usage,
 	}
-	// A non-STOP finish reason means the accumulated text is a prefix, not
-	// an answer. Returning it as a success is what turns a truncation into
-	// a decode error several layers up, naming the caller's schema instead
-	// of the real cause. The partial rides on the result for adopters that
-	// want to show what arrived.
-	if err := finishReasonErr(finishReason); err != nil {
-		if finishReason == genai.FinishReasonMaxTokens {
-			streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, 0, usage.CompletionTokens)
+	if err := acc.err(); err != nil {
+		if acc.finish == genai.FinishReasonMaxTokens {
+			streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, 0, acc.usage.CompletionTokens)
 		}
 		return result, err
 	}
 	return result, nil
+}
+
+// streamAcc accumulates one streamed response.
+type streamAcc struct {
+	out     chan<- agent.StreamEvent
+	content strings.Builder
+	calls   []agent.PendingToolCall
+	usage   agent.TokenUsage
+	finish  genai.FinishReason
+	blocked genai.BlockedReason
+}
+
+// add folds one chunk into the accumulator, streaming its text as it goes.
+func (a *streamAcc) add(resp *genai.GenerateContentResponse) {
+	if resp == nil {
+		return
+	}
+	if resp.UsageMetadata != nil {
+		a.usage = usageFrom(resp.UsageMetadata)
+	}
+	// A blocked prompt is reported here, with no candidates at all.
+	if fb := resp.PromptFeedback; fb != nil && fb.BlockReason != "" {
+		a.blocked = fb.BlockReason
+	}
+	if len(resp.Candidates) == 0 {
+		return
+	}
+	// Read the reason before the Content guard below: a stream stopped
+	// by a content filter carries the reason on a candidate whose
+	// Content is nil, so skipping early would drop the only signal.
+	if r := resp.Candidates[0].FinishReason; r != "" {
+		a.finish = r
+	}
+	if resp.Candidates[0].Content == nil {
+		return
+	}
+	for _, part := range resp.Candidates[0].Content.Parts {
+		if part.Text != "" {
+			a.content.WriteString(part.Text)
+			a.out <- agent.Event(agent.ContentEvent{Text: part.Text})
+		}
+		if part.FunctionCall != nil {
+			a.calls = append(a.calls, agent.PendingToolCall{
+				ID:           pendingCallID(part.FunctionCall, a.calls),
+				Name:         part.FunctionCall.Name,
+				ArgsJSON:     argsJSON(part.FunctionCall.Args),
+				ProviderMeta: part.ThoughtSignature,
+			})
+		}
+	}
+}
+
+// err reports a response that is not a complete answer. A non-STOP finish
+// reason means the accumulated text is a prefix: returning it as a success
+// is what turns a truncation into a decode error several layers up, naming
+// the caller's schema instead of the real cause. The partial rides on the
+// result for adopters that want to show what arrived.
+//
+// A blocked prompt streams no candidates, only promptFeedback, so it would
+// otherwise end as an empty success. A stream that produced nothing and
+// never reported a finish reason was cut short; one that produced output
+// without a reason is kept as a clean stop, as some endpoints send no
+// reason on single-chunk responses.
+func (a *streamAcc) err() error {
+	if a.blocked != "" {
+		return &agent.IncompleteResponseError{Provider: "gemini", Reason: "prompt blocked: " + string(a.blocked), Kind: agent.IncompleteBlocked}
+	}
+	if a.finish == "" && a.content.Len() == 0 && len(a.calls) == 0 {
+		return &agent.IncompleteResponseError{Provider: "gemini", Reason: "stream ended without a finish reason", Kind: agent.IncompleteOther}
+	}
+	return finishReasonErr(a.finish)
 }
 
 // usageFrom maps Gemini's usage metadata. Thought tokens are billed as
