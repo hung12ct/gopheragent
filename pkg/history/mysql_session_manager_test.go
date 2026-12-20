@@ -38,3 +38,20 @@ func TestWithMySQLTableName_AppliesOption(t *testing.T) {
 		t.Errorf("expected tableName 'boa_sessions', got %q", cfg.tableName)
 	}
 }
+
+func TestUpsertSessionSQL_HistorySaveLeavesTasks(t *testing.T) {
+	for _, withMessages := range []bool{true, false} {
+		q := upsertSessionSQL("s", withMessages, false)
+		update := q[strings.Index(q, "ON DUPLICATE KEY UPDATE"):]
+		if strings.Contains(update, "async_tasks") {
+			t.Fatalf("history save overwrites async_tasks: %s", q)
+		}
+		if !strings.Contains(q, "(session_key, messages, behavior, async_tasks)") {
+			t.Fatalf("new row must still get the task map: %s", q)
+		}
+		q = upsertSessionSQL("s", withMessages, true)
+		if !strings.Contains(q[strings.Index(q, "ON DUPLICATE KEY UPDATE"):], "async_tasks = VALUES(async_tasks)") {
+			t.Fatalf("task save must write async_tasks: %s", q)
+		}
+	}
+}

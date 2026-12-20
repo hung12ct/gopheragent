@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"regexp"
 	"strings"
 	"sync"
@@ -253,23 +254,24 @@ func (sm *MySQLSessionManager) SaveHistory(ctx context.Context, sessionKey strin
 	copy(cp, msgs)
 	session.Messages = cp
 	sm.mu.Unlock()
-	return sm.persist(ctx, sessionKey)
+	return sm.persist(ctx, sessionKey, false)
 }
 
 // AsyncTasks returns a copy of the background tasks parked on sessionKey.
 // Reads from the in-memory cache when present, otherwise lazy-loads from
 // MySQL.
 func (sm *MySQLSessionManager) AsyncTasks(ctx context.Context, sessionKey string) (map[string]AsyncTask, error) {
+	// Copy under the lock: SaveAsyncTasks and FinishAsyncTask replace the
+	// map while holding it.
 	sm.mu.RLock()
 	session, ok := sm.sessions[sessionKey]
-	sm.mu.RUnlock()
-
+	var cached map[string]AsyncTask
 	if ok && session.AsyncTasks != nil {
-		cp := make(map[string]AsyncTask, len(session.AsyncTasks))
-		for k, v := range session.AsyncTasks {
-			cp[k] = v
-		}
-		return cp, nil
+		cached = maps.Clone(session.AsyncTasks)
+	}
+	sm.mu.RUnlock()
+	if cached != nil {
+		return cached, nil
 	}
 
 	var asyncTasksJSON sql.NullString
@@ -309,7 +311,7 @@ func (sm *MySQLSessionManager) SaveAsyncTasks(ctx context.Context, sessionKey st
 	}
 	session.AsyncTasks = cp
 	sm.mu.Unlock()
-	return sm.persist(ctx, sessionKey)
+	return sm.persist(ctx, sessionKey, true)
 }
 
 // FinishAsyncTask stores task only when the session row currently holds a
@@ -404,7 +406,7 @@ func (sm *MySQLSessionManager) Fork(ctx context.Context, sessionKey string, atIn
 	}
 	sm.mu.Unlock()
 
-	if err := sm.persist(ctx, newKey); err != nil {
+	if err := sm.persist(ctx, newKey, false); err != nil {
 		return "", fmt.Errorf("history: fork persist %q: %w", newKey, err)
 	}
 	return newKey, nil
@@ -435,8 +437,11 @@ func (sm *MySQLSessionManager) Delete(ctx context.Context, sessionKey string) er
 
 // persist writes the in-memory session row to MySQL and triggers background
 // summarization when configured. Internal helper — the SessionManager
-// interface no longer exposes a standalone Save method.
-func (sm *MySQLSessionManager) persist(ctx context.Context, sessionKey string) error {
+// interface no longer exposes a standalone Save method. An existing row's
+// async_tasks is overwritten only when writeTasks is set (SaveAsyncTasks):
+// a history save carries a cached task map that may predate a concurrent
+// FinishAsyncTask, and writing it back would undo that result.
+func (sm *MySQLSessionManager) persist(ctx context.Context, sessionKey string, writeTasks bool) error {
 	sm.mu.Lock()
 	session, ok := sm.sessions[sessionKey]
 	if !ok {
@@ -464,13 +469,12 @@ func (sm *MySQLSessionManager) persist(ctx context.Context, sessionKey string) e
 	cp := make([]Message, msgLen)
 	copy(cp, session.Messages)
 	behavior := sm.behaviors[sessionKey]
+	asyncTasksBytes, _ := json.Marshal(session.AsyncTasks)
 	sm.mu.Unlock()
 
 	if shouldSummarize {
 		BackgroundBehaviorSummarizer(sessionKey, newMessages, prevSummary, sm.SummaryProvider, sm.UpdateBehaviorSummary)
 	}
-
-	asyncTasksBytes, _ := json.Marshal(session.AsyncTasks)
 
 	// When a MessageStore is plugged in, messages live outside the JSON
 	// column — write a placeholder and delegate. The persistedCount hint
@@ -487,11 +491,7 @@ func (sm *MySQLSessionManager) persist(ctx context.Context, sessionKey string) e
 		sm.persistedCount[sessionKey] = newCount
 		sm.mu.Unlock()
 
-		query := fmt.Sprintf(`
-			INSERT INTO %s (session_key, messages, behavior, async_tasks)
-			VALUES (?, '[]', ?, ?)
-			ON DUPLICATE KEY UPDATE behavior = VALUES(behavior), async_tasks = VALUES(async_tasks)
-		`, sm.tableName)
+		query := upsertSessionSQL(sm.tableName, false, writeTasks)
 		_, err = sm.db.ExecContext(ctx, query, sessionKey, behavior, string(asyncTasksBytes))
 		return err
 	}
@@ -500,13 +500,23 @@ func (sm *MySQLSessionManager) persist(ctx context.Context, sessionKey string) e
 	if err != nil {
 		return err
 	}
-	query := fmt.Sprintf(`
-		INSERT INTO %s (session_key, messages, behavior, async_tasks)
-		VALUES (?, ?, ?, ?)
-		ON DUPLICATE KEY UPDATE messages = VALUES(messages), behavior = VALUES(behavior), async_tasks = VALUES(async_tasks)
-	`, sm.tableName)
+	query := upsertSessionSQL(sm.tableName, true, writeTasks)
 	_, err = sm.db.ExecContext(ctx, query, sessionKey, string(msgsBytes), behavior, string(asyncTasksBytes))
 	return err
+}
+
+// upsertSessionSQL builds persist's upsert. withMessages writes the messages
+// column (no MessageStore); otherwise it is a '[]' placeholder. A new row
+// always gets the task map; an existing row's only when writeTasks is set.
+func upsertSessionSQL(table string, withMessages, writeTasks bool) string {
+	values, update := "?, '[]', ?, ?", "behavior = VALUES(behavior)"
+	if withMessages {
+		values, update = "?, ?, ?, ?", "messages = VALUES(messages), behavior = VALUES(behavior)"
+	}
+	if writeTasks {
+		update += ", async_tasks = VALUES(async_tasks)"
+	}
+	return fmt.Sprintf("INSERT INTO %s (session_key, messages, behavior, async_tasks) VALUES (%s) ON DUPLICATE KEY UPDATE %s", table, values, update)
 }
 
 // Query lists sessions whose key starts with prefix. See SessionManager.Query

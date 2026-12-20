@@ -177,14 +177,17 @@ func (sm *FileSessionManager) AsyncTasks(ctx context.Context, sessionKey string)
 		sm.mu.RUnlock()
 	}
 
+	// Copy under the lock: SaveAsyncTasks and FinishAsyncTask replace the
+	// map while holding it.
+	sm.mu.RLock()
+	var cp map[string]AsyncTask
 	if ok && session != nil && session.AsyncTasks != nil {
-		cp := make(map[string]AsyncTask, len(session.AsyncTasks))
-		for k, v := range session.AsyncTasks {
-			cp[k] = v
-		}
+		cp = maps.Clone(session.AsyncTasks)
+	}
+	sm.mu.RUnlock()
+	if cp != nil {
 		return cp, nil
 	}
-
 	return map[string]AsyncTask{}, nil
 }
 
@@ -222,10 +225,7 @@ func (sm *FileSessionManager) FinishAsyncTask(ctx context.Context, sessionKey st
 		sm.mu.Unlock()
 		return false, nil
 	}
-	// Replace rather than mutate: AsyncTasks copies the map outside the lock.
-	cp := maps.Clone(session.AsyncTasks)
-	cp[task.TaskID] = task
-	session.AsyncTasks = cp
+	session.AsyncTasks[task.TaskID] = task
 	sm.mu.Unlock()
 	return true, sm.persist(ctx, sessionKey)
 }
