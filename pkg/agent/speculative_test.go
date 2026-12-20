@@ -503,3 +503,40 @@ func TestSpeculative_PromptVerdictStillSpeculates(t *testing.T) {
 		t.Fatal("Prompt verdict did not speculate")
 	}
 }
+
+// emittingReadOnlyTool emits one task_list event, like list_tasks does.
+type emittingReadOnlyTool struct{}
+
+func (emittingReadOnlyTool) Descriptor() tools.ToolDescriptor {
+	return tools.ToolDescriptor{Name: "list", Description: "lists", ReadOnly: true, Display: tools.DefaultDisplay("list", "lists")}
+}
+
+func (emittingReadOnlyTool) Execute(ctx context.Context, _ string) (tools.Result, error) {
+	if emit := SubAgentEmitterFromContext(ctx); emit != nil {
+		emit(Event(TaskListEvent{Tasks: []TaskListItem{{ID: "t1"}}}))
+	}
+	return tools.Text("listed"), nil
+}
+
+func TestSpeculative_EmittedEventsReachStreamAfterAnnouncement(t *testing.T) {
+	provider := &streamingToolCallReadyProvider{toolName: "list", argsJSON: `{}`}
+	loop, _ := setup(provider, emittingReadOnlyTool{})
+	loop.SpeculativeTools = true
+
+	announced, sawList, listAfterCall := false, 0, false
+	for ev := range loop.RunText(context.Background(), "s1", "go") {
+		switch p := ev.Payload.(type) {
+		case ToolCallEvent:
+			if !p.Reused {
+				t.Fatal("call was not speculated")
+			}
+			announced = true
+		case TaskListEvent:
+			sawList++
+			listAfterCall = announced
+		}
+	}
+	if sawList != 1 || !listAfterCall {
+		t.Fatalf("expected one task_list event after the tool_call, got %d (after=%v)", sawList, listAfterCall)
+	}
+}

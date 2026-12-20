@@ -77,11 +77,17 @@ type ToolDescriptor struct {
 //
 // Degraded is set by a tool that half-succeeded — see Degradation. Nil for
 // the overwhelming majority of calls; the loop pays one nil check.
+//
+// Pending says the work the call asked about is still under way (a poll of
+// a running background job, a message queued for it). The loop neither
+// counts such a call toward its anti-loop detector, since polling the same
+// job with the same arguments is waiting, not looping, nor caches it.
 type Result struct {
 	Text       string
 	Structured any
 	Parts      []MediaPart
 	Degraded   *Degradation
+	Pending    bool
 }
 
 // String returns the result's model-facing text, so a Result formats

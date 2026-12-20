@@ -102,7 +102,8 @@ func newLoopDetector() *loopDetector {
 // reuse IDs within a turn pair correctly), and only results carrying a
 // CorrelationID count — those are the calls that ran or hit the cache.
 // Refusals, budget drops, abort seals and dangling-call patches never ran
-// and are skipped. Calls before the latest user message are marked Prior.
+// and are skipped, as are results marked Pending (a poll of running work).
+// Calls before the latest user message are marked Prior.
 func loopDetectorFromHistory(msgs []history.Message) *loopDetector {
 	ld := newLoopDetector()
 	lastUser := -1
@@ -155,7 +156,7 @@ func (ld *loopDetector) seedTurn(calls []history.ToolCall, block []history.Messa
 			}
 		}
 		res, ok := nthResult(block, tc.ID, occ)
-		if !ok || res.CorrelationID == "" {
+		if !ok || res.CorrelationID == "" || res.Pending {
 			continue
 		}
 		ld.record(newCallEntry(tc.Name, tc.Arguments, stripLoopWarning(res.Content)), prior)

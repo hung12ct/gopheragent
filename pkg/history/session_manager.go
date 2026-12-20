@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,24 @@ type FileSessionManager struct {
 	SummaryProvider SummaryProvider // if nil, background summarization is disabled
 	// PromptVersion: see InMemSessionManager.PromptVersion. Same semantics.
 	PromptVersion string
+
+	// fileLocks serialize each key's file writes and deletes (persist's
+	// snapshot through its rename, and Delete's purge through its remove),
+	// so a Delete never interleaves with a write and leaves the file
+	// behind. Striped by key hash: fixed memory, no allocation.
+	fileLocks [fileLockStripes]sync.Mutex
+}
+
+const fileLockStripes = 64
+
+// fileLock returns the stripe guarding sessionKey's file (FNV-1a).
+func (sm *FileSessionManager) fileLock(sessionKey string) *sync.Mutex {
+	h := uint32(2166136261)
+	for i := 0; i < len(sessionKey); i++ {
+		h ^= uint32(sessionKey[i])
+		h *= 16777619
+	}
+	return &sm.fileLocks[h%fileLockStripes]
 }
 
 // WithPromptVersion sets the prompt version tag and returns the manager
@@ -78,8 +97,14 @@ func NewFileSessionManager(storagePath string, systemPrompt ...string) (*FileSes
 // degrades to "empty session" on disk errors rather than propagating them,
 // matching the documented best-effort semantics.
 func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]Message, error) {
+	// Take the slice header under the lock: writers replace Messages (never
+	// edit it in place) while holding it.
 	sm.mu.RLock()
 	session, ok := sm.sessions[sessionKey]
+	var cachedMsgs []Message
+	if ok {
+		cachedMsgs = session.Messages
+	}
 	behavior := sm.behaviors[sessionKey]
 	sm.mu.RUnlock()
 
@@ -90,7 +115,7 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 	systemPrompt = stampPromptVersion(sm.PromptVersion, systemPrompt)
 
 	if ok {
-		result, _ := withSystemPrompt(session.Messages, systemPrompt)
+		result, _ := withSystemPrompt(cachedMsgs, systemPrompt)
 		return result, nil
 	}
 
@@ -98,6 +123,12 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 		return []Message{{Role: "system", Content: systemPrompt}}, nil
 	}
 
+	// Hold the key's file lock from the read to the install (file lock, then
+	// sm.mu, as in persist and Delete), so a Delete cannot land in between
+	// and have this load bring the deleted session back.
+	fl := sm.fileLock(sessionKey)
+	fl.Lock()
+	defer fl.Unlock()
 	data, err := os.ReadFile(filepath.Join(sm.storage, sessionKey+".json"))
 	if err != nil {
 		return []Message{{Role: "system", Content: systemPrompt}}, nil
@@ -114,29 +145,33 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 		stored.Session = legacy
 	}
 
-	if stored.Behavior != "" {
-		sm.mu.Lock()
-		sm.behaviors[sessionKey] = stored.Behavior
-		sm.mu.Unlock()
+	// Install the loaded state only if no entry appeared while the file was
+	// read: a concurrent load or first write got there first, and the file
+	// may already be older than it.
+	sm.mu.Lock()
+	cached, raced := sm.sessions[sessionKey]
+	if !raced {
+		cached = &stored.Session
+		sm.sessions[sessionKey] = cached
 		if stored.Behavior != "" {
-			systemPrompt = stampPromptVersion(sm.PromptVersion,
-				sm.SystemPrompt+"\n\n[USER BEHAVIORAL PROFILE & LONG-TERM MEMORY]: "+stored.Behavior)
+			sm.behaviors[sessionKey] = stored.Behavior
+		}
+		if !stored.UpdatedAt.IsZero() {
+			sm.updatedAt[sessionKey] = stored.UpdatedAt
+		}
+		if stored.DeletedAt != nil && !stored.DeletedAt.IsZero() {
+			sm.deletedAt[sessionKey] = *stored.DeletedAt
+		}
+		if stored.Title != "" {
+			sm.titles[sessionKey] = stored.Title
 		}
 	}
-
-	result, _ := withSystemPrompt(stored.Session.Messages, systemPrompt)
-
-	sm.mu.Lock()
-	sm.sessions[sessionKey] = &stored.Session
-	if !stored.UpdatedAt.IsZero() {
-		sm.updatedAt[sessionKey] = stored.UpdatedAt
+	behavior = sm.behaviors[sessionKey]
+	systemPrompt = sm.SystemPrompt
+	if behavior != "" {
+		systemPrompt += "\n\n[USER BEHAVIORAL PROFILE & LONG-TERM MEMORY]: " + behavior
 	}
-	if stored.DeletedAt != nil && !stored.DeletedAt.IsZero() {
-		sm.deletedAt[sessionKey] = *stored.DeletedAt
-	}
-	if stored.Title != "" {
-		sm.titles[sessionKey] = stored.Title
-	}
+	result, _ := withSystemPrompt(cached.Messages, stampPromptVersion(sm.PromptVersion, systemPrompt))
 	sm.mu.Unlock()
 
 	return result, nil
@@ -146,6 +181,7 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 // to disk. Combines what used to be SetHistory + Save into a single atomic
 // operation. Triggers background summarization when configured.
 func (sm *FileSessionManager) SaveHistory(ctx context.Context, sessionKey string, msgs []Message) error {
+	sm.loadIfMissing(ctx, sessionKey)
 	sm.mu.Lock()
 	session, ok := sm.sessions[sessionKey]
 	if !ok {
@@ -158,6 +194,18 @@ func (sm *FileSessionManager) SaveHistory(ctx context.Context, sessionKey string
 	sm.updatedAt[sessionKey] = time.Now()
 	sm.mu.Unlock()
 	return sm.persist(ctx, sessionKey)
+}
+
+// loadIfMissing reads sessionKey's file into the cache when it is not
+// cached (after a restart, say), so a write keeps the stored tasks, title,
+// behavior and tombstone instead of starting from an empty session.
+func (sm *FileSessionManager) loadIfMissing(ctx context.Context, sessionKey string) {
+	sm.mu.RLock()
+	_, ok := sm.sessions[sessionKey]
+	sm.mu.RUnlock()
+	if !ok {
+		_, _ = sm.History(ctx, sessionKey)
+	}
 }
 
 // AsyncTasks returns a copy of the background tasks parked on sessionKey.
@@ -176,20 +224,24 @@ func (sm *FileSessionManager) AsyncTasks(ctx context.Context, sessionKey string)
 		sm.mu.RUnlock()
 	}
 
+	// Copy under the lock: SaveAsyncTasks and FinishAsyncTask replace the
+	// map while holding it.
+	sm.mu.RLock()
+	var cp map[string]AsyncTask
 	if ok && session != nil && session.AsyncTasks != nil {
-		cp := make(map[string]AsyncTask, len(session.AsyncTasks))
-		for k, v := range session.AsyncTasks {
-			cp[k] = v
-		}
+		cp = maps.Clone(session.AsyncTasks)
+	}
+	sm.mu.RUnlock()
+	if cp != nil {
 		return cp, nil
 	}
-
 	return map[string]AsyncTask{}, nil
 }
 
 // SaveAsyncTasks atomically updates the in-memory cache and persists the
 // wrapper to disk.
 func (sm *FileSessionManager) SaveAsyncTasks(ctx context.Context, sessionKey string, tasks map[string]AsyncTask) error {
+	sm.loadIfMissing(ctx, sessionKey)
 	sm.mu.Lock()
 	session, ok := sm.sessions[sessionKey]
 	if !ok {
@@ -203,6 +255,28 @@ func (sm *FileSessionManager) SaveAsyncTasks(ctx context.Context, sessionKey str
 	session.AsyncTasks = cp
 	sm.mu.Unlock()
 	return sm.persist(ctx, sessionKey)
+}
+
+// FinishAsyncTask stores task only when sessionKey currently holds a task
+// with the same TaskID, then persists. It never creates a session: a
+// Delete that lands before the write leaves nothing to write.
+func (sm *FileSessionManager) FinishAsyncTask(ctx context.Context, sessionKey string, task AsyncTask) (bool, error) {
+	if _, err := sm.AsyncTasks(ctx, sessionKey); err != nil {
+		return false, err
+	}
+	sm.mu.Lock()
+	session, ok := sm.sessions[sessionKey]
+	if !ok || session == nil {
+		sm.mu.Unlock()
+		return false, nil
+	}
+	if _, has := session.AsyncTasks[task.TaskID]; !has {
+		sm.mu.Unlock()
+		return false, nil
+	}
+	session.AsyncTasks[task.TaskID] = task
+	sm.mu.Unlock()
+	return true, sm.persist(ctx, sessionKey)
 }
 
 // UpdateBehaviorSummary is the callback used by BackgroundBehaviorSummarizer.
@@ -257,6 +331,9 @@ func (sm *FileSessionManager) Fork(ctx context.Context, sessionKey string, atInd
 // Delete removes the session from the in-memory cache and deletes the backing
 // JSON file (if configured). Deleting a non-existent session is a no-op.
 func (sm *FileSessionManager) Delete(_ context.Context, sessionKey string) error {
+	fl := sm.fileLock(sessionKey)
+	fl.Lock()
+	defer fl.Unlock()
 	sm.mu.Lock()
 	sm.purgeKeyLocked(sessionKey)
 	sm.mu.Unlock()
@@ -473,7 +550,14 @@ func (sm *FileSessionManager) PurgeDeletedBefore(ctx context.Context, before tim
 // summarization if conditions are met. Internal helper invoked by
 // SaveHistory, SaveAsyncTasks, SoftDelete, Restore, and Fork — the
 // SessionManager interface no longer exposes a standalone Save.
+//
+// The key's file lock is held from the snapshot to the rename: a Delete
+// either lands first (the cache entry is gone and nothing is written) or
+// waits for the rename and then removes the file.
 func (sm *FileSessionManager) persist(_ context.Context, sessionKey string) error {
+	fl := sm.fileLock(sessionKey)
+	fl.Lock()
+	defer fl.Unlock()
 	sm.mu.Lock()
 	session, ok := sm.sessions[sessionKey]
 	if !ok {
@@ -498,7 +582,7 @@ func (sm *FileSessionManager) persist(_ context.Context, sessionKey string) erro
 		copy(newMessages, session.Messages[start:])
 		prevSummary = sm.behaviors[sessionKey]
 	}
-	snapshot := Session{Key: session.Key, Messages: make([]Message, msgLen)}
+	snapshot := Session{Key: session.Key, Messages: make([]Message, msgLen), AsyncTasks: maps.Clone(session.AsyncTasks)}
 	copy(snapshot.Messages, session.Messages)
 	behavior := sm.behaviors[sessionKey]
 	sm.mu.Unlock()

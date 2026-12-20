@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/tools"
@@ -78,5 +79,40 @@ func TestRunIteration_SkipsSubAgentEvents(t *testing.T) {
 	}
 	if got != "parent-answer" {
 		t.Fatalf("final content must exclude forwarded sub-agent events; got %q", got)
+	}
+}
+
+// floodTool forwards n sub-agent events through the emitter on its ctx.
+type floodTool struct{ n int }
+
+func (f *floodTool) Descriptor() tools.ToolDescriptor {
+	return tools.ToolDescriptor{Name: "flood", Description: "floods", Display: tools.DefaultDisplay("flood", "floods")}
+}
+
+func (f *floodTool) Execute(ctx context.Context, _ string) (tools.Result, error) {
+	emit := SubAgentEmitterFromContext(ctx)
+	for i := 0; i < f.n; i++ {
+		emit(DecorateForwardedEvent(Event(ContentEvent{Text: "x"}), "subagent:w", "parent"))
+	}
+	return tools.Text("ok"), nil
+}
+
+func TestToolCallContext_ForwardedEventsReachSlowReader(t *testing.T) {
+	const n = runIterationStreamBuffer * 3
+	provider := &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{{ID: "c1", Name: "flood", ArgsJSON: `{}`}}},
+		{Content: "final"},
+	}}
+	loop, _ := setup(provider, &floodTool{n: n})
+
+	got := 0
+	for ev := range loop.RunText(context.Background(), "s1", "go") {
+		if ev.Source == "subagent:w" {
+			got++
+			time.Sleep(50 * time.Microsecond)
+		}
+	}
+	if got != n {
+		t.Fatalf("slow reader got %d of %d forwarded events", got, n)
 	}
 }

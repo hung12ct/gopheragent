@@ -66,6 +66,10 @@ type SessionManager interface {
 	// SaveAsyncTasks atomically replaces the task snapshot. Same atomicity
 	// rationale as SaveHistory.
 	SaveAsyncTasks(ctx context.Context, sessionKey string, tasks map[string]history.AsyncTask) error
+	// FinishAsyncTask stores task only when sessionKey currently holds a task
+	// with the same TaskID, atomically, and reports whether it did. It never
+	// creates a session, so a session deleted while its task ran stays gone.
+	FinishAsyncTask(ctx context.Context, sessionKey string, task history.AsyncTask) (bool, error)
 	// Delete removes all in-memory and persisted state for sessionKey. Used to
 	// clean up ephemeral sub-agent and async-worker sessions after they
 	// complete so they do not accumulate in storage. Deleting a non-existent
@@ -349,6 +353,13 @@ type AgentLoop struct {
 	// call only (never persisted to session history). See DynamicContextFunc
 	// for the hot-path contract and prompt-cache interaction notes.
 	DynamicContext DynamicContextFunc
+
+	// Inbox, when non-nil, is read at the start of every iteration, before
+	// the model call. Each string it returns is appended to the run's
+	// messages as a user message prefixed "[Update from Main Agent]: ", so
+	// the loop's normal saves persist it. It must not block; return nil when
+	// nothing is waiting. The async task manager uses it to steer workers.
+	Inbox func() []string
 
 	// OnToolResult, when non-nil, runs after every successful tool execution
 	// and may rewrite the result string (or veto it via a non-nil error)

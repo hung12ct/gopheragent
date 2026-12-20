@@ -303,7 +303,7 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 	// short-circuits before recordDegradation — so replaying it would
 	// tell a later turn's model that work already exists while the host
 	// sees a clean turn with no DegradedEvent.
-	if cacheOK && !isToolErr && out.degraded == nil {
+	if cacheOK && !isToolErr && out.degraded == nil && !out.pending {
 		al.Cache.Put(cacheKey, content)
 	}
 
@@ -314,6 +314,7 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 		CorrelationID:  callID,
 		IsError:        isToolErr,
 		IsInlineResult: isInlineResult,
+		Pending:        out.pending && !isToolErr,
 	}, !isToolErr)
 }
 
@@ -394,6 +395,7 @@ type toolOutcome struct {
 	text       string
 	structured any
 	degraded   *tools.Degradation
+	pending    bool
 	err        error
 }
 
@@ -413,9 +415,15 @@ func (al *AgentLoop) runToolBody(ctx context.Context, st *iterationState, tool t
 		// iteration's discardSpeculations must not report it again.
 		st.takeSpeculation(tCall.ID)
 		out.text, out.structured, out.degraded, out.err = awaitSpeculative(toolCtx, sm)
+		forward := SubAgentEmitterFromContext(toolCtx)
+		for _, ev := range sm.takeEvents() {
+			forward(ev)
+		}
+		// A nil err means doneCh closed, so sm.pending is safe to read.
+		out.pending = out.err == nil && sm.pending
 	} else {
 		res, err := executeTool(toolCtx, tool, tCall.Name, tCall.ArgsJSON)
-		out.text, out.structured, out.degraded, out.err = res.Text, res.Structured, res.Degraded, err
+		out.text, out.structured, out.degraded, out.pending, out.err = res.Text, res.Structured, res.Degraded, res.Pending, err
 	}
 	if al.OnToolResult != nil {
 		rewritten, hookErr := al.OnToolResult(toolCtx, callID, tCall.Name, tCall.ArgsJSON, out.text, out.structured, out.err)
@@ -435,23 +443,33 @@ func (al *AgentLoop) runToolBody(ctx context.Context, st *iterationState, tool t
 }
 
 // toolCallContext carries what a running tool may use: progress and
-// sub-agent event forwarding (non-blocking: a slow reader misses events, the
-// EventHandlers never do, since a budget counts on them), dynamic context,
-// HITL, pricing and the call's correlation ID.
+// sub-agent event forwarding, dynamic context, HITL, pricing and the call's
+// correlation ID. Forwarded sub-agent events block until the reader takes
+// them (ctx.Done is the way out), so a slow reader never misses a worker's
+// content or its done; tool progress stays non-blocking, as a dropped update
+// is superseded by the next. EventHandlers see every event either way.
 func (al *AgentLoop) toolCallContext(ctx context.Context, st *iterationState, toolName, callID string) context.Context {
-	forward := func(ev StreamEvent) {
-		select {
-		case st.streamChan <- ev:
-		default:
-		}
+	handle := func(ev StreamEvent) {
 		for _, h := range al.EventHandlers {
 			safeCallHandler(h, ctx, st.sessionKey, ev)
 		}
 	}
+	forward := func(ev StreamEvent) {
+		select {
+		case st.streamChan <- ev:
+		case <-ctx.Done():
+		}
+		handle(ev)
+	}
 	toolCtx := tools.WithProgressFunc(ctx, func(msg string) {
-		forward(Event(ToolProgressEvent{Name: toolName, ToolCallID: callID, Message: msg}))
+		ev := Event(ToolProgressEvent{Name: toolName, ToolCallID: callID, Message: msg})
+		select {
+		case st.streamChan <- ev:
+		default:
+		}
+		handle(ev)
 	})
-	toolCtx = WithDynamicContextFunc(toolCtx, al.DynamicContext)
+	toolCtx = WithDynamicContextFunc(toolCtx, bindSessionKey(al.DynamicContext, st.sessionKey))
 	toolCtx = WithConfirmHITL(toolCtx, al.ConfirmHITL)
 	toolCtx = WithConfirmHITLTimeout(toolCtx, al.ConfirmHITLTimeout)
 	if al.PriceTable != nil {
@@ -471,14 +489,15 @@ func (ws *waveState) recordToolRefusal(id, content string) {
 // once every call has returned, so the outcome never depends on goroutine
 // scheduling. wave carries the model's own (unsubstituted) arguments, which
 // is what loopDetectorFromHistory hashes too. Only results with a
-// CorrelationID count: the calls that ran or hit the cache, never refusals.
+// CorrelationID count: the calls that ran or hit the cache, never refusals,
+// and not those whose result said the work is still pending (waiting).
 // A warning is appended to the stored result; a kill keeps the tripping
 // call's real result (it ran) and records the fatal error, which ends the
 // wave loop. Runs on the loop goroutine after wg.Wait, so ws needs no lock.
 func (al *AgentLoop) detectLoops(ctx context.Context, st *iterationState, ws *waveState, wave []PendingToolCall) {
 	for _, tc := range wave {
 		msg, ok := ws.toolMsgs[tc.ID]
-		if !ok || msg.CorrelationID == "" {
+		if !ok || msg.CorrelationID == "" || msg.Pending {
 			continue
 		}
 		warn, err := st.tracker.AddAndDetect(tc.Name, tc.ArgsJSON, msg.Content)

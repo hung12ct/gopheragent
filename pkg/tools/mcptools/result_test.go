@@ -39,6 +39,8 @@ func TestMapResult(t *testing.T) {
 			wantText: `{"n":1}`, wantStructured: true},
 		{name: "structured content with text keeps text", res: &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "1"}}, StructuredContent: map[string]any{"n": 1}},
 			limit: -1, wantText: "1", wantStructured: true},
+		{name: "empty text does not hide structured content", res: &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{}}, StructuredContent: map[string]any{"n": 1}},
+			limit: -1, wantText: `{"n":1}`, wantStructured: true},
 		{name: "no content", res: &mcp.CallToolResult{}, limit: -1, wantText: noContent},
 		{name: "multibyte truncation", res: textResult("héllo"), limit: 2, wantText: "h\n[truncated: 5 bytes omitted]"},
 		{name: "isError text", res: &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "boom"}}, IsError: true},

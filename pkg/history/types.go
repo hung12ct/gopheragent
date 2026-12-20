@@ -61,6 +61,13 @@ type Message struct {
 	// sessions and for non-tool messages.
 	CorrelationID string `json:"correlation_id,omitempty"`
 
+	// Pending is set on a role:"tool" message whose tool reported that the
+	// work it was asked about is still under way (tools.Result.Pending).
+	// The agent loop's anti-loop detector skips such results, live and
+	// when rebuilt from history on Resume / Continue, so polling a running
+	// job is never mistaken for a loop.
+	Pending bool `json:"pending,omitempty"`
+
 	// CacheHint requests that LLM adapters mark this message as a prompt-cache
 	// breakpoint when the underlying provider supports it. The Anthropic
 	// adapter translates CacheHint=true into `cache_control:{type:"ephemeral"}`

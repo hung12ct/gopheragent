@@ -61,6 +61,15 @@ func NewInMemoryTaskStore() *InMemoryTaskStore {
 	}
 }
 
+// Clear frees sessionKey's task list and ID counter. Hosts call it when they
+// delete the session; the next Create on the key starts again at "t1".
+func (s *InMemoryTaskStore) Clear(sessionKey string) {
+	s.mu.Lock()
+	delete(s.data, sessionKey)
+	delete(s.nextID, sessionKey)
+	s.mu.Unlock()
+}
+
 // Create adds a new pending task to sessionKey and returns it with a freshly
 // assigned ID ("t1", "t2", ...).
 func (s *InMemoryTaskStore) Create(_ context.Context, sessionKey, title, notes string) (Task, error) {

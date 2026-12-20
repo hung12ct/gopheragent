@@ -157,6 +157,23 @@ func (sm *SessionManager) SaveAsyncTasks(_ context.Context, sessionKey string, t
 	return nil
 }
 
+// FinishAsyncTask implements agent.SessionManager. Returns SaveErr if
+// configured; otherwise stores task only when sessionKey already holds it.
+func (sm *SessionManager) FinishAsyncTask(_ context.Context, sessionKey string, task history.AsyncTask) (bool, error) {
+	sm.calls.SaveAsyncTasks.Add(1)
+	if sm.SaveErr != nil {
+		return false, sm.SaveErr
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	tasks := sm.asyncMap[sessionKey]
+	if _, ok := tasks[task.TaskID]; !ok {
+		return false, nil
+	}
+	tasks[task.TaskID] = task
+	return true, nil
+}
+
 // Delete implements agent.SessionManager. Returns DeleteErr if configured;
 // otherwise removes the session's state.
 func (sm *SessionManager) Delete(_ context.Context, sessionKey string) error {

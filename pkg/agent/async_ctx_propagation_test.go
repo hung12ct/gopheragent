@@ -94,3 +94,52 @@ func TestAsyncTaskManager_ParentCancelDoesNotKillWorker(t *testing.T) {
 		t.Fatal("worker did not run after parent cancellation — async-detachment invariant broken")
 	}
 }
+
+// msgCapturingProvider records the last message of each request.
+type msgCapturingProvider struct {
+	last   chan string
+	answer string
+}
+
+func (p *msgCapturingProvider) GenerateStream(_ context.Context, msgs []history.Message, _ *tools.Registry, ch chan<- StreamEvent) (LLMResult, error) {
+	select {
+	case p.last <- msgs[len(msgs)-1].Content:
+	default:
+	}
+	ch <- Event(ContentEvent{Text: p.answer})
+	return LLMResult{Content: p.answer}, nil
+}
+
+// The worker applies the caller's DynamicContext, called with the caller's
+// session key rather than the worker's own.
+func TestAsyncTaskManager_WorkerAppliesDynamicContext(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	prov := &msgCapturingProvider{last: make(chan string, 1), answer: "done"}
+	mgr := NewAsyncTaskManager(sm, tools.NewRegistry(), prov)
+
+	dc := func(_ context.Context, key string) string { return "user of " + key }
+	parentCtx := WithDynamicContextFunc(context.Background(), bindSessionKey(dc, "parent"))
+	if _, err := mgr.StartTask(parentCtx, "parent", "worker", "do something"); err != nil {
+		t.Fatalf("StartTask: %v", err)
+	}
+	select {
+	case got := <-prov.last:
+		if want := dynamicContextSentinel + "\nuser of parent"; got != want {
+			t.Fatalf("last message = %q, want %q", got, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker provider was never invoked")
+	}
+}
+
+func TestBindSessionKey(t *testing.T) {
+	if bindSessionKey(nil, "k") != nil {
+		t.Fatal("nil func must stay nil")
+	}
+	fn := bindSessionKey(func(_ context.Context, key string) string { return key }, "user")
+	// A nested worker rebinds the inherited func; the user's key must win.
+	nested := bindSessionKey(fn, "subagent-x-1")
+	if got := nested(context.Background(), "async-y-2"); got != "user" {
+		t.Fatalf("got %q, want the user's key", got)
+	}
+}

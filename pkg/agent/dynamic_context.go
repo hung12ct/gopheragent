@@ -58,6 +58,18 @@ func WithDynamicContextFunc(ctx context.Context, fn DynamicContextFunc) context.
 	return context.WithValue(ctx, dynamicContextFuncKey{}, fn)
 }
 
+// bindSessionKey returns fn called with sessionKey whatever key it is given,
+// or nil for a nil fn. A worker loop inheriting the func calls it with its
+// own made-up session key; bound to the user's key, a func that looks the
+// user up by session still finds them inside a sub-agent or async worker,
+// at any nesting depth (the innermost binding is the user's).
+func bindSessionKey(fn DynamicContextFunc, sessionKey string) DynamicContextFunc {
+	if fn == nil {
+		return nil
+	}
+	return func(ctx context.Context, _ string) string { return fn(ctx, sessionKey) }
+}
+
 // DynamicContextFuncFromContext returns the DynamicContextFunc stamped onto
 // ctx by the parent loop, or nil if none is present. Sub-agent tools call
 // this immediately after constructing their worker AgentLoop and assign the
