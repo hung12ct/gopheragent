@@ -417,6 +417,10 @@ func (al *AgentLoop) runToolBody(ctx context.Context, st *iterationState, tool t
 		// iteration's discardSpeculations must not report it again.
 		st.takeSpeculation(tCall.ID)
 		out.text, out.structured, out.degraded, out.err = awaitSpeculative(toolCtx, sm)
+		forward := SubAgentEmitterFromContext(toolCtx)
+		for _, ev := range sm.takeEvents() {
+			forward(ev)
+		}
 		// A nil err means doneCh closed, so sm.pending is safe to read.
 		out.pending = out.err == nil && sm.pending
 	} else {

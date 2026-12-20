@@ -30,6 +30,28 @@ type speculativeExec struct {
 	err        error
 	degraded   *tools.Degradation
 	pending    bool
+
+	// events holds what the tool emitted through the sub-agent emitter
+	// while speculated (a task_list update, say). The wave executor sends
+	// them once the call is announced; a discarded speculation drops them.
+	eventsMu sync.Mutex
+	events   []StreamEvent
+}
+
+// bufferEvent is the speculation's sub-agent emitter.
+func (sm *speculativeExec) bufferEvent(ev StreamEvent) {
+	sm.eventsMu.Lock()
+	sm.events = append(sm.events, ev)
+	sm.eventsMu.Unlock()
+}
+
+// takeEvents returns and clears the buffered events.
+func (sm *speculativeExec) takeEvents() []StreamEvent {
+	sm.eventsMu.Lock()
+	evs := sm.events
+	sm.events = nil
+	sm.eventsMu.Unlock()
+	return evs
 }
 
 // newSpeculativeMap returns an initialized map keyed by tool call ID.
@@ -134,10 +156,10 @@ func (al *AgentLoop) spawnSpeculative(
 		defer release()
 		defer cancel()
 		defer close(sm.doneCh)
-		// Run with the speculation-scoped ctx — no progress reporter, no
-		// sub-agent emitter. The wave executor owns user-visible emissions
-		// for this call when it processes the result.
-		res, err := executeTool(specCtx, tool, name, argsJSON)
+		// Run with the speculation-scoped ctx: no progress reporter, and a
+		// sub-agent emitter that only buffers. The wave executor owns
+		// user-visible emissions for this call when it processes the result.
+		res, err := executeTool(WithSubAgentEmitter(specCtx, sm.bufferEvent), tool, name, argsJSON)
 		sm.result, sm.structured, sm.err, sm.degraded, sm.pending = res.Text, res.Structured, err, res.Degraded, res.Pending
 	}()
 }
