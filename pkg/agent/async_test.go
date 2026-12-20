@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -288,5 +289,55 @@ func TestAsyncTaskManager_UpdateTaskFullQueueErrors(t *testing.T) {
 	}
 	if lastErr == nil || !strings.Contains(lastErr.Error(), "full") {
 		t.Fatalf("expected 'full' error once the queue fills, got %v", lastErr)
+	}
+}
+
+// failingTaskStore fails the async-task read or save on demand.
+type failingTaskStore struct {
+	SessionManager
+	failRead, failSave bool
+}
+
+func (f *failingTaskStore) AsyncTasks(ctx context.Context, key string) (map[string]history.AsyncTask, error) {
+	if f.failRead {
+		return nil, errors.New("read boom")
+	}
+	return f.SessionManager.AsyncTasks(ctx, key)
+}
+
+func (f *failingTaskStore) SaveAsyncTasks(ctx context.Context, key string, tasks map[string]history.AsyncTask) error {
+	if f.failSave {
+		return errors.New("save boom")
+	}
+	return f.SessionManager.SaveAsyncTasks(ctx, key, tasks)
+}
+
+func TestAsyncTaskManager_StartTaskFailsOnStoreError(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		failRead, failSave bool
+	}{{"read", true, false}, {"save", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &failingTaskStore{SessionManager: history.NewInMemSessionManager("sys"), failRead: tc.failRead, failSave: tc.failSave}
+			prov := &slowProvider{}
+			mgr := NewAsyncTaskManager(store, tools.NewRegistry(), prov).WithMaxConcurrent(1)
+
+			if _, err := mgr.StartTask(context.Background(), "parent", "w", "task"); err == nil {
+				t.Fatal("expected StartTask to fail")
+			}
+			mgr.mu.RLock()
+			n := len(mgr.ActiveTasks)
+			mgr.mu.RUnlock()
+			if n != 0 {
+				t.Fatalf("expected no active tasks, got %d", n)
+			}
+			if len(mgr.sem) != 0 {
+				t.Fatal("semaphore slot was not released")
+			}
+			time.Sleep(20 * time.Millisecond)
+			if atomic.LoadInt32(&prov.called) != 0 {
+				t.Fatal("worker ran although the start failed")
+			}
+		})
 	}
 }

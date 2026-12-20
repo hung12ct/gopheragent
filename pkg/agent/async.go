@@ -119,9 +119,31 @@ func (m *AsyncTaskManager) StartTask(parentCtx context.Context, sessionKey, agen
 	}
 	m.mu.Unlock()
 
-	tasks, err := m.Sessions.AsyncTasks(detachedCtx, sessionKey)
+	if err := m.recordStart(detachedCtx, sessionKey, taskID, agentName); err != nil {
+		m.mu.Lock()
+		delete(m.ActiveTasks, taskID)
+		m.mu.Unlock()
+		cancel()
+		if sem != nil {
+			<-sem
+		}
+		return "", err
+	}
+
+	go m.runLoop(workerCtx, taskID, sessionKey, agentName, description)
+
+	return taskID, nil
+}
+
+// recordStart persists the new task as running under the parent session. A
+// failed read must not fall back to an empty map: the save would then erase
+// the session's other tasks.
+func (m *AsyncTaskManager) recordStart(ctx context.Context, sessionKey, taskID, agentName string) error {
+	tasks, err := m.Sessions.AsyncTasks(ctx, sessionKey)
 	if err != nil {
-		log.Printf("[async] read tasks failed for %q: %v", sessionKey, err)
+		return fmt.Errorf("agent: read async tasks for %q: %w", sessionKey, err)
+	}
+	if tasks == nil {
 		tasks = map[string]history.AsyncTask{}
 	}
 	tasks[taskID] = history.AsyncTask{
@@ -129,13 +151,10 @@ func (m *AsyncTaskManager) StartTask(parentCtx context.Context, sessionKey, agen
 		AgentName: agentName,
 		Status:    "running",
 	}
-	if err := m.Sessions.SaveAsyncTasks(detachedCtx, sessionKey, tasks); err != nil {
-		log.Printf("[async] save failed for %q: %v", sessionKey, err)
+	if err := m.Sessions.SaveAsyncTasks(ctx, sessionKey, tasks); err != nil {
+		return fmt.Errorf("agent: save async tasks for %q: %w", sessionKey, err)
 	}
-
-	go m.runLoop(workerCtx, taskID, sessionKey, agentName, description)
-
-	return taskID, nil
+	return nil
 }
 
 // runLoop is the worker goroutine body. It creates a fresh AgentLoop with an
