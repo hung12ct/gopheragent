@@ -3,7 +3,9 @@ package history
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -130,5 +132,34 @@ func TestFileSessionManager_FinishAsyncTaskUpdateOnly(t *testing.T) {
 	_ = sm.Delete(ctx, "s")
 	if ok, _ := sm.FinishAsyncTask(ctx, "s", done); ok {
 		t.Fatal("finish after delete reported success")
+	}
+}
+
+// After a save racing a delete, the file must exist exactly when the
+// session is still cached; a save whose snapshot predates the delete must
+// not write the file back after it.
+func TestFileSessionManager_DeleteRacingSaveLeavesNoFile(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	sm, err := NewFileSessionManager(dir, "sys")
+	if err != nil {
+		t.Fatalf("NewFileSessionManager: %v", err)
+	}
+	msgs := []Message{{Role: "user", Content: "hi"}}
+	for i := 0; i < 300; i++ {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = sm.SaveHistory(ctx, "k", msgs) }()
+		go func() { defer wg.Done(); _ = sm.Delete(ctx, "k") }()
+		wg.Wait()
+
+		sm.mu.RLock()
+		_, cached := sm.sessions["k"]
+		sm.mu.RUnlock()
+		_, statErr := os.Stat(filepath.Join(dir, "k.json"))
+		if onDisk := statErr == nil; onDisk != cached {
+			t.Fatalf("round %d: file on disk=%v but cached=%v", i, onDisk, cached)
+		}
+		_ = sm.Delete(ctx, "k")
 	}
 }

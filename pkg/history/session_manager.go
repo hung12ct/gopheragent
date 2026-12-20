@@ -28,6 +28,24 @@ type FileSessionManager struct {
 	SummaryProvider SummaryProvider // if nil, background summarization is disabled
 	// PromptVersion: see InMemSessionManager.PromptVersion. Same semantics.
 	PromptVersion string
+
+	// fileLocks serialize each key's file writes and deletes (persist's
+	// snapshot through its rename, and Delete's purge through its remove),
+	// so a Delete never interleaves with a write and leaves the file
+	// behind. Striped by key hash: fixed memory, no allocation.
+	fileLocks [fileLockStripes]sync.Mutex
+}
+
+const fileLockStripes = 64
+
+// fileLock returns the stripe guarding sessionKey's file (FNV-1a).
+func (sm *FileSessionManager) fileLock(sessionKey string) *sync.Mutex {
+	h := uint32(2166136261)
+	for i := 0; i < len(sessionKey); i++ {
+		h ^= uint32(sessionKey[i])
+		h *= 16777619
+	}
+	return &sm.fileLocks[h%fileLockStripes]
 }
 
 // WithPromptVersion sets the prompt version tag and returns the manager
@@ -210,9 +228,8 @@ func (sm *FileSessionManager) SaveAsyncTasks(ctx context.Context, sessionKey str
 }
 
 // FinishAsyncTask stores task only when sessionKey currently holds a task
-// with the same TaskID, then persists. It does not create a session in
-// memory; as with every write here, a Delete that lands while the file is
-// being rewritten can still leave the file behind.
+// with the same TaskID, then persists. It never creates a session: a
+// Delete that lands before the write leaves nothing to write.
 func (sm *FileSessionManager) FinishAsyncTask(ctx context.Context, sessionKey string, task AsyncTask) (bool, error) {
 	if _, err := sm.AsyncTasks(ctx, sessionKey); err != nil {
 		return false, err
@@ -284,6 +301,9 @@ func (sm *FileSessionManager) Fork(ctx context.Context, sessionKey string, atInd
 // Delete removes the session from the in-memory cache and deletes the backing
 // JSON file (if configured). Deleting a non-existent session is a no-op.
 func (sm *FileSessionManager) Delete(_ context.Context, sessionKey string) error {
+	fl := sm.fileLock(sessionKey)
+	fl.Lock()
+	defer fl.Unlock()
 	sm.mu.Lock()
 	sm.purgeKeyLocked(sessionKey)
 	sm.mu.Unlock()
@@ -500,7 +520,14 @@ func (sm *FileSessionManager) PurgeDeletedBefore(ctx context.Context, before tim
 // summarization if conditions are met. Internal helper invoked by
 // SaveHistory, SaveAsyncTasks, SoftDelete, Restore, and Fork — the
 // SessionManager interface no longer exposes a standalone Save.
+//
+// The key's file lock is held from the snapshot to the rename: a Delete
+// either lands first (the cache entry is gone and nothing is written) or
+// waits for the rename and then removes the file.
 func (sm *FileSessionManager) persist(_ context.Context, sessionKey string) error {
+	fl := sm.fileLock(sessionKey)
+	fl.Lock()
+	defer fl.Unlock()
 	sm.mu.Lock()
 	session, ok := sm.sessions[sessionKey]
 	if !ok {
