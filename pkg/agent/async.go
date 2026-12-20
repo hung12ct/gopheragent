@@ -66,25 +66,53 @@ type AsyncTaskManager struct {
 	MaxConcurrent int
 	sem           chan struct{}
 
-	// sessionLocks serializes every read-modify-write of one session's task
-	// map. The lock deliberately spans the store I/O, because that I/O is
-	// exactly what it serializes. Striped by key hash: fixed memory, no
+	// stripes serialize every read-modify-write of one session's task map.
+	// A stripe is held across the store I/O on purpose, because that I/O is
+	// exactly what it serializes; asyncStoreTimeout bounds each hold, and
+	// taking one honors ctx. Striped by key hash: fixed memory, no
 	// allocation, and unrelated sessions rarely share a stripe. Per process
 	// only; it does not guard several processes sharing one store.
-	sessionLocks [sessionLockStripes]sync.Mutex
+	stripes     [sessionLockStripes]chan struct{}
+	stripesOnce sync.Once
 }
 
 const sessionLockStripes = 64
 
-// sessionLock returns the stripe guarding sessionKey's task map (FNV-1a).
-func (m *AsyncTaskManager) sessionLock(sessionKey string) *sync.Mutex {
+// asyncStoreTimeout bounds every task-map store call made under a stripe,
+// so a hung backend cannot hold the stripe (and every session hashed to it)
+// forever.
+const asyncStoreTimeout = 10 * time.Second
+
+// storeCtx strips ctx's cancellation (the write must outlive the request)
+// but bounds it by asyncStoreTimeout.
+func storeCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), asyncStoreTimeout)
+}
+
+// lockSession takes the stripe guarding sessionKey's task map (FNV-1a), or
+// returns ctx's error if ctx ends first. Release with unlockSession.
+func (m *AsyncTaskManager) lockSession(ctx context.Context, sessionKey string) (chan struct{}, error) {
+	m.stripesOnce.Do(func() {
+		for i := range m.stripes {
+			m.stripes[i] = make(chan struct{}, 1)
+		}
+	})
 	h := uint32(2166136261)
 	for i := 0; i < len(sessionKey); i++ {
 		h ^= uint32(sessionKey[i])
 		h *= 16777619
 	}
-	return &m.sessionLocks[h%sessionLockStripes]
+	stripe := m.stripes[h%sessionLockStripes]
+	select {
+	case stripe <- struct{}{}:
+		return stripe, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("agent: lock async tasks of %q: %w", sessionKey, ctx.Err())
+	}
 }
+
+// unlockSession releases a stripe taken by lockSession.
+func unlockSession(stripe chan struct{}) { <-stripe }
 
 // NewAsyncTaskManager constructs a manager wired to the given dependencies.
 func NewAsyncTaskManager(sessions SessionManager, registry *tools.Registry, llm LLMProvider) *AsyncTaskManager {
@@ -158,7 +186,7 @@ func (m *AsyncTaskManager) StartTask(parentCtx context.Context, sessionKey, agen
 	m.ActiveTasks[taskID] = task
 	m.mu.Unlock()
 
-	if err := m.recordStart(detachedCtx, sessionKey, taskID, agentName); err != nil {
+	if err := m.recordStart(parentCtx, sessionKey, taskID, agentName); err != nil {
 		m.mu.Lock()
 		delete(m.ActiveTasks, taskID)
 		m.mu.Unlock()
@@ -177,10 +205,14 @@ func (m *AsyncTaskManager) StartTask(parentCtx context.Context, sessionKey, agen
 // recordStart persists the new task as running under the parent session. A
 // failed read must not fall back to an empty map: the save would then erase
 // the session's other tasks.
-func (m *AsyncTaskManager) recordStart(ctx context.Context, sessionKey, taskID, agentName string) error {
-	lock := m.sessionLock(sessionKey)
-	lock.Lock()
-	defer lock.Unlock()
+func (m *AsyncTaskManager) recordStart(parentCtx context.Context, sessionKey, taskID, agentName string) error {
+	stripe, err := m.lockSession(parentCtx, sessionKey)
+	if err != nil {
+		return err
+	}
+	defer unlockSession(stripe)
+	ctx, cancel := storeCtx(parentCtx)
+	defer cancel()
 	tasks, err := m.Sessions.AsyncTasks(ctx, sessionKey)
 	if err != nil {
 		return fmt.Errorf("agent: read async tasks for %q: %w", sessionKey, err)
@@ -244,9 +276,9 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, task *ActiveTask, taskID
 	}
 
 	// Final status write needs to land even when the worker's ctx was
-	// cancelled mid-run. WithoutCancel keeps the caller-supplied values
-	// (user_id etc.) so a value-aware session manager still sees them.
-	m.finishTask(context.WithoutCancel(ctx), task, history.AsyncTask{
+	// cancelled mid-run. storeCtx keeps the caller-supplied values (user_id
+	// etc.) so a value-aware session manager still sees them.
+	m.finishTask(ctx, task, history.AsyncTask{
 		TaskID:    taskID,
 		AgentName: agentName,
 		Status:    finalStatus,
@@ -259,21 +291,12 @@ const finishAttempts = 3
 
 // finishTask stores the worker's final record and drops its ActiveTasks
 // entry. When every attempt fails, the record stays on the entry so SyncTasks
-// reports and retries it instead of calling the task interrupted.
-func (m *AsyncTaskManager) finishTask(ctx context.Context, task *ActiveTask, final history.AsyncTask) {
-	lock := m.sessionLock(task.sessionKey)
-	lock.Lock()
-	defer lock.Unlock()
-
-	var err error
-	for attempt := range finishAttempts {
-		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
-		}
-		if _, err = m.Sessions.FinishAsyncTask(ctx, task.sessionKey, final); err == nil {
-			break
-		}
-	}
+// reports and retries it instead of calling the task interrupted. One
+// asyncStoreTimeout bounds the wait for the stripe and every attempt.
+func (m *AsyncTaskManager) finishTask(workerCtx context.Context, task *ActiveTask, final history.AsyncTask) {
+	ctx, cancel := storeCtx(workerCtx)
+	defer cancel()
+	err := m.finishWithRetry(ctx, task.sessionKey, final)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -284,6 +307,29 @@ func (m *AsyncTaskManager) finishTask(ctx context.Context, task *ActiveTask, fin
 	log.Printf("[async] final save failed for %q task %q: %v", task.sessionKey, final.TaskID, err)
 	task.final = &final
 	m.ActiveTasks[final.TaskID] = task
+}
+
+// finishWithRetry writes final under the session's stripe, retrying with a
+// short backoff until finishAttempts or ctx runs out.
+func (m *AsyncTaskManager) finishWithRetry(ctx context.Context, sessionKey string, final history.AsyncTask) error {
+	stripe, err := m.lockSession(ctx, sessionKey)
+	if err != nil {
+		return err
+	}
+	defer unlockSession(stripe)
+	for attempt := range finishAttempts {
+		if attempt > 0 {
+			select {
+			case <-time.After(time.Duration(attempt) * 50 * time.Millisecond):
+			case <-ctx.Done():
+				return fmt.Errorf("agent: finish task %q: %w (last: %w)", final.TaskID, ctx.Err(), err)
+			}
+		}
+		if _, err = m.Sessions.FinishAsyncTask(ctx, sessionKey, final); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // CancelTask signals the worker goroutine to stop and marks the task as
@@ -305,10 +351,16 @@ func (m *AsyncTaskManager) CancelTask(ctx context.Context, sessionKey, taskID st
 		return fmt.Errorf("agent: task %q not found or already completed", taskID)
 	}
 
-	persistCtx := context.WithoutCancel(ctx)
-	lock := m.sessionLock(sessionKey)
-	lock.Lock()
-	defer lock.Unlock()
+	// The worker is already stopping and records "cancelled" itself, so a
+	// failure below is logged rather than returned.
+	stripe, err := m.lockSession(ctx, sessionKey)
+	if err != nil {
+		log.Printf("[async] %v", err)
+		return nil
+	}
+	defer unlockSession(stripe)
+	persistCtx, cancel := storeCtx(ctx)
+	defer cancel()
 	tasks, err := m.Sessions.AsyncTasks(persistCtx, sessionKey)
 	if err != nil {
 		log.Printf("[async] read tasks failed for %q: %v", sessionKey, err)
@@ -352,12 +404,17 @@ func (m *AsyncTaskManager) UpdateTask(sessionKey, taskID, instruction string) er
 // final record whose save failed earlier is applied and retried. Returns a
 // snapshot copy of the reconciled task map. ctx supplies caller values to
 // the session backend; cancellation is stripped so reconciliation outlives
-// request-scoped teardown.
+// request-scoped teardown; waiting for another writer of the session's
+// tasks honors ctx, and an empty map is returned if it ends first.
 func (m *AsyncTaskManager) SyncTasks(ctx context.Context, sessionKey string) map[string]history.AsyncTask {
-	persistCtx := context.WithoutCancel(ctx)
-	lock := m.sessionLock(sessionKey)
-	lock.Lock()
-	defer lock.Unlock()
+	stripe, err := m.lockSession(ctx, sessionKey)
+	if err != nil {
+		log.Printf("[async] %v", err)
+		return map[string]history.AsyncTask{}
+	}
+	defer unlockSession(stripe)
+	persistCtx, cancel := storeCtx(ctx)
+	defer cancel()
 	tasks, err := m.Sessions.AsyncTasks(persistCtx, sessionKey)
 	if err != nil {
 		log.Printf("[async] read tasks failed for %q: %v", sessionKey, err)

@@ -524,3 +524,48 @@ func TestAsyncTaskManager_UpdateReachesWorkerNextModelCall(t *testing.T) {
 	}
 	t.Fatalf("instruction never reached the model: %+v", prov.last)
 }
+
+// hangingTaskStore blocks AsyncTasks until release is closed.
+type hangingTaskStore struct {
+	SessionManager
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *hangingTaskStore) AsyncTasks(ctx context.Context, key string) (map[string]history.AsyncTask, error) {
+	h.once.Do(func() { close(h.entered) })
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return h.SessionManager.AsyncTasks(ctx, key)
+}
+
+func TestAsyncTaskManager_StripeWaitHonorsCtx(t *testing.T) {
+	store := &hangingTaskStore{SessionManager: history.NewInMemSessionManager("sys"), entered: make(chan struct{}), release: make(chan struct{})}
+	mgr := NewAsyncTaskManager(store, tools.NewRegistry(), &slowProvider{})
+
+	held := make(chan struct{})
+	go func() {
+		defer close(held)
+		mgr.SyncTasks(context.Background(), "parent")
+	}()
+	<-store.entered
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := mgr.StartTask(ctx, "parent", "w", "task"); err == nil {
+		t.Fatal("expected StartTask to give up while the stripe is held")
+	}
+	if got := mgr.SyncTasks(ctx, "parent"); len(got) != 0 {
+		t.Fatalf("expected empty map, got %+v", got)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("waiting for the stripe ignored ctx: %v", time.Since(start))
+	}
+	close(store.release)
+	<-held
+}
