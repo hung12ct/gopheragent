@@ -21,8 +21,9 @@ type ActiveTask struct {
 	// the worker. Buffered; UpdateTask refuses an instruction when it is
 	// full. The worker drains it before each of its model calls (see
 	// AgentLoop.Inbox); one that arrives while it produces its final answer
-	// starts a follow-up run on the worker session, so none is lost. Once
-	// the worker has finished, UpdateTask refuses new instructions.
+	// starts a follow-up run on the worker session (up to maxWorkerFollowUps;
+	// later ones are logged and dropped). Once the worker has finished,
+	// UpdateTask refuses new instructions.
 	InstructionChan chan string
 
 	// sessionKey is the parent session that owns the task. Cancel and update
@@ -292,13 +293,17 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, task *ActiveTask, taskID
 	})
 }
 
+// maxWorkerFollowUps caps the re-runs runWorker makes for instructions that
+// arrived during a worker's final answer.
+const maxWorkerFollowUps = 3
+
 // runWorker runs the worker and, while instructions arrived during a run's
 // final answer, runs it again on the same session with them, at most
-// MaxIters follow-ups. The last check closes the inbox under m.mu, so an
+// maxWorkerFollowUps times. The last check closes the inbox under m.mu, so an
 // instruction is either read here or refused by UpdateTask.
 func (m *AsyncTaskManager) runWorker(ctx context.Context, workerLoop *AgentLoop, task *ActiveTask, sessionKey, instruction string) (string, error) {
 	result, err := workerLoop.RunIteration(ctx, sessionKey, instruction)
-	for follow := 0; err == nil && follow < workerLoop.MaxIters; follow++ {
+	for follow := 0; err == nil && follow < maxWorkerFollowUps; follow++ {
 		pending := m.drainOrClose(task)
 		if len(pending) == 0 {
 			return result, nil
@@ -310,8 +315,12 @@ func (m *AsyncTaskManager) runWorker(ctx context.Context, workerLoop *AgentLoop,
 	}
 	// Failed, cancelled or out of follow-ups: what is still queued is dropped.
 	m.mu.Lock()
+	dropped := len(task.drain())
 	task.closed = true
 	m.mu.Unlock()
+	if dropped > 0 {
+		log.Printf("[async] task %q dropped %d accepted instruction(s): worker ended (err=%v)", sessionKey, dropped, err)
+	}
 	return result, err
 }
 

@@ -652,3 +652,38 @@ func TestAsyncTaskManager_UpdateDuringFinalAnswerIsRead(t *testing.T) {
 		t.Fatal("expected a finished task to refuse instructions")
 	}
 }
+
+// steeringProvider sends the worker another instruction during every final
+// answer, so its inbox is never empty when a run ends.
+type steeringProvider struct {
+	mgr   *AsyncTaskManager
+	ready chan struct{}
+	id    atomic.Value
+	calls atomic.Int32
+}
+
+func (p *steeringProvider) GenerateStream(_ context.Context, _ []history.Message, _ *tools.Registry, ch chan<- StreamEvent) (LLMResult, error) {
+	<-p.ready
+	p.calls.Add(1)
+	_ = p.mgr.UpdateTask("parent", p.id.Load().(string), "more")
+	ch <- Event(ContentEvent{Text: "done"})
+	return LLMResult{Content: "done"}, nil
+}
+
+func TestAsyncTaskManager_FollowUpRunsAreCapped(t *testing.T) {
+	prov := &steeringProvider{ready: make(chan struct{})}
+	mgr := NewAsyncTaskManager(history.NewInMemSessionManager("sys"), tools.NewRegistry(), prov)
+	prov.mgr = mgr
+
+	id, err := mgr.StartTask(context.Background(), "parent", "w", "task")
+	if err != nil {
+		t.Fatalf("StartTask: %v", err)
+	}
+	prov.id.Store(id)
+	close(prov.ready)
+	waitInactive(t, mgr, id, false)
+
+	if got := prov.calls.Load(); got != 1+maxWorkerFollowUps {
+		t.Fatalf("expected %d model calls, got %d", 1+maxWorkerFollowUps, got)
+	}
+}
