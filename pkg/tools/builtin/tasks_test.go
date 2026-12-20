@@ -323,3 +323,24 @@ func TestTaskTools_SessionsAreIsolatedViaContext(t *testing.T) {
 		t.Fatalf("beta leaked: %s", outB.Text)
 	}
 }
+
+func TestInMemoryTaskStore_ClearFreesSession(t *testing.T) {
+	ctx := context.Background()
+	store := NewInMemoryTaskStore()
+	_, _ = store.Create(ctx, "s1", "a", "")
+	_, _ = store.Create(ctx, "s2", "b", "")
+
+	store.Clear("s1")
+	if _, ok := store.data["s1"]; ok {
+		t.Fatal("task list kept after Clear")
+	}
+	if _, ok := store.nextID["s1"]; ok {
+		t.Fatal("ID counter kept after Clear")
+	}
+	if list, _ := store.List(ctx, "s2"); len(list) != 1 {
+		t.Fatalf("Clear touched another session: %+v", list)
+	}
+	if task, _ := store.Create(ctx, "s1", "c", ""); task.ID != "t1" {
+		t.Fatalf("expected IDs to restart at t1, got %s", task.ID)
+	}
+}
