@@ -48,6 +48,8 @@ func TestTranscribeRejectsInvalidClipBeforeCallingAPI(t *testing.T) {
 		{"empty", audio.Clip{MIME: "audio/wav"}, audio.ErrNoAudio},
 		{"unsupported", audio.Clip{MIME: "application/pdf", Data: []byte("x")}, audio.ErrUnsupportedFormat},
 		{"oversized", audio.Clip{MIME: "audio/wav", Data: make([]byte, maxInlineBytes+1)}, audio.ErrTooLarge},
+		// 16 MB raw is 21.3 MB once base64-encoded: over the request limit.
+		{"oversized once encoded", audio.Clip{MIME: "audio/wav", Data: make([]byte, 16_000_000)}, audio.ErrTooLarge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := tr.Transcribe(context.Background(), tc.clip, audio.Options{}); !errors.Is(err, tc.want) {

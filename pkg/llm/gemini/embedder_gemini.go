@@ -12,16 +12,22 @@ import (
 
 // Embedder implements tools.Embedder using Google Gemini embeddings.
 //
-// Default model is text-embedding-004 (768 dims, retrieval-tuned). The SDK
-// batches automatically; large inputs should still be chunked by the caller
-// if they approach the per-request token limit.
+// The default model is gemini-embedding-2 (defaultEmbeddingModel). No task
+// type is sent: Embed cannot tell a query from a document, and
+// gemini-embedding-2 refuses the field. The SDK batches automatically; large
+// inputs should still be chunked by the caller if they approach the
+// per-request token limit.
 type Embedder struct {
 	client *genai.Client
 	model  string
 }
 
+// defaultEmbeddingModel replaces text-embedding-004, which Google shut down
+// on 2026-01-14.
+const defaultEmbeddingModel = "gemini-embedding-2"
+
 // NewEmbedder constructs an embedder. apiKey falls back to
-// GEMINI_API_KEY. model defaults to "text-embedding-004".
+// GEMINI_API_KEY. model defaults to defaultEmbeddingModel.
 func NewEmbedder(apiKey string, model string) (*Embedder, error) {
 	if apiKey == "" {
 		apiKey = os.Getenv("GEMINI_API_KEY")
@@ -30,7 +36,7 @@ func NewEmbedder(apiKey string, model string) (*Embedder, error) {
 		return nil, errors.New("GEMINI_API_KEY is not set in environment")
 	}
 	if model == "" {
-		model = "text-embedding-004"
+		model = defaultEmbeddingModel
 	}
 	client, err := genai.NewClient(context.Background(), &genai.ClientConfig{APIKey: apiKey})
 	if err != nil {
@@ -48,9 +54,7 @@ func (e *Embedder) Embed(ctx context.Context, texts []string) ([][]float32, erro
 	for i, t := range texts {
 		contents[i] = &genai.Content{Parts: []*genai.Part{{Text: t}}}
 	}
-	resp, err := e.client.Models.EmbedContent(ctx, e.model, contents, &genai.EmbedContentConfig{
-		TaskType: "RETRIEVAL_DOCUMENT",
-	})
+	resp, err := e.client.Models.EmbedContent(ctx, e.model, contents, nil)
 	if err != nil {
 		return nil, fmt.Errorf("gemini: Embedder: embed content: %w", classifyErr(err))
 	}

@@ -40,6 +40,8 @@ func TestClassifyErr(t *testing.T) {
 		{"forbidden covers vertex api not enabled", genai.APIError{Code: 403}, agent.ErrLLMAuth},
 		{"rate limited", genai.APIError{Code: 429}, agent.ErrLLMRateLimited},
 		{"overloaded", genai.APIError{Code: 503}, agent.ErrLLMOverloaded},
+		{"invalid key as 400", genai.APIError{Code: 400, Details: []map[string]any{{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"}}}, agent.ErrLLMAuth},
+		{"other 400 untagged", genai.APIError{Code: 400, Details: []map[string]any{{"reason": "BAD_REQUEST"}}}, nil},
 		{"server error untagged", genai.APIError{Code: 500}, nil},
 		{"plain error untouched", errors.New("connection reset"), nil},
 		{"wrapped 401 still detected", fmt.Errorf("stream: %w", genai.APIError{Code: 401}), agent.ErrLLMAuth},

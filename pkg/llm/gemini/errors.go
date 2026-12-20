@@ -44,12 +44,28 @@ func classifyErr(err error) error {
 	// the more common misconfiguration of the two.
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMAuth, err)
+	case http.StatusBadRequest:
+		// A bad key has also been answered as 400 INVALID_ARGUMENT with
+		// reason API_KEY_INVALID; it is as terminal as a 401.
+		if hasReason(apiErr.Details, "API_KEY_INVALID") {
+			return fmt.Errorf("gemini: %w: %w", agent.ErrLLMAuth, err)
+		}
 	case http.StatusTooManyRequests:
 		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMRateLimited, err)
 	case http.StatusServiceUnavailable:
 		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMOverloaded, err)
 	}
 	return err
+}
+
+// hasReason reports whether a google.rpc.ErrorInfo detail carries reason.
+func hasReason(details []map[string]any, reason string) bool {
+	for _, d := range details {
+		if r, _ := d["reason"].(string); r == reason {
+			return true
+		}
+	}
+	return false
 }
 
 // retryDelay returns the retryDelay of a google.rpc.RetryInfo detail, or 0.

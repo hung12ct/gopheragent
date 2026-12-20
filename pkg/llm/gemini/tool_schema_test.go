@@ -109,15 +109,40 @@ func assertRawDeclaration(t *testing.T, fd map[string]any) {
 
 func assertPlainDeclaration(t *testing.T, fd map[string]any) {
 	t.Helper()
-	if _, ok := fd["parametersJsonSchema"]; ok {
-		t.Fatalf("parametersJsonSchema must be absent without Raw, got %#v", fd["parametersJsonSchema"])
+	if _, ok := fd["parameters"]; ok {
+		t.Fatalf("parameters must be absent, got %#v", fd["parameters"])
 	}
 	want := map[string]any{
-		"type":       "OBJECT",
-		"properties": map[string]any{"city": map[string]any{"type": "STRING"}},
+		"type":       "object",
+		"properties": map[string]any{"city": map[string]any{"type": "string"}},
 		"required":   []any{"city"},
 	}
-	if !reflect.DeepEqual(fd["parameters"], want) {
-		t.Fatalf("parameters = %#v, want %#v", fd["parameters"], want)
+	if !reflect.DeepEqual(fd["parametersJsonSchema"], want) {
+		t.Fatalf("parametersJsonSchema = %#v, want %#v", fd["parametersJsonSchema"], want)
+	}
+}
+
+// Properties with no plain type (free-form values, unions) used to be
+// dropped along with their required entry.
+func TestGenerateStream_UntypedPropertiesReachTheModel(t *testing.T) {
+	schema := tools.ToolSchema{
+		Type: "object",
+		Properties: map[string]any{
+			"value": map[string]any{"description": "any JSON value"},
+			"id":    map[string]any{"anyOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "integer"}}},
+		},
+		Required: []string{"value", "id"},
+	}
+	fd := requestDeclarations(t, map[string]tools.ToolSchema{"set": schema})["set"]
+	js, _ := fd["parametersJsonSchema"].(map[string]any)
+	props, _ := js["properties"].(map[string]any)
+	if _, ok := props["value"]; !ok {
+		t.Fatalf("untyped property dropped: %#v", js)
+	}
+	if _, ok := props["id"]; !ok {
+		t.Fatalf("anyOf property dropped: %#v", js)
+	}
+	if !reflect.DeepEqual(js["required"], []any{"value", "id"}) {
+		t.Fatalf("required = %#v, want both names", js["required"])
 	}
 }

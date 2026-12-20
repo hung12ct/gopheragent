@@ -10,12 +10,20 @@ import (
 	"google.golang.org/genai"
 )
 
-// maxInlineBytes caps what this transcriber will send as inline data.
-// Gemini requires requests above roughly 20 MB to go through the Files API
-// instead, which has upload-and-poll semantics that do not fit a
-// single-request seam. Callers streaming a long recording should cut shorter
-// chunks; ErrTooLarge tells them to.
-const maxInlineBytes = 20 << 20
+// maxInlineBytes caps the raw audio this transcriber will send as inline
+// data. Gemini takes at most 20 MB per request, prompt included, and inline
+// data travels base64-encoded in the JSON body, so a clip grows by 4/3 on
+// the wire; the cap is what still fits after encoding, less headroom for the
+// instruction and the request envelope. Larger audio must go through the
+// Files API, whose upload-and-poll semantics do not fit a single-request
+// seam. Callers streaming a long recording should cut shorter chunks;
+// ErrTooLarge tells them to.
+const maxInlineBytes = (maxRequestBytes - requestHeadroom) / 4 * 3
+
+const (
+	maxRequestBytes = 20_000_000
+	requestHeadroom = 64 << 10
+)
 
 // transcribeInstruction constrains a generative model to behave like a
 // transcription endpoint. Gemini will otherwise open with a preamble

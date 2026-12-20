@@ -103,6 +103,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		SystemInstruction: systemInstruction,
 	}
 	p.applySampling(config)
+	p.applyThinking(ctx, config)
 
 	applyStructuredOutput(config, agent.StructuredOutputFromContext(ctx))
 
@@ -128,75 +129,130 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 
 	streamChan <- agent.Event(agent.ThoughtEvent{Message: "Analyzing with Gemini..."})
 
-	var finalContent string
-	var pendingCalls []agent.PendingToolCall
-	var usage agent.TokenUsage
-	var finishReason genai.FinishReason
-
+	acc := streamAcc{out: streamChan}
 	for resp, err := range iter {
 		if err != nil {
 			return agent.LLMResult{}, classifyErr(err)
 		}
-
-		if resp == nil {
-			continue
-		}
-		if resp.UsageMetadata != nil {
-			usage = agent.TokenUsage{
-				PromptTokens:     int(resp.UsageMetadata.PromptTokenCount),
-				CompletionTokens: int(resp.UsageMetadata.CandidatesTokenCount),
-				TotalTokens:      int(resp.UsageMetadata.TotalTokenCount),
-				// promptTokenCount already includes the cached part.
-				CacheReadTokens: int(resp.UsageMetadata.CachedContentTokenCount),
-			}
-		}
-		if len(resp.Candidates) == 0 {
-			continue
-		}
-		// Read the reason before the Content guard below: a stream stopped
-		// by a content filter carries the reason on a candidate whose
-		// Content is nil, so skipping early would drop the only signal.
-		if r := resp.Candidates[0].FinishReason; r != "" {
-			finishReason = r
-		}
-		if resp.Candidates[0].Content == nil {
-			continue
-		}
-
-		for _, part := range resp.Candidates[0].Content.Parts {
-			if part.Text != "" {
-				finalContent += part.Text
-				streamChan <- agent.Event(agent.ContentEvent{Text: part.Text})
-			}
-			if part.FunctionCall != nil {
-				argsBytes, _ := json.Marshal(part.FunctionCall.Args)
-				pendingCalls = append(pendingCalls, agent.PendingToolCall{
-					ID:           pendingCallID(part.FunctionCall, pendingCalls),
-					Name:         part.FunctionCall.Name,
-					ArgsJSON:     string(argsBytes),
-					ProviderMeta: part.ThoughtSignature,
-				})
-			}
-		}
+		acc.add(resp)
 	}
 
 	result := agent.LLMResult{
-		Content:   finalContent,
-		ToolCalls: pendingCalls,
-		Usage:     usage,
+		Content:   acc.content.String(),
+		ToolCalls: acc.calls,
+		Usage:     acc.usage,
 	}
-	// A non-STOP finish reason means the accumulated text is a prefix, not
-	// an answer. Returning it as a success is what turns a truncation into
-	// a decode error several layers up, naming the caller's schema instead
-	// of the real cause. The partial rides on the result for adopters that
-	// want to show what arrived.
-	if err := finishReasonErr(finishReason); err != nil {
-		if finishReason == genai.FinishReasonMaxTokens {
-			streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, 0, usage.CompletionTokens)
+	if err := acc.err(); err != nil {
+		if acc.finish == genai.FinishReasonMaxTokens {
+			streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, 0, acc.usage.CompletionTokens)
 		}
 		return result, err
 	}
 	return result, nil
+}
+
+// streamAcc accumulates one streamed response.
+type streamAcc struct {
+	out     chan<- agent.StreamEvent
+	content strings.Builder
+	calls   []agent.PendingToolCall
+	usage   agent.TokenUsage
+	finish  genai.FinishReason
+	blocked genai.BlockedReason
+}
+
+// add folds one chunk into the accumulator, streaming its text as it goes.
+func (a *streamAcc) add(resp *genai.GenerateContentResponse) {
+	if resp == nil {
+		return
+	}
+	if resp.UsageMetadata != nil {
+		a.usage = usageFrom(resp.UsageMetadata)
+	}
+	// A blocked prompt is reported here, with no candidates at all.
+	if fb := resp.PromptFeedback; fb != nil && fb.BlockReason != "" {
+		a.blocked = fb.BlockReason
+	}
+	if len(resp.Candidates) == 0 {
+		return
+	}
+	// Read the reason before the Content guard below: a stream stopped
+	// by a content filter carries the reason on a candidate whose
+	// Content is nil, so skipping early would drop the only signal.
+	if r := resp.Candidates[0].FinishReason; r != "" {
+		a.finish = r
+	}
+	if resp.Candidates[0].Content == nil {
+		return
+	}
+	for _, part := range resp.Candidates[0].Content.Parts {
+		switch {
+		case part.Thought && part.Text != "":
+			// A thought summary is reasoning, not answer text.
+			a.out <- agent.Event(agent.ThoughtEvent{Message: part.Text})
+		case part.Text != "":
+			a.content.WriteString(part.Text)
+			a.out <- agent.Event(agent.ContentEvent{Text: part.Text})
+		}
+		if part.FunctionCall != nil {
+			a.calls = append(a.calls, agent.PendingToolCall{
+				ID:           pendingCallID(part.FunctionCall, a.calls),
+				Name:         part.FunctionCall.Name,
+				ArgsJSON:     argsJSON(part.FunctionCall.Args),
+				ProviderMeta: part.ThoughtSignature,
+			})
+		}
+	}
+}
+
+// err reports a response that is not a complete answer. A non-STOP finish
+// reason means the accumulated text is a prefix: returning it as a success
+// is what turns a truncation into a decode error several layers up, naming
+// the caller's schema instead of the real cause. The partial rides on the
+// result for adopters that want to show what arrived.
+//
+// A blocked prompt streams no candidates, only promptFeedback, so it would
+// otherwise end as an empty success. A stream that produced nothing and
+// never reported a finish reason was cut short; one that produced output
+// without a reason is kept as a clean stop, as some endpoints send no
+// reason on single-chunk responses.
+func (a *streamAcc) err() error {
+	if a.blocked != "" {
+		return &agent.IncompleteResponseError{Provider: "gemini", Reason: "prompt blocked: " + string(a.blocked), Kind: agent.IncompleteBlocked}
+	}
+	if a.finish == "" && a.content.Len() == 0 && len(a.calls) == 0 {
+		return &agent.IncompleteResponseError{Provider: "gemini", Reason: "stream ended without a finish reason", Kind: agent.IncompleteOther}
+	}
+	return finishReasonErr(a.finish)
+}
+
+// usageFrom maps Gemini's usage metadata. Thought tokens are billed as
+// output and tool-use prompt tokens as input, but the API reports each
+// apart from candidatesTokenCount and promptTokenCount, so both are added
+// back: leaving them out under-reports cost and budget use, most of all on
+// models that think by default.
+func usageFrom(m *genai.GenerateContentResponseUsageMetadata) agent.TokenUsage {
+	return agent.TokenUsage{
+		PromptTokens:     int(m.PromptTokenCount + m.ToolUsePromptTokenCount),
+		CompletionTokens: int(m.CandidatesTokenCount + m.ThoughtsTokenCount),
+		TotalTokens:      int(m.TotalTokenCount),
+		// promptTokenCount already includes the cached part.
+		CacheReadTokens: int(m.CachedContentTokenCount),
+	}
+}
+
+// argsJSON encodes a call's arguments. A call without arguments has a nil
+// map, which encodes as "null"; schema validation rejects that as a
+// non-object, so it is sent on as an empty object.
+func argsJSON(args map[string]any) string {
+	if len(args) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }
 
 // skipThoughtSignature is the placeholder Gemini accepts in place of a real
@@ -291,7 +347,7 @@ func modelParts(m history.Message, callNames *map[string]string) []*genai.Part {
 			_ = json.Unmarshal([]byte(tc.Arguments), &argsMap)
 		}
 		parts = append(parts, &genai.Part{
-			FunctionCall:     &genai.FunctionCall{Name: tc.Name, Args: argsMap},
+			FunctionCall:     &genai.FunctionCall{ID: modelCallID(tc.ID, tc.Name), Name: tc.Name, Args: argsMap},
 			ThoughtSignature: thoughtSignatureFor(tc, i),
 		})
 	}
@@ -299,14 +355,23 @@ func modelParts(m history.Message, callNames *map[string]string) []*genai.Part {
 }
 
 // functionResponsePart renders a tool result, structured when its content
-// is a JSON object and wrapped as {"result": text} otherwise.
+// is a JSON object and wrapped as {"result": text} otherwise. A failed call
+// goes under "error", the key Google documents for one, so the model does
+// not read the failure text as the tool's answer.
 func functionResponsePart(m history.Message, callNames map[string]string) *genai.Part {
 	var resultObj map[string]any
-	if err := json.Unmarshal([]byte(m.Content), &resultObj); err != nil {
+	switch {
+	case m.IsError:
+		var detail any = m.Content
+		_ = json.Unmarshal([]byte(m.Content), &detail) // structured detail when it parses
+		resultObj = map[string]any{"error": detail}
+	case json.Unmarshal([]byte(m.Content), &resultObj) != nil:
 		resultObj = map[string]any{"result": m.Content}
 	}
+	name := functionResponseName(callNames, m.ToolCallID)
 	return &genai.Part{FunctionResponse: &genai.FunctionResponse{
-		Name:     functionResponseName(callNames, m.ToolCallID),
+		ID:       modelCallID(m.ToolCallID, name),
+		Name:     name,
 		Response: resultObj,
 	}}
 }
@@ -347,6 +412,18 @@ func pendingCallID(fc *genai.FunctionCall, prior []agent.PendingToolCall) string
 	return fc.Name + "#" + strconv.Itoa(n+1)
 }
 
+// modelCallID returns the call ID to send back to Gemini, or "" for one
+// pendingCallID made up because the model gave none (the bare tool name, or
+// name#n). Echoing an ID the model gave lets it pair parallel calls of one
+// tool by ID instead of by order; sending a made-up one would name a call
+// the model never issued.
+func modelCallID(id, name string) string {
+	if id == name || strings.HasPrefix(id, name+"#") {
+		return ""
+	}
+	return id
+}
+
 // functionResponseName returns the tool name a reply answers. Gemini pairs
 // a FunctionResponse with its call by name, while tool messages carry only
 // the call ID, so the name comes from the assistant turn that issued the
@@ -357,6 +434,48 @@ func functionResponseName(callNames map[string]string, callID string) string {
 		return name
 	}
 	return callID
+}
+
+// Token budget bounds every Gemini 2.5 model accepts (Flash-Lite has the
+// highest floor, Flash the lowest ceiling).
+const (
+	minThinkingBudget = 512
+	maxThinkingBudget = 24576
+)
+
+// applyThinking sends the loop's thinking budget, which the request would
+// otherwise ignore. Gemini 3 takes a thinking level and 2.5 a token budget,
+// so the budget maps to a level on the newer models, on the same steps the
+// other providers use. Thought summaries are asked for too and streamed as
+// ThoughtEvents. Other models (2.0, 1.5, Gemma, a tuned endpoint) refuse the
+// config, and no budget leaves the model's default: both send nothing.
+func (p *Provider) applyThinking(ctx context.Context, config *genai.GenerateContentConfig) {
+	budget := agent.ThinkingBudgetFromContext(ctx)
+	if budget <= 0 {
+		return
+	}
+	tc := &genai.ThinkingConfig{IncludeThoughts: true}
+	switch {
+	case strings.Contains(p.model, "gemini-3"):
+		tc.ThinkingLevel = thinkingLevelFor(budget)
+	case strings.Contains(p.model, "gemini-2.5"):
+		tc.ThinkingBudget = genai.Ptr(int32(min(max(budget, minThinkingBudget), maxThinkingBudget)))
+	default:
+		return
+	}
+	config.ThinkingConfig = tc
+}
+
+// thinkingLevelFor maps a token budget to a Gemini 3 thinking level.
+func thinkingLevelFor(budget int) genai.ThinkingLevel {
+	switch {
+	case budget <= 2048:
+		return genai.ThinkingLevelLow
+	case budget <= 8192:
+		return genai.ThinkingLevelMedium
+	default:
+		return genai.ThinkingLevelHigh
+	}
 }
 
 func (p *Provider) applySampling(config *genai.GenerateContentConfig) {
@@ -435,133 +554,24 @@ func applyStructuredOutput(config *genai.GenerateContentConfig, so *agent.Struct
 	config.ResponseJsonSchema = so.Schema
 }
 
-// mapRegistrySchemaToGeminiSchema converts a tool's JSON-Schema parameters
-// into Gemini's *genai.Schema. Gemini strict-validates the schema, so we must
-// forward array items, nested object properties / required, and enums — not
-// just type and description.
-func mapRegistrySchemaToGeminiSchema(s tools.ToolSchema) *genai.Schema {
-	if s.Type == "" {
-		return nil
-	}
-	schema := &genai.Schema{Type: jsonTypeToGeminiType(s.Type)}
-	if s.Properties != nil {
-		schema.Properties = make(map[string]*genai.Schema, len(s.Properties))
-		for k, v := range s.Properties {
-			vMap, ok := v.(map[string]any)
-			if !ok {
-				continue
-			}
-			if child := propMapToGeminiSchema(vMap); child != nil {
-				schema.Properties[k] = child
-			}
-		}
-	}
-	schema.Required = keepMapped(s.Required, schema.Properties)
-	return schema
-}
-
-// propMapToGeminiSchema recursively maps a single JSON-Schema property
-// fragment to *genai.Schema. Handles array items, nested object properties,
-// required lists, and enums in both []string and []any forms.
-func propMapToGeminiSchema(vMap map[string]any) *genai.Schema {
-	typeStr, _ := vMap["type"].(string)
-	if typeStr == "" {
-		return nil
-	}
-	out := &genai.Schema{Type: jsonTypeToGeminiType(typeStr)}
-	if d, ok := vMap["description"].(string); ok {
-		out.Description = d
-	}
-	if items, ok := vMap["items"].(map[string]any); ok {
-		out.Items = propMapToGeminiSchema(items)
-	}
-	if props, ok := vMap["properties"].(map[string]any); ok {
-		out.Properties = make(map[string]*genai.Schema, len(props))
-		for pk, pv := range props {
-			pvMap, ok := pv.(map[string]any)
-			if !ok {
-				continue
-			}
-			if child := propMapToGeminiSchema(pvMap); child != nil {
-				out.Properties[pk] = child
-			}
-		}
-	}
-	out.Required = keepMapped(stringSliceFromAny(vMap["required"]), out.Properties)
-	out.Enum = stringSliceFromAny(vMap["enum"])
-	return out
-}
-
-// keepMapped filters required down to names that survived mapping. The
-// mapper drops properties without a string type, and Gemini rejects a
-// required entry with no matching property. Returns nil when none remain.
-func keepMapped(req []string, props map[string]*genai.Schema) []string {
-	var out []string
-	for _, name := range req {
-		if _, ok := props[name]; ok {
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
-func jsonTypeToGeminiType(t string) genai.Type {
-	switch t {
-	case "string":
-		return genai.TypeString
-	case "integer":
-		return genai.TypeInteger
-	case "number":
-		return genai.TypeNumber
-	case "boolean":
-		return genai.TypeBoolean
-	case "array":
-		return genai.TypeArray
-	case "object":
-		return genai.TypeObject
-	}
-	return genai.TypeObject
-}
-
-// stringSliceFromAny accepts []string (the canonical SchemaFor output) or
-// []any (hand-built schemas) and returns the strings; nil otherwise.
-func stringSliceFromAny(v any) []string {
-	switch x := v.(type) {
-	case []string:
-		if len(x) == 0 {
-			return nil
-		}
-		return x
-	case []any:
-		out := make([]string, 0, len(x))
-		for _, e := range x {
-			if s, ok := e.(string); ok {
-				out = append(out, s)
-			}
-		}
-		if len(out) == 0 {
-			return nil
-		}
-		return out
-	}
-	return nil
-}
-
 // functionDeclaration converts a tool descriptor to its Gemini declaration.
-// A non-empty Raw is forwarded as ParametersJsonSchema (mutually exclusive
-// with Parameters, so Parameters stays nil); otherwise the schema is mapped
-// to genai.Schema. The SDK round-trips the request through a map, so key
-// order is not preserved. Vertex shares this Provider and the SDK's Vertex
-// converter forwards ParametersJsonSchema as well.
+// Parameters go out as ParametersJsonSchema, which takes JSON Schema as is:
+// Raw when set, else the schema fields encoded. Mapping onto genai.Schema
+// instead dropped every property without a plain type (free-form values,
+// anyOf unions) and its required entry, so the model never learned of them.
+// The SDK round-trips the request through a map, so key order is not
+// preserved. Vertex shares this Provider and the SDK's Vertex converter
+// forwards ParametersJsonSchema as well.
 func functionDeclaration(desc tools.ToolDescriptor) *genai.FunctionDeclaration {
 	fd := &genai.FunctionDeclaration{
 		Name:        desc.Name,
 		Description: desc.Description,
 	}
-	if len(desc.Parameters.Raw) > 0 {
+	switch {
+	case len(desc.Parameters.Raw) > 0:
 		fd.ParametersJsonSchema = desc.Parameters.Raw
-	} else {
-		fd.Parameters = mapRegistrySchemaToGeminiSchema(desc.Parameters)
+	case desc.Parameters.Type != "":
+		fd.ParametersJsonSchema = desc.Parameters
 	}
 	return fd
 }
