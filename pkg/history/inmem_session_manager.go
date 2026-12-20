@@ -225,6 +225,20 @@ func (m *InMemSessionManager) SaveAsyncTasks(_ context.Context, sessionKey strin
 	return nil
 }
 
+// FinishAsyncTask stores task only when sessionKey currently holds a task
+// with the same TaskID. It never creates a session.
+func (m *InMemSessionManager) FinishAsyncTask(_ context.Context, sessionKey string, task AsyncTask) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tasks := m.asyncTasks[sessionKey]
+	if _, ok := tasks[task.TaskID]; !ok {
+		return false, nil
+	}
+	tasks[task.TaskID] = task
+	m.touch(sessionKey)
+	return true, nil
+}
+
 // Fork creates a new session that is a deep copy of the first atIndex messages
 // from sessionKey. The behavior summary is copied; async tasks are not.
 // See SessionManager.Fork for full semantics.

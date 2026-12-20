@@ -383,3 +383,82 @@ func TestAsyncTaskManager_ConcurrentStartsKeepEveryRecord(t *testing.T) {
 		}
 	}
 }
+
+// waitInactive polls until the manager holds no running entry for id.
+func waitInactive(t *testing.T, mgr *AsyncTaskManager, id string, pendingOK bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.RLock()
+		at, ok := mgr.ActiveTasks[id]
+		done := !ok || (pendingOK && at.final != nil)
+		mgr.mu.RUnlock()
+		if done {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("task %s did not finish in time", id)
+}
+
+func TestAsyncTaskManager_FinishDoesNotResurrectDeletedSession(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	prov := &gateProvider{started: make(chan struct{}), release: make(chan struct{})}
+	mgr := NewAsyncTaskManager(sm, tools.NewRegistry(), prov)
+
+	id, err := mgr.StartTask(context.Background(), "parent", "w", "task")
+	if err != nil {
+		t.Fatalf("StartTask: %v", err)
+	}
+	if err := sm.Delete(context.Background(), "parent"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	close(prov.release)
+	waitInactive(t, mgr, id, false)
+
+	if tasks, _ := sm.AsyncTasks(context.Background(), "parent"); len(tasks) != 0 {
+		t.Fatalf("deleted session came back with tasks: %+v", tasks)
+	}
+}
+
+// flakyFinishStore fails FinishAsyncTask while fail is set.
+type flakyFinishStore struct {
+	SessionManager
+	fail atomic.Bool
+}
+
+func (f *flakyFinishStore) FinishAsyncTask(ctx context.Context, key string, task history.AsyncTask) (bool, error) {
+	if f.fail.Load() {
+		return false, errors.New("finish boom")
+	}
+	return f.SessionManager.FinishAsyncTask(ctx, key, task)
+}
+
+func TestAsyncTaskManager_FailedFinalSaveIsKeptAndRetried(t *testing.T) {
+	store := &flakyFinishStore{SessionManager: history.NewInMemSessionManager("sys")}
+	store.fail.Store(true)
+	mgr := NewAsyncTaskManager(store, tools.NewRegistry(), &immediateProvider{content: "ok"})
+
+	id, err := mgr.StartTask(context.Background(), "parent", "w", "task")
+	if err != nil {
+		t.Fatalf("StartTask: %v", err)
+	}
+	waitInactive(t, mgr, id, true)
+
+	if got := mgr.SyncTasks(context.Background(), "parent")[id]; got.Status != "success" || got.Result != "ok" {
+		t.Fatalf("expected pending success record, got %+v", got)
+	}
+	store.fail.Store(false)
+	mgr.SyncTasks(context.Background(), "parent")
+
+	mgr.mu.RLock()
+	_, stillHeld := mgr.ActiveTasks[id]
+	mgr.mu.RUnlock()
+	if stillHeld {
+		t.Fatal("pending record was not dropped after a successful save")
+	}
+	tasks, _ := store.AsyncTasks(context.Background(), "parent")
+	if tasks[id].Status != "success" {
+		t.Fatalf("expected stored status success, got %+v", tasks[id])
+	}
+}

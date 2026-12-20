@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -203,6 +204,30 @@ func (sm *FileSessionManager) SaveAsyncTasks(ctx context.Context, sessionKey str
 	session.AsyncTasks = cp
 	sm.mu.Unlock()
 	return sm.persist(ctx, sessionKey)
+}
+
+// FinishAsyncTask stores task only when sessionKey currently holds a task
+// with the same TaskID, then persists. It never creates a session.
+func (sm *FileSessionManager) FinishAsyncTask(ctx context.Context, sessionKey string, task AsyncTask) (bool, error) {
+	if _, err := sm.AsyncTasks(ctx, sessionKey); err != nil {
+		return false, err
+	}
+	sm.mu.Lock()
+	session, ok := sm.sessions[sessionKey]
+	if !ok || session == nil {
+		sm.mu.Unlock()
+		return false, nil
+	}
+	if _, has := session.AsyncTasks[task.TaskID]; !has {
+		sm.mu.Unlock()
+		return false, nil
+	}
+	// Replace rather than mutate: AsyncTasks copies the map outside the lock.
+	cp := maps.Clone(session.AsyncTasks)
+	cp[task.TaskID] = task
+	session.AsyncTasks = cp
+	sm.mu.Unlock()
+	return true, sm.persist(ctx, sessionKey)
 }
 
 // UpdateBehaviorSummary is the callback used by BackgroundBehaviorSummarizer.

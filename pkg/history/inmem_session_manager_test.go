@@ -211,3 +211,27 @@ func TestInMemSessionManager_ConcurrentEvictionAndAccess(t *testing.T) {
 	}()
 	<-done // no race or panic = pass
 }
+
+func TestInMemSessionManager_FinishAsyncTaskUpdateOnly(t *testing.T) {
+	ctx := context.Background()
+	sm := NewInMemSessionManager("sys")
+	done := AsyncTask{TaskID: "t1", Status: "success", Result: "r"}
+
+	if ok, err := sm.FinishAsyncTask(ctx, "s", done); ok || err != nil {
+		t.Fatalf("unknown session: got (%v, %v), want (false, nil)", ok, err)
+	}
+	_ = sm.SaveAsyncTasks(ctx, "s", map[string]AsyncTask{"t1": {TaskID: "t1", Status: "running"}})
+	if ok, err := sm.FinishAsyncTask(ctx, "s", done); !ok || err != nil {
+		t.Fatalf("held task: got (%v, %v), want (true, nil)", ok, err)
+	}
+	if tasks, _ := sm.AsyncTasks(ctx, "s"); tasks["t1"] != done {
+		t.Fatalf("task not updated: %+v", tasks["t1"])
+	}
+	_ = sm.Delete(ctx, "s")
+	if ok, _ := sm.FinishAsyncTask(ctx, "s", done); ok {
+		t.Fatal("finish after delete reported success")
+	}
+	if tasks, _ := sm.AsyncTasks(ctx, "s"); len(tasks) != 0 {
+		t.Fatalf("deleted session resurrected: %+v", tasks)
+	}
+}

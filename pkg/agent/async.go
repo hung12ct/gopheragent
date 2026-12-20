@@ -24,6 +24,10 @@ type ActiveTask struct {
 	// sessionKey is the parent session that owns the task. Cancel and update
 	// requests from any other session are refused as "not found".
 	sessionKey string
+	// final is the worker's last record when every attempt to save it
+	// failed. Set (under AsyncTaskManager.mu) only after the worker exited;
+	// SyncTasks keeps retrying it and reports it meanwhile.
+	final *history.AsyncTask
 }
 
 // AsyncTaskManager owns the lifecycle of background worker agents. Each task
@@ -130,12 +134,13 @@ func (m *AsyncTaskManager) StartTask(parentCtx context.Context, sessionKey, agen
 	detachedCtx := context.WithoutCancel(parentCtx)
 	workerCtx, cancel := context.WithCancel(detachedCtx)
 
-	m.mu.Lock()
-	m.ActiveTasks[taskID] = &ActiveTask{
+	task := &ActiveTask{
 		CancelFunc:      cancel,
 		InstructionChan: make(chan string, 10),
 		sessionKey:      sessionKey,
 	}
+	m.mu.Lock()
+	m.ActiveTasks[taskID] = task
 	m.mu.Unlock()
 
 	if err := m.recordStart(detachedCtx, sessionKey, taskID, agentName); err != nil {
@@ -149,7 +154,7 @@ func (m *AsyncTaskManager) StartTask(parentCtx context.Context, sessionKey, agen
 		return "", err
 	}
 
-	go m.runLoop(workerCtx, taskID, sessionKey, agentName, description)
+	go m.runLoop(workerCtx, task, taskID, sessionKey, agentName, description)
 
 	return taskID, nil
 }
@@ -182,7 +187,7 @@ func (m *AsyncTaskManager) recordStart(ctx context.Context, sessionKey, taskID, 
 // runLoop is the worker goroutine body. It creates a fresh AgentLoop with an
 // isolated session and runs until completion, cancellation, or error. The
 // worker session is deleted on exit so history does not accumulate.
-func (m *AsyncTaskManager) runLoop(ctx context.Context, taskID, sessionKey, agentName, initialDesc string) {
+func (m *AsyncTaskManager) runLoop(ctx context.Context, task *ActiveTask, taskID, sessionKey, agentName, initialDesc string) {
 	workerSessionKey := taskID
 	defer func() {
 		// Release the concurrency slot first so a waiting caller can proceed
@@ -259,26 +264,44 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, taskID, sessionKey, agen
 	// Final status write needs to land even when the worker's ctx was
 	// cancelled mid-run. WithoutCancel keeps the caller-supplied values
 	// (user_id etc.) so a value-aware session manager still sees them.
-	persistCtx := context.WithoutCancel(ctx)
-	lock := m.sessionLock(sessionKey)
+	m.finishTask(context.WithoutCancel(ctx), task, history.AsyncTask{
+		TaskID:    taskID,
+		AgentName: agentName,
+		Status:    finalStatus,
+		Result:    finalResult,
+	})
+}
+
+// finishAttempts bounds the retries of a worker's final record write.
+const finishAttempts = 3
+
+// finishTask stores the worker's final record and drops its ActiveTasks
+// entry. When every attempt fails, the record stays on the entry so SyncTasks
+// reports and retries it instead of calling the task interrupted.
+func (m *AsyncTaskManager) finishTask(ctx context.Context, task *ActiveTask, final history.AsyncTask) {
+	lock := m.sessionLock(task.sessionKey)
 	lock.Lock()
-	tasks, err := m.Sessions.AsyncTasks(persistCtx, sessionKey)
-	if err != nil {
-		log.Printf("[async] read tasks failed for %q: %v", sessionKey, err)
-	}
-	if task, exists := tasks[taskID]; exists {
-		task.Status = finalStatus
-		task.Result = finalResult
-		tasks[taskID] = task
-		if err := m.Sessions.SaveAsyncTasks(persistCtx, sessionKey, tasks); err != nil {
-			log.Printf("[async] save failed for %q: %v", sessionKey, err)
+	defer lock.Unlock()
+
+	var err error
+	for attempt := range finishAttempts {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+		}
+		if _, err = m.Sessions.FinishAsyncTask(ctx, task.sessionKey, final); err == nil {
+			break
 		}
 	}
-	lock.Unlock()
 
 	m.mu.Lock()
-	delete(m.ActiveTasks, taskID)
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if err == nil {
+		delete(m.ActiveTasks, final.TaskID)
+		return
+	}
+	log.Printf("[async] final save failed for %q task %q: %v", task.sessionKey, final.TaskID, err)
+	task.final = &final
+	m.ActiveTasks[final.TaskID] = task
 }
 
 // CancelTask signals the worker goroutine to stop and marks the task as
@@ -289,7 +312,7 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, taskID, sessionKey, agen
 func (m *AsyncTaskManager) CancelTask(ctx context.Context, sessionKey, taskID string) error {
 	m.mu.Lock()
 	task, ok := m.ActiveTasks[taskID]
-	ok = ok && task.sessionKey == sessionKey
+	ok = ok && task.sessionKey == sessionKey && task.final == nil
 	if ok {
 		task.CancelFunc()
 		delete(m.ActiveTasks, taskID)
@@ -311,8 +334,7 @@ func (m *AsyncTaskManager) CancelTask(ctx context.Context, sessionKey, taskID st
 	}
 	if task, exists := tasks[taskID]; exists {
 		task.Status = "cancelled"
-		tasks[taskID] = task
-		if err := m.Sessions.SaveAsyncTasks(persistCtx, sessionKey, tasks); err != nil {
+		if _, err := m.Sessions.FinishAsyncTask(persistCtx, sessionKey, task); err != nil {
 			log.Printf("[async] save failed for %q: %v", sessionKey, err)
 		}
 	}
@@ -326,7 +348,12 @@ func (m *AsyncTaskManager) UpdateTask(sessionKey, taskID, instruction string) er
 	m.mu.RLock()
 	task, ok := m.ActiveTasks[taskID]
 	m.mu.RUnlock()
-	if !ok || task.sessionKey != sessionKey {
+	if ok {
+		m.mu.RLock()
+		ok = task.sessionKey == sessionKey && task.final == nil
+		m.mu.RUnlock()
+	}
+	if !ok {
 		return fmt.Errorf("agent: task %q is not active or not running locally", taskID)
 	}
 	select {
@@ -339,10 +366,11 @@ func (m *AsyncTaskManager) UpdateTask(sessionKey, taskID, instruction string) er
 
 // SyncTasks reconciles persisted task metadata with the manager's in-memory
 // ActiveTasks map. Tasks whose status says "running" but are not present in
-// ActiveTasks are marked "interrupted" (e.g., the process restarted).
-// Returns a snapshot copy of the reconciled task map. ctx supplies caller
-// values to the session backend; cancellation is stripped so reconciliation
-// outlives request-scoped teardown.
+// ActiveTasks are marked "interrupted" (e.g., the process restarted); a
+// final record whose save failed earlier is applied and retried. Returns a
+// snapshot copy of the reconciled task map. ctx supplies caller values to
+// the session backend; cancellation is stripped so reconciliation outlives
+// request-scoped teardown.
 func (m *AsyncTaskManager) SyncTasks(ctx context.Context, sessionKey string) map[string]history.AsyncTask {
 	persistCtx := context.WithoutCancel(ctx)
 	lock := m.sessionLock(sessionKey)
@@ -353,23 +381,55 @@ func (m *AsyncTaskManager) SyncTasks(ctx context.Context, sessionKey string) map
 		log.Printf("[async] read tasks failed for %q: %v", sessionKey, err)
 		return map[string]history.AsyncTask{}
 	}
-	changed := false
-	m.mu.RLock()
-	for id, t := range tasks {
-		if t.Status == "running" {
-			if _, ok := m.ActiveTasks[id]; !ok {
-				t.Status = "interrupted"
-				t.Result = "Process restarted before task could finish."
-				tasks[id] = t
-				changed = true
-			}
-		}
-	}
-	m.mu.RUnlock()
-	if changed {
-		if err := m.Sessions.SaveAsyncTasks(persistCtx, sessionKey, tasks); err != nil {
+	for _, c := range m.reconcile(sessionKey, tasks) {
+		if _, err := m.Sessions.FinishAsyncTask(persistCtx, sessionKey, tasks[c.id]); err != nil {
 			log.Printf("[async] save failed for %q: %v", sessionKey, err)
+			continue
+		}
+		if c.pending {
+			m.mu.Lock()
+			delete(m.ActiveTasks, c.id)
+			m.mu.Unlock()
 		}
 	}
 	return tasks
+}
+
+// taskChange names a record SyncTasks must write back; pending marks a final
+// record held on its ActiveTasks entry.
+type taskChange struct {
+	id      string
+	pending bool
+}
+
+// reconcile overlays pending final records onto tasks and marks orphaned
+// running tasks interrupted, returning what changed. A pending record the
+// session no longer holds is dropped.
+func (m *AsyncTaskManager) reconcile(sessionKey string, tasks map[string]history.AsyncTask) []taskChange {
+	var changes []taskChange
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, at := range m.ActiveTasks {
+		if at.final == nil || at.sessionKey != sessionKey {
+			continue
+		}
+		if _, ok := tasks[id]; !ok {
+			delete(m.ActiveTasks, id)
+			continue
+		}
+		tasks[id] = *at.final
+		changes = append(changes, taskChange{id: id, pending: true})
+	}
+	for id, t := range tasks {
+		if t.Status != "running" {
+			continue
+		}
+		if _, ok := m.ActiveTasks[id]; !ok {
+			t.Status = "interrupted"
+			t.Result = "Process restarted before task could finish."
+			tasks[id] = t
+			changes = append(changes, taskChange{id: id})
+		}
+	}
+	return changes
 }

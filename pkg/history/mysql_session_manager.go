@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -309,6 +310,54 @@ func (sm *MySQLSessionManager) SaveAsyncTasks(ctx context.Context, sessionKey st
 	session.AsyncTasks = cp
 	sm.mu.Unlock()
 	return sm.persist(ctx, sessionKey)
+}
+
+// FinishAsyncTask stores task only when the session row currently holds a
+// task with the same TaskID. The check and the write run in one transaction
+// under a row lock, so a concurrent Delete either wins (nothing is written)
+// or waits; the row is never re-created.
+func (sm *MySQLSessionManager) FinishAsyncTask(ctx context.Context, sessionKey string, task AsyncTask) (bool, error) {
+	tx, err := sm.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("history: finish async task %q: %w", task.TaskID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var raw sql.NullString
+	err = tx.QueryRowContext(ctx, fmt.Sprintf("SELECT async_tasks FROM %s WHERE session_key = ? FOR UPDATE", sm.tableName), sessionKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("history: finish async task %q: read: %w", task.TaskID, err)
+	}
+	var tasks map[string]AsyncTask
+	if raw.Valid && raw.String != "" {
+		if err := json.Unmarshal([]byte(raw.String), &tasks); err != nil {
+			return false, fmt.Errorf("history: finish async task %q: decode: %w", task.TaskID, err)
+		}
+	}
+	if _, ok := tasks[task.TaskID]; !ok {
+		return false, nil
+	}
+	tasks[task.TaskID] = task
+	data, err := json.Marshal(tasks)
+	if err != nil {
+		return false, fmt.Errorf("history: finish async task %q: encode: %w", task.TaskID, err)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET async_tasks = ? WHERE session_key = ?", sm.tableName), string(data), sessionKey); err != nil {
+		return false, fmt.Errorf("history: finish async task %q: write: %w", task.TaskID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("history: finish async task %q: commit: %w", task.TaskID, err)
+	}
+
+	sm.mu.Lock()
+	if session, ok := sm.sessions[sessionKey]; ok {
+		session.AsyncTasks = tasks
+	}
+	sm.mu.Unlock()
+	return true, nil
 }
 
 // UpdateBehaviorSummary is the callback used by BackgroundBehaviorSummarizer.
