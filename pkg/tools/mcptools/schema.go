@@ -154,6 +154,10 @@ func checkNode(node any, depth int) error {
 		case "properties", "patternProperties", "$defs", "definitions":
 			if sub, ok := v.(map[string]any); ok {
 				for name, s := range sub {
+					if k == "properties" && !portablePropertyName(name) {
+						err = fmt.Errorf("parameter name %.64q is not accepted by every provider", name)
+						break
+					}
 					if err = checkNode(s, depth+1); err != nil {
 						err = fmt.Errorf("%.64s: %w", name, err)
 						break
@@ -176,6 +180,24 @@ func checkNode(node any, depth int) error {
 		}
 	}
 	return nil
+}
+
+// portablePropertyName reports whether name matches ^[a-zA-Z0-9_.-]{1,64}$,
+// the property-key pattern Anthropic enforces: one key outside it (MCP
+// servers list keys such as "uids[]" or "$.xgafv") fails the whole request
+// with a 400. Nested keys are checked too, as whether Anthropic does is
+// unconfirmed and the check costs nothing.
+func portablePropertyName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func isArrayType(t any) bool {

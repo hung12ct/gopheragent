@@ -81,6 +81,8 @@ func TestNormalizeSchema(t *testing.T) {
 			"x": map[string]any{"type": "array", "items": map[string]any{"anyOf": []any{map[string]any{"type": "array"}}}}}},
 			wantRaw: `{"properties":{"x":{"items":{"anyOf":[{"items":{},"type":"array"}]},"type":"array"}},"type":"object"}`, wantProp: []string{"x"}},
 		{name: "too deep", in: deepSchema(40), wantErr: "nested deeper than 32"},
+		{name: "parameter name with brackets", in: map[string]any{"type": "object", "properties": map[string]any{"uids[]": map[string]any{"type": "array"}}}, wantErr: `parameter name "uids[]"`},
+		{name: "nested parameter name with dollar", in: map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "object", "properties": map[string]any{"$.xgafv": map[string]any{"type": "string"}}}}}, wantErr: `parameter name "$.xgafv"`},
 		{name: "bad properties", in: map[string]any{"type": "object", "properties": []any{}}, wantErr: "properties must be an object"},
 	}
 	for _, tc := range tests {
