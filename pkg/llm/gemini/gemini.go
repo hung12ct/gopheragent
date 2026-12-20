@@ -103,6 +103,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		SystemInstruction: systemInstruction,
 	}
 	p.applySampling(config)
+	p.applyThinking(ctx, config)
 
 	applyStructuredOutput(config, agent.StructuredOutputFromContext(ctx))
 
@@ -185,6 +186,13 @@ func (a *streamAcc) add(resp *genai.GenerateContentResponse) {
 		return
 	}
 	for _, part := range resp.Candidates[0].Content.Parts {
+		if part.Thought {
+			// A thought summary is reasoning, not answer text.
+			if part.Text != "" {
+				a.out <- agent.Event(agent.ThoughtEvent{Message: part.Text})
+			}
+			continue
+		}
 		if part.Text != "" {
 			a.content.WriteString(part.Text)
 			a.out <- agent.Event(agent.ContentEvent{Text: part.Text})
@@ -429,6 +437,41 @@ func functionResponseName(callNames map[string]string, callID string) string {
 		return name
 	}
 	return callID
+}
+
+// maxThinkingBudget caps the token budget sent to Gemini 2.x, the highest
+// value every 2.5 model accepts.
+const maxThinkingBudget = 24576
+
+// applyThinking sends the loop's thinking budget, which the request would
+// otherwise ignore. Gemini 3 takes a thinking level and 2.x a token budget,
+// so the budget maps to a level on the newer models, on the same steps the
+// other providers use. Thought summaries are asked for too and streamed as
+// ThoughtEvents. No budget leaves the model's default.
+func (p *Provider) applyThinking(ctx context.Context, config *genai.GenerateContentConfig) {
+	budget := agent.ThinkingBudgetFromContext(ctx)
+	if budget <= 0 {
+		return
+	}
+	tc := &genai.ThinkingConfig{IncludeThoughts: true}
+	if strings.Contains(p.model, "gemini-2") {
+		tc.ThinkingBudget = genai.Ptr(int32(min(budget, maxThinkingBudget)))
+	} else {
+		tc.ThinkingLevel = thinkingLevelFor(budget)
+	}
+	config.ThinkingConfig = tc
+}
+
+// thinkingLevelFor maps a token budget to a Gemini 3 thinking level.
+func thinkingLevelFor(budget int) genai.ThinkingLevel {
+	switch {
+	case budget <= 2048:
+		return genai.ThinkingLevelLow
+	case budget <= 8192:
+		return genai.ThinkingLevelMedium
+	default:
+		return genai.ThinkingLevelHigh
+	}
 }
 
 func (p *Provider) applySampling(config *genai.GenerateContentConfig) {
