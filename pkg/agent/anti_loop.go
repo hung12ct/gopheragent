@@ -102,7 +102,8 @@ func newLoopDetector() *loopDetector {
 // reuse IDs within a turn pair correctly), and only results carrying a
 // CorrelationID count — those are the calls that ran or hit the cache.
 // Refusals, budget drops, abort seals and dangling-call patches never ran
-// and are skipped, as are results marked Pending (a poll of running work). Calls before the latest user message are marked Prior.
+// and are skipped, as are results marked Pending (a poll of running work).
+// Calls before the latest user message are marked Prior.
 func loopDetectorFromHistory(msgs []history.Message) *loopDetector {
 	ld := newLoopDetector()
 	lastUser := -1
