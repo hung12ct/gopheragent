@@ -569,3 +569,27 @@ func TestAsyncTaskManager_StripeWaitHonorsCtx(t *testing.T) {
 	close(store.release)
 	<-held
 }
+
+func TestAsyncTaskManager_CancelKeepsAFinishedResult(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	// gateProvider ignores ctx, so the worker cannot write its own record
+	// until the assertions are done.
+	prov := &gateProvider{started: make(chan struct{}), release: make(chan struct{})}
+	defer close(prov.release)
+	mgr := NewAsyncTaskManager(sm, tools.NewRegistry(), prov)
+	id, err := mgr.StartTask(context.Background(), "parent", "w", "task")
+	if err != nil {
+		t.Fatalf("StartTask: %v", err)
+	}
+	// Simulate the worker storing its result just before the cancel lands.
+	done := history.AsyncTask{TaskID: id, AgentName: "w", Status: "success", Result: "r"}
+	if ok, err := sm.FinishAsyncTask(context.Background(), "parent", done); !ok || err != nil {
+		t.Fatalf("FinishAsyncTask: %v %v", ok, err)
+	}
+	if err := mgr.CancelTask(context.Background(), "parent", id); err != nil {
+		t.Fatalf("CancelTask: %v", err)
+	}
+	if tasks, _ := sm.AsyncTasks(context.Background(), "parent"); tasks[id].Status != "success" {
+		t.Fatalf("cancel overwrote a finished result: %+v", tasks[id])
+	}
+}

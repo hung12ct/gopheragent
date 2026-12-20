@@ -366,7 +366,9 @@ func (m *AsyncTaskManager) CancelTask(ctx context.Context, sessionKey, taskID st
 		log.Printf("[async] read tasks failed for %q: %v", sessionKey, err)
 		return nil
 	}
-	if task, exists := tasks[taskID]; exists {
+	// Only a still-running record is marked: the worker may have stored its
+	// result between the cancel above and taking the stripe.
+	if task, exists := tasks[taskID]; exists && task.Status == "running" {
 		task.Status = "cancelled"
 		if _, err := m.Sessions.FinishAsyncTask(persistCtx, sessionKey, task); err != nil {
 			log.Printf("[async] save failed for %q: %v", sessionKey, err)
