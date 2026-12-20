@@ -186,14 +186,11 @@ func (a *streamAcc) add(resp *genai.GenerateContentResponse) {
 		return
 	}
 	for _, part := range resp.Candidates[0].Content.Parts {
-		if part.Thought {
+		switch {
+		case part.Thought && part.Text != "":
 			// A thought summary is reasoning, not answer text.
-			if part.Text != "" {
-				a.out <- agent.Event(agent.ThoughtEvent{Message: part.Text})
-			}
-			continue
-		}
-		if part.Text != "" {
+			a.out <- agent.Event(agent.ThoughtEvent{Message: part.Text})
+		case part.Text != "":
 			a.content.WriteString(part.Text)
 			a.out <- agent.Event(agent.ContentEvent{Text: part.Text})
 		}
@@ -439,25 +436,32 @@ func functionResponseName(callNames map[string]string, callID string) string {
 	return callID
 }
 
-// maxThinkingBudget caps the token budget sent to Gemini 2.x, the highest
-// value every 2.5 model accepts.
-const maxThinkingBudget = 24576
+// Token budget bounds every Gemini 2.5 model accepts (Flash-Lite has the
+// highest floor, Flash the lowest ceiling).
+const (
+	minThinkingBudget = 512
+	maxThinkingBudget = 24576
+)
 
 // applyThinking sends the loop's thinking budget, which the request would
-// otherwise ignore. Gemini 3 takes a thinking level and 2.x a token budget,
+// otherwise ignore. Gemini 3 takes a thinking level and 2.5 a token budget,
 // so the budget maps to a level on the newer models, on the same steps the
 // other providers use. Thought summaries are asked for too and streamed as
-// ThoughtEvents. No budget leaves the model's default.
+// ThoughtEvents. Other models (2.0, 1.5, Gemma, a tuned endpoint) refuse the
+// config, and no budget leaves the model's default: both send nothing.
 func (p *Provider) applyThinking(ctx context.Context, config *genai.GenerateContentConfig) {
 	budget := agent.ThinkingBudgetFromContext(ctx)
 	if budget <= 0 {
 		return
 	}
 	tc := &genai.ThinkingConfig{IncludeThoughts: true}
-	if strings.Contains(p.model, "gemini-2") {
-		tc.ThinkingBudget = genai.Ptr(int32(min(budget, maxThinkingBudget)))
-	} else {
+	switch {
+	case strings.Contains(p.model, "gemini-3"):
 		tc.ThinkingLevel = thinkingLevelFor(budget)
+	case strings.Contains(p.model, "gemini-2.5"):
+		tc.ThinkingBudget = genai.Ptr(int32(min(max(budget, minThinkingBudget), maxThinkingBudget)))
+	default:
+		return
 	}
 	config.ThinkingConfig = tc
 }
