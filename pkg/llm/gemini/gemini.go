@@ -321,10 +321,17 @@ func modelParts(m history.Message, callNames *map[string]string) []*genai.Part {
 }
 
 // functionResponsePart renders a tool result, structured when its content
-// is a JSON object and wrapped as {"result": text} otherwise.
+// is a JSON object and wrapped as {"result": text} otherwise. A failed call
+// goes under "error", the key Google documents for one, so the model does
+// not read the failure text as the tool's answer.
 func functionResponsePart(m history.Message, callNames map[string]string) *genai.Part {
 	var resultObj map[string]any
-	if err := json.Unmarshal([]byte(m.Content), &resultObj); err != nil {
+	switch {
+	case m.IsError:
+		var detail any = m.Content
+		_ = json.Unmarshal([]byte(m.Content), &detail) // structured detail when it parses
+		resultObj = map[string]any{"error": detail}
+	case json.Unmarshal([]byte(m.Content), &resultObj) != nil:
 		resultObj = map[string]any{"result": m.Content}
 	}
 	return &genai.Part{FunctionResponse: &genai.FunctionResponse{
