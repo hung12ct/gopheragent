@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -199,5 +200,32 @@ func TestFileSessionManager_AsyncTasksSurviveRestart(t *testing.T) {
 	}
 	if meta, err := fourth.readMetaFromDisk("s"); err != nil || meta.Title != "chat" {
 		t.Fatalf("cold SaveAsyncTasks wiped the title: %+v %v", meta, err)
+	}
+}
+
+// A cold History load racing the first write on a fresh instance must not
+// put the older file contents back over what the write cached.
+func TestFileSessionManager_ColdLoadKeepsConcurrentWrite(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	seed, err := NewFileSessionManager(dir, "sys")
+	if err != nil {
+		t.Fatalf("NewFileSessionManager: %v", err)
+	}
+	_ = seed.SaveHistory(ctx, "k", []Message{{Role: "user", Content: "old"}})
+
+	for i := 0; i < 300; i++ {
+		sm, _ := NewFileSessionManager(dir, "sys")
+		want := []Message{{Role: "user", Content: fmt.Sprintf("new-%d", i)}}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _, _ = sm.History(ctx, "k") }()
+		go func() { defer wg.Done(); _ = sm.SaveHistory(ctx, "k", want) }()
+		wg.Wait()
+
+		hist, _ := sm.History(ctx, "k")
+		if got := hist[len(hist)-1].Content; got != want[0].Content {
+			t.Fatalf("round %d: cache holds %q, want %q", i, got, want[0].Content)
+		}
 	}
 }

@@ -97,8 +97,14 @@ func NewFileSessionManager(storagePath string, systemPrompt ...string) (*FileSes
 // degrades to "empty session" on disk errors rather than propagating them,
 // matching the documented best-effort semantics.
 func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]Message, error) {
+	// Take the slice header under the lock: writers replace Messages (never
+	// edit it in place) while holding it.
 	sm.mu.RLock()
 	session, ok := sm.sessions[sessionKey]
+	var cachedMsgs []Message
+	if ok {
+		cachedMsgs = session.Messages
+	}
 	behavior := sm.behaviors[sessionKey]
 	sm.mu.RUnlock()
 
@@ -109,7 +115,7 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 	systemPrompt = stampPromptVersion(sm.PromptVersion, systemPrompt)
 
 	if ok {
-		result, _ := withSystemPrompt(session.Messages, systemPrompt)
+		result, _ := withSystemPrompt(cachedMsgs, systemPrompt)
 		return result, nil
 	}
 
@@ -133,29 +139,33 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 		stored.Session = legacy
 	}
 
-	if stored.Behavior != "" {
-		sm.mu.Lock()
-		sm.behaviors[sessionKey] = stored.Behavior
-		sm.mu.Unlock()
+	// Install the loaded state only if no entry appeared while the file was
+	// read: a concurrent load or first write got there first, and the file
+	// may already be older than it.
+	sm.mu.Lock()
+	cached, raced := sm.sessions[sessionKey]
+	if !raced {
+		cached = &stored.Session
+		sm.sessions[sessionKey] = cached
 		if stored.Behavior != "" {
-			systemPrompt = stampPromptVersion(sm.PromptVersion,
-				sm.SystemPrompt+"\n\n[USER BEHAVIORAL PROFILE & LONG-TERM MEMORY]: "+stored.Behavior)
+			sm.behaviors[sessionKey] = stored.Behavior
+		}
+		if !stored.UpdatedAt.IsZero() {
+			sm.updatedAt[sessionKey] = stored.UpdatedAt
+		}
+		if stored.DeletedAt != nil && !stored.DeletedAt.IsZero() {
+			sm.deletedAt[sessionKey] = *stored.DeletedAt
+		}
+		if stored.Title != "" {
+			sm.titles[sessionKey] = stored.Title
 		}
 	}
-
-	result, _ := withSystemPrompt(stored.Session.Messages, systemPrompt)
-
-	sm.mu.Lock()
-	sm.sessions[sessionKey] = &stored.Session
-	if !stored.UpdatedAt.IsZero() {
-		sm.updatedAt[sessionKey] = stored.UpdatedAt
+	behavior = sm.behaviors[sessionKey]
+	systemPrompt = sm.SystemPrompt
+	if behavior != "" {
+		systemPrompt += "\n\n[USER BEHAVIORAL PROFILE & LONG-TERM MEMORY]: " + behavior
 	}
-	if stored.DeletedAt != nil && !stored.DeletedAt.IsZero() {
-		sm.deletedAt[sessionKey] = *stored.DeletedAt
-	}
-	if stored.Title != "" {
-		sm.titles[sessionKey] = stored.Title
-	}
+	result, _ := withSystemPrompt(cached.Messages, stampPromptVersion(sm.PromptVersion, systemPrompt))
 	sm.mu.Unlock()
 
 	return result, nil
