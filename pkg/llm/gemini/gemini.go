@@ -313,7 +313,7 @@ func modelParts(m history.Message, callNames *map[string]string) []*genai.Part {
 			_ = json.Unmarshal([]byte(tc.Arguments), &argsMap)
 		}
 		parts = append(parts, &genai.Part{
-			FunctionCall:     &genai.FunctionCall{Name: tc.Name, Args: argsMap},
+			FunctionCall:     &genai.FunctionCall{ID: modelCallID(tc.ID, tc.Name), Name: tc.Name, Args: argsMap},
 			ThoughtSignature: thoughtSignatureFor(tc, i),
 		})
 	}
@@ -334,8 +334,10 @@ func functionResponsePart(m history.Message, callNames map[string]string) *genai
 	case json.Unmarshal([]byte(m.Content), &resultObj) != nil:
 		resultObj = map[string]any{"result": m.Content}
 	}
+	name := functionResponseName(callNames, m.ToolCallID)
 	return &genai.Part{FunctionResponse: &genai.FunctionResponse{
-		Name:     functionResponseName(callNames, m.ToolCallID),
+		ID:       modelCallID(m.ToolCallID, name),
+		Name:     name,
 		Response: resultObj,
 	}}
 }
@@ -374,6 +376,18 @@ func pendingCallID(fc *genai.FunctionCall, prior []agent.PendingToolCall) string
 		return fc.Name
 	}
 	return fc.Name + "#" + strconv.Itoa(n+1)
+}
+
+// modelCallID returns the call ID to send back to Gemini, or "" for one
+// pendingCallID made up because the model gave none (the bare tool name, or
+// name#n). Echoing an ID the model gave lets it pair parallel calls of one
+// tool by ID instead of by order; sending a made-up one would name a call
+// the model never issued.
+func modelCallID(id, name string) string {
+	if id == name || strings.HasPrefix(id, name+"#") {
+		return ""
+	}
+	return id
 }
 
 // functionResponseName returns the tool name a reply answers. Gemini pairs

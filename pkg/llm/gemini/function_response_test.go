@@ -27,3 +27,36 @@ func TestFunctionResponsePart_ErrorGoesUnderErrorKey(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildContents_EchoesOnlyModelCallIDs(t *testing.T) {
+	memory := []history.Message{
+		{Role: "user", Content: "hi"},
+		{Role: "assistant", ToolCalls: []history.ToolCall{
+			{ID: "search", Name: "search", Arguments: `{"q":"a"}`},
+			{ID: "search#2", Name: "search", Arguments: `{"q":"b"}`},
+			{ID: "srv-1", Name: "search", Arguments: `{"q":"c"}`},
+		}},
+		{Role: "tool", ToolCallID: "search", Content: "A"},
+		{Role: "tool", ToolCallID: "search#2", Content: "B"},
+		{Role: "tool", ToolCallID: "srv-1", Content: "C"},
+	}
+	contents, _, err := buildContents(memory)
+	if err != nil {
+		t.Fatalf("buildContents: %v", err)
+	}
+	var callIDs, respIDs []string
+	for _, c := range contents {
+		for _, p := range c.Parts {
+			if p.FunctionCall != nil {
+				callIDs = append(callIDs, p.FunctionCall.ID)
+			}
+			if p.FunctionResponse != nil {
+				respIDs = append(respIDs, p.FunctionResponse.ID)
+			}
+		}
+	}
+	want := []string{"", "", "srv-1"}
+	if !reflect.DeepEqual(callIDs, want) || !reflect.DeepEqual(respIDs, want) {
+		t.Fatalf("call IDs = %q, response IDs = %q, want %q for both", callIDs, respIDs, want)
+	}
+}
