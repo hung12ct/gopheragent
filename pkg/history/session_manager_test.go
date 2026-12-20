@@ -229,3 +229,28 @@ func TestFileSessionManager_ColdLoadKeepsConcurrentWrite(t *testing.T) {
 		}
 	}
 }
+
+// A cold load racing a Delete must not leave the deleted session cached,
+// where the next write would bring its file back.
+func TestFileSessionManager_ColdLoadRacingDeleteDoesNotResurrect(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	for i := 0; i < 300; i++ {
+		seed, _ := NewFileSessionManager(dir, "sys")
+		_ = seed.SaveHistory(ctx, "k", []Message{{Role: "user", Content: "old"}})
+
+		sm, _ := NewFileSessionManager(dir, "sys")
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _, _ = sm.History(ctx, "k") }()
+		go func() { defer wg.Done(); _ = sm.Delete(ctx, "k") }()
+		wg.Wait()
+
+		sm.mu.RLock()
+		_, cached := sm.sessions["k"]
+		sm.mu.RUnlock()
+		if _, err := os.Stat(filepath.Join(dir, "k.json")); cached && err != nil {
+			t.Fatalf("round %d: deleted session is cached again", i)
+		}
+	}
+}

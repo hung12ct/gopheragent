@@ -123,6 +123,12 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 		return []Message{{Role: "system", Content: systemPrompt}}, nil
 	}
 
+	// Hold the key's file lock from the read to the install (file lock, then
+	// sm.mu, as in persist and Delete), so a Delete cannot land in between
+	// and have this load bring the deleted session back.
+	fl := sm.fileLock(sessionKey)
+	fl.Lock()
+	defer fl.Unlock()
 	data, err := os.ReadFile(filepath.Join(sm.storage, sessionKey+".json"))
 	if err != nil {
 		return []Message{{Role: "system", Content: systemPrompt}}, nil
