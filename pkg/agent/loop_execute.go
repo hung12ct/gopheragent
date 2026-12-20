@@ -306,9 +306,6 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 	if cacheOK && !isToolErr && out.degraded == nil && !out.pending {
 		al.Cache.Put(cacheKey, content)
 	}
-	if out.pending && !isToolErr {
-		ws.markWaiting(tCall.ID)
-	}
 
 	ws.recordToolMsg(tCall.ID, history.Message{
 		Role:           "tool",
@@ -317,6 +314,7 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 		CorrelationID:  callID,
 		IsError:        isToolErr,
 		IsInlineResult: isInlineResult,
+		Pending:        out.pending && !isToolErr,
 	}, !isToolErr)
 }
 
@@ -499,7 +497,7 @@ func (ws *waveState) recordToolRefusal(id, content string) {
 func (al *AgentLoop) detectLoops(ctx context.Context, st *iterationState, ws *waveState, wave []PendingToolCall) {
 	for _, tc := range wave {
 		msg, ok := ws.toolMsgs[tc.ID]
-		if !ok || msg.CorrelationID == "" || ws.waiting[tc.ID] {
+		if !ok || msg.CorrelationID == "" || msg.Pending {
 			continue
 		}
 		warn, err := st.tracker.AddAndDetect(tc.Name, tc.ArgsJSON, msg.Content)

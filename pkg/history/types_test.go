@@ -73,3 +73,18 @@ func TestMessage_ConstructorsAreSafe(t *testing.T) {
 		})
 	}
 }
+
+// The file, MySQL and append-only backends all store a message as its JSON.
+func TestMessage_PendingRoundTripsJSON(t *testing.T) {
+	data, err := json.Marshal(Message{Role: "tool", Content: "running", Pending: true})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got Message
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !got.Pending {
+		t.Fatalf("Pending lost in %s", data)
+	}
+}

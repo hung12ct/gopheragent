@@ -431,3 +431,44 @@ func TestDetectLoops_PendingResultIsNotALoop(t *testing.T) {
 		t.Fatalf("expected 'finished', got %q", resp)
 	}
 }
+
+func TestLoopDetectorFromHistory_SkipsPendingResults(t *testing.T) {
+	msgs := []history.Message{{Role: "user", Content: "wait for the job"}}
+	for i := range loopKillThreshold + 1 {
+		id := fmt.Sprintf("c%d", i)
+		res := ranResult(id, "still running")
+		res.Pending = true
+		msgs = append(msgs,
+			history.Message{Role: "assistant", ToolCalls: []history.ToolCall{{ID: id, Name: "check", Arguments: `{"id":"x"}`}}},
+			res,
+		)
+	}
+	ld := loopDetectorFromHistory(msgs)
+	if n := ld.Len(); n != 0 {
+		t.Fatalf("pending polls were seeded into the detector: %d", n)
+	}
+	if warn, err := turnDetect(ld, "check", `{"id":"x"}`, "still running"); warn != "" || err != nil {
+		t.Fatalf("earlier pending polls counted after resume: warn=%q err=%v", warn, err)
+	}
+}
+
+func TestDetectLoops_PendingMarkedInHistory(t *testing.T) {
+	provider := &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{{ID: "c1", Name: "poll", ArgsJSON: `{}`}}},
+		{Content: "ok"},
+	}}
+	loop, sm := setup(provider, pollTool{})
+	if _, err := loop.RunIteration(context.Background(), "s1", "go"); err != nil {
+		t.Fatalf("RunIteration: %v", err)
+	}
+	msgs, _ := sm.History(context.Background(), "s1")
+	for _, m := range msgs {
+		if m.Role == "tool" && m.ToolCallID == "c1" {
+			if !m.Pending {
+				t.Fatal("pending tool result was not marked in history")
+			}
+			return
+		}
+	}
+	t.Fatal("tool result not found in history")
+}

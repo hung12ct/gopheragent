@@ -105,11 +105,6 @@ type waveState struct {
 	// pending holds calls whose approval was deferred (DeferApprovals); they
 	// get no tool message this run. Guarded by completedMu.
 	pending []PendingToolCall
-
-	// waiting holds the IDs of calls whose result was tools.Result.Pending;
-	// detectLoops skips them. Allocated on first use. Guarded by
-	// completedMu while the wave runs.
-	waiting map[string]bool
 }
 
 // newWaveState returns an initialised waveState with maps sized for the
@@ -132,16 +127,6 @@ func (ws *waveState) recordToolMsg(id string, msg history.Message, isResult bool
 	if isResult {
 		ws.resultsByID[id] = msg.Content
 	}
-	ws.completedMu.Unlock()
-}
-
-// markWaiting records a call whose result said its work is still pending.
-func (ws *waveState) markWaiting(id string) {
-	ws.completedMu.Lock()
-	if ws.waiting == nil {
-		ws.waiting = make(map[string]bool)
-	}
-	ws.waiting[id] = true
 	ws.completedMu.Unlock()
 }
 
