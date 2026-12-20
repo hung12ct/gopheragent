@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -339,5 +340,46 @@ func TestAsyncTaskManager_StartTaskFailsOnStoreError(t *testing.T) {
 				t.Fatal("worker ran although the start failed")
 			}
 		})
+	}
+}
+
+// slowTaskStore widens the read-modify-write window of the task map.
+type slowTaskStore struct{ SessionManager }
+
+func (s *slowTaskStore) AsyncTasks(ctx context.Context, key string) (map[string]history.AsyncTask, error) {
+	time.Sleep(2 * time.Millisecond)
+	return s.SessionManager.AsyncTasks(ctx, key)
+}
+
+func TestAsyncTaskManager_ConcurrentStartsKeepEveryRecord(t *testing.T) {
+	store := &slowTaskStore{SessionManager: history.NewInMemSessionManager("sys")}
+	mgr := NewAsyncTaskManager(store, tools.NewRegistry(), &slowProvider{})
+
+	const n = 8
+	ids := make([]string, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id, err := mgr.StartTask(context.Background(), "parent", fmt.Sprintf("w%d", i), "task")
+			if err != nil {
+				t.Errorf("StartTask: %v", err)
+			}
+			ids[i] = id
+		}(i)
+	}
+	wg.Wait()
+	defer func() {
+		for _, id := range ids {
+			_ = mgr.CancelTask(context.Background(), "parent", id)
+		}
+	}()
+
+	tasks, _ := store.AsyncTasks(context.Background(), "parent")
+	for _, id := range ids {
+		if _, ok := tasks[id]; !ok {
+			t.Fatalf("task %s lost by a concurrent start; have %d records", id, len(tasks))
+		}
 	}
 }

@@ -46,6 +46,25 @@ type AsyncTaskManager struct {
 	// goroutines. 0 means unlimited (the default). Set via WithMaxConcurrent.
 	MaxConcurrent int
 	sem           chan struct{}
+
+	// sessionLocks serializes every read-modify-write of one session's task
+	// map. The lock deliberately spans the store I/O, because that I/O is
+	// exactly what it serializes. Striped by key hash: fixed memory, no
+	// allocation, and unrelated sessions rarely share a stripe. Per process
+	// only; it does not guard several processes sharing one store.
+	sessionLocks [sessionLockStripes]sync.Mutex
+}
+
+const sessionLockStripes = 64
+
+// sessionLock returns the stripe guarding sessionKey's task map (FNV-1a).
+func (m *AsyncTaskManager) sessionLock(sessionKey string) *sync.Mutex {
+	h := uint32(2166136261)
+	for i := 0; i < len(sessionKey); i++ {
+		h ^= uint32(sessionKey[i])
+		h *= 16777619
+	}
+	return &m.sessionLocks[h%sessionLockStripes]
 }
 
 // NewAsyncTaskManager constructs a manager wired to the given dependencies.
@@ -139,6 +158,9 @@ func (m *AsyncTaskManager) StartTask(parentCtx context.Context, sessionKey, agen
 // failed read must not fall back to an empty map: the save would then erase
 // the session's other tasks.
 func (m *AsyncTaskManager) recordStart(ctx context.Context, sessionKey, taskID, agentName string) error {
+	lock := m.sessionLock(sessionKey)
+	lock.Lock()
+	defer lock.Unlock()
 	tasks, err := m.Sessions.AsyncTasks(ctx, sessionKey)
 	if err != nil {
 		return fmt.Errorf("agent: read async tasks for %q: %w", sessionKey, err)
@@ -238,6 +260,8 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, taskID, sessionKey, agen
 	// cancelled mid-run. WithoutCancel keeps the caller-supplied values
 	// (user_id etc.) so a value-aware session manager still sees them.
 	persistCtx := context.WithoutCancel(ctx)
+	lock := m.sessionLock(sessionKey)
+	lock.Lock()
 	tasks, err := m.Sessions.AsyncTasks(persistCtx, sessionKey)
 	if err != nil {
 		log.Printf("[async] read tasks failed for %q: %v", sessionKey, err)
@@ -250,6 +274,7 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, taskID, sessionKey, agen
 			log.Printf("[async] save failed for %q: %v", sessionKey, err)
 		}
 	}
+	lock.Unlock()
 
 	m.mu.Lock()
 	delete(m.ActiveTasks, taskID)
@@ -276,6 +301,9 @@ func (m *AsyncTaskManager) CancelTask(ctx context.Context, sessionKey, taskID st
 	}
 
 	persistCtx := context.WithoutCancel(ctx)
+	lock := m.sessionLock(sessionKey)
+	lock.Lock()
+	defer lock.Unlock()
 	tasks, err := m.Sessions.AsyncTasks(persistCtx, sessionKey)
 	if err != nil {
 		log.Printf("[async] read tasks failed for %q: %v", sessionKey, err)
@@ -317,6 +345,9 @@ func (m *AsyncTaskManager) UpdateTask(sessionKey, taskID, instruction string) er
 // outlives request-scoped teardown.
 func (m *AsyncTaskManager) SyncTasks(ctx context.Context, sessionKey string) map[string]history.AsyncTask {
 	persistCtx := context.WithoutCancel(ctx)
+	lock := m.sessionLock(sessionKey)
+	lock.Lock()
+	defer lock.Unlock()
 	tasks, err := m.Sessions.AsyncTasks(persistCtx, sessionKey)
 	if err != nil {
 		log.Printf("[async] read tasks failed for %q: %v", sessionKey, err)
