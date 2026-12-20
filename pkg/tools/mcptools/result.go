@@ -41,12 +41,13 @@ func mapResult(name string, res *mcp.CallToolResult, limit int) (tools.Result, e
 
 // renderContent renders content blocks in order, one per line: text as-is,
 // an embedded text resource as a "[resource <uri>]" header plus its text,
-// everything else as a placeholder. hasText reports whether any text was
-// rendered, rich whether any non-text block was present.
+// everything else as a placeholder. hasText reports whether any non-empty
+// text was rendered (an empty text block must not hide structured content),
+// rich whether any non-text block was present.
 func renderContent(content []mcp.Content) (text string, hasText, rich bool) {
 	if len(content) == 1 {
 		if c, ok := content[0].(*mcp.TextContent); ok {
-			return c.Text, true, false
+			return c.Text, c.Text != "", false
 		}
 	}
 	var b strings.Builder
@@ -58,7 +59,7 @@ func renderContent(content []mcp.Content) (text string, hasText, rich bool) {
 		switch c := c.(type) {
 		case *mcp.TextContent:
 			b.WriteString(c.Text)
-			hasText = true
+			hasText = hasText || c.Text != ""
 		case *mcp.EmbeddedResource:
 			if c.Resource != nil && c.Resource.Text != "" {
 				b.WriteString("[resource " + c.Resource.URI + "]\n")
