@@ -165,6 +165,7 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 // to disk. Combines what used to be SetHistory + Save into a single atomic
 // operation. Triggers background summarization when configured.
 func (sm *FileSessionManager) SaveHistory(ctx context.Context, sessionKey string, msgs []Message) error {
+	sm.loadIfMissing(ctx, sessionKey)
 	sm.mu.Lock()
 	session, ok := sm.sessions[sessionKey]
 	if !ok {
@@ -177,6 +178,18 @@ func (sm *FileSessionManager) SaveHistory(ctx context.Context, sessionKey string
 	sm.updatedAt[sessionKey] = time.Now()
 	sm.mu.Unlock()
 	return sm.persist(ctx, sessionKey)
+}
+
+// loadIfMissing reads sessionKey's file into the cache when it is not
+// cached (after a restart, say), so a write keeps the stored tasks, title,
+// behavior and tombstone instead of starting from an empty session.
+func (sm *FileSessionManager) loadIfMissing(ctx context.Context, sessionKey string) {
+	sm.mu.RLock()
+	_, ok := sm.sessions[sessionKey]
+	sm.mu.RUnlock()
+	if !ok {
+		_, _ = sm.History(ctx, sessionKey)
+	}
 }
 
 // AsyncTasks returns a copy of the background tasks parked on sessionKey.
@@ -212,6 +225,7 @@ func (sm *FileSessionManager) AsyncTasks(ctx context.Context, sessionKey string)
 // SaveAsyncTasks atomically updates the in-memory cache and persists the
 // wrapper to disk.
 func (sm *FileSessionManager) SaveAsyncTasks(ctx context.Context, sessionKey string, tasks map[string]AsyncTask) error {
+	sm.loadIfMissing(ctx, sessionKey)
 	sm.mu.Lock()
 	session, ok := sm.sessions[sessionKey]
 	if !ok {
@@ -552,7 +566,7 @@ func (sm *FileSessionManager) persist(_ context.Context, sessionKey string) erro
 		copy(newMessages, session.Messages[start:])
 		prevSummary = sm.behaviors[sessionKey]
 	}
-	snapshot := Session{Key: session.Key, Messages: make([]Message, msgLen)}
+	snapshot := Session{Key: session.Key, Messages: make([]Message, msgLen), AsyncTasks: maps.Clone(session.AsyncTasks)}
 	copy(snapshot.Messages, session.Messages)
 	behavior := sm.behaviors[sessionKey]
 	sm.mu.Unlock()

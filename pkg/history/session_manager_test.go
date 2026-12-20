@@ -163,3 +163,41 @@ func TestFileSessionManager_DeleteRacingSaveLeavesNoFile(t *testing.T) {
 		_ = sm.Delete(ctx, "k")
 	}
 }
+
+func TestFileSessionManager_AsyncTasksSurviveRestart(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	open := func() *FileSessionManager {
+		sm, err := NewFileSessionManager(dir, "sys")
+		if err != nil {
+			t.Fatalf("NewFileSessionManager: %v", err)
+		}
+		return sm
+	}
+
+	first := open()
+	_ = first.SaveHistory(ctx, "s", []Message{{Role: "user", Content: "hi"}})
+	_ = first.SetTitle(ctx, "s", "chat")
+	_ = first.SaveAsyncTasks(ctx, "s", map[string]AsyncTask{"t1": {TaskID: "t1", Status: "running"}})
+
+	// A fresh instance finishes the task without reading the session first.
+	done := AsyncTask{TaskID: "t1", Status: "success", Result: "r"}
+	if ok, err := open().FinishAsyncTask(ctx, "s", done); !ok || err != nil {
+		t.Fatalf("FinishAsyncTask after restart: got (%v, %v), want (true, nil)", ok, err)
+	}
+
+	third := open()
+	if tasks, _ := third.AsyncTasks(ctx, "s"); tasks["t1"] != done {
+		t.Fatalf("finished task not on disk: %+v", tasks)
+	}
+	// A write on a cold cache keeps the stored history and title.
+	_ = third.SaveAsyncTasks(ctx, "s", map[string]AsyncTask{"t2": {TaskID: "t2", Status: "running"}})
+	fourth := open()
+	hist, _ := fourth.History(ctx, "s")
+	if len(hist) == 0 || hist[len(hist)-1].Content != "hi" {
+		t.Fatalf("cold SaveAsyncTasks wiped the history: %+v", hist)
+	}
+	if meta, err := fourth.readMetaFromDisk("s"); err != nil || meta.Title != "chat" {
+		t.Fatalf("cold SaveAsyncTasks wiped the title: %+v %v", meta, err)
+	}
+}
