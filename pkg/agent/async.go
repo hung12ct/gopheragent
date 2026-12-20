@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,8 +20,9 @@ type ActiveTask struct {
 	// InstructionChan delivers steering instructions from the main agent to
 	// the worker. Buffered; UpdateTask refuses an instruction when it is
 	// full. The worker drains it before each of its model calls (see
-	// AgentLoop.Inbox); an instruction that arrives during its last call is
-	// not read.
+	// AgentLoop.Inbox); one that arrives while it produces its final answer
+	// starts a follow-up run on the worker session, so none is lost. Once
+	// the worker has finished, UpdateTask refuses new instructions.
 	InstructionChan chan string
 
 	// sessionKey is the parent session that owns the task. Cancel and update
@@ -30,6 +32,10 @@ type ActiveTask struct {
 	// failed. Set (under AsyncTaskManager.mu) only after the worker exited;
 	// SyncTasks keeps retrying it and reports it meanwhile.
 	final *history.AsyncTask
+	// closed is set (under AsyncTaskManager.mu) once the worker took its
+	// last instructions; UpdateTask then refuses rather than queue one
+	// nobody reads.
+	closed bool
 }
 
 // drain returns every instruction waiting on the channel without blocking.
@@ -261,7 +267,7 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, task *ActiveTask, taskID
 	workerLoop.Inbox = task.drain
 
 	instruction := fmt.Sprintf("[%s Async Worker]\nTask: %s", agentName, initialDesc)
-	result, err := workerLoop.RunIteration(ctx, workerSessionKey, instruction)
+	result, err := m.runWorker(ctx, workerLoop, task, workerSessionKey, instruction)
 
 	finalStatus := "success"
 	finalResult := result
@@ -284,6 +290,41 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, task *ActiveTask, taskID
 		Status:    finalStatus,
 		Result:    finalResult,
 	})
+}
+
+// runWorker runs the worker and, while instructions arrived during a run's
+// final answer, runs it again on the same session with them, at most
+// MaxIters follow-ups. The last check closes the inbox under m.mu, so an
+// instruction is either read here or refused by UpdateTask.
+func (m *AsyncTaskManager) runWorker(ctx context.Context, workerLoop *AgentLoop, task *ActiveTask, sessionKey, instruction string) (string, error) {
+	result, err := workerLoop.RunIteration(ctx, sessionKey, instruction)
+	for follow := 0; err == nil && follow < workerLoop.MaxIters; follow++ {
+		pending := m.drainOrClose(task)
+		if len(pending) == 0 {
+			return result, nil
+		}
+		for i, inst := range pending {
+			pending[i] = "[Update from Main Agent]: " + inst
+		}
+		result, err = workerLoop.RunIteration(ctx, sessionKey, strings.Join(pending, "\n"))
+	}
+	// Failed, cancelled or out of follow-ups: what is still queued is dropped.
+	m.mu.Lock()
+	task.closed = true
+	m.mu.Unlock()
+	return result, err
+}
+
+// drainOrClose takes the waiting instructions, or marks the inbox closed
+// when there are none.
+func (m *AsyncTaskManager) drainOrClose(task *ActiveTask) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pending := task.drain()
+	if len(pending) == 0 {
+		task.closed = true
+	}
+	return pending
 }
 
 // finishAttempts bounds the retries of a worker's final record write.
@@ -381,11 +422,12 @@ func (m *AsyncTaskManager) CancelTask(ctx context.Context, sessionKey, taskID st
 // sessionKey. It is non-blocking: when the worker's buffer is full the
 // instruction is refused with an error rather than dropped silently.
 func (m *AsyncTaskManager) UpdateTask(sessionKey, taskID, instruction string) error {
+	// The send stays under the read lock so it cannot slip in after the
+	// worker closed its inbox (drainOrClose holds the write lock).
 	m.mu.RLock()
+	defer m.mu.RUnlock()
 	task, ok := m.ActiveTasks[taskID]
-	ok = ok && task.sessionKey == sessionKey && task.final == nil
-	m.mu.RUnlock()
-	if !ok {
+	if !ok || task.sessionKey != sessionKey || task.final != nil || task.closed {
 		return fmt.Errorf("agent: task %q is not active or not running locally", taskID)
 	}
 	select {

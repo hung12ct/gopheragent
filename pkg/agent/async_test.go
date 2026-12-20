@@ -593,3 +593,62 @@ func TestAsyncTaskManager_CancelKeepsAFinishedResult(t *testing.T) {
 		t.Fatalf("cancel overwrote a finished result: %+v", tasks[id])
 	}
 }
+
+// finalThenRecordProvider holds its first (final) answer until release is
+// closed, then records the follow-up request.
+type finalThenRecordProvider struct {
+	started, release chan struct{}
+	mu               sync.Mutex
+	calls            int
+	last             []history.Message
+}
+
+func (p *finalThenRecordProvider) GenerateStream(_ context.Context, msgs []history.Message, _ *tools.Registry, ch chan<- StreamEvent) (LLMResult, error) {
+	p.mu.Lock()
+	p.calls++
+	n := p.calls
+	p.mu.Unlock()
+	answer := "first"
+	if n == 1 {
+		close(p.started)
+		<-p.release
+	} else {
+		p.mu.Lock()
+		p.last = append([]history.Message(nil), msgs...)
+		p.mu.Unlock()
+		answer = "second"
+	}
+	ch <- Event(ContentEvent{Text: answer})
+	return LLMResult{Content: answer}, nil
+}
+
+func TestAsyncTaskManager_UpdateDuringFinalAnswerIsRead(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	prov := &finalThenRecordProvider{started: make(chan struct{}), release: make(chan struct{})}
+	mgr := NewAsyncTaskManager(sm, tools.NewRegistry(), prov)
+
+	id, err := mgr.StartTask(context.Background(), "parent", "w", "task")
+	if err != nil {
+		t.Fatalf("StartTask: %v", err)
+	}
+	<-prov.started
+	if err := mgr.UpdateTask("parent", id, "also do X"); err != nil {
+		t.Fatalf("UpdateTask: %v", err)
+	}
+	close(prov.release)
+	waitInactive(t, mgr, id, false)
+
+	tasks, _ := sm.AsyncTasks(context.Background(), "parent")
+	if tasks[id].Result != "second" {
+		t.Fatalf("expected the follow-up answer, got %+v", tasks[id])
+	}
+	prov.mu.Lock()
+	defer prov.mu.Unlock()
+	last := prov.last[len(prov.last)-1]
+	if last.Content != "[Update from Main Agent]: also do X" {
+		t.Fatalf("follow-up did not carry the instruction: %+v", last)
+	}
+	if err := mgr.UpdateTask("parent", id, "late"); err == nil {
+		t.Fatal("expected a finished task to refuse instructions")
+	}
+}
