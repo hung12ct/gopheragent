@@ -132,7 +132,7 @@ func (t *CheckAsyncTaskTool) Execute(ctx context.Context, inputJSON string) (too
 	}
 
 	if task.Status == "running" {
-		return tools.Text(fmt.Sprintf("Task %s is still running. Please check again later.", input.TaskID)), nil
+		return tools.Result{Text: fmt.Sprintf("Task %s is still running. Please check again later.", input.TaskID), Pending: true}, nil
 	}
 	return tools.Text(fmt.Sprintf("Task %s completed with status: %s\nResult: %s", input.TaskID, task.Status, task.Result)), nil
 }
@@ -238,7 +238,7 @@ func (t *UpdateAsyncTaskTool) Execute(ctx context.Context, inputJSON string) (to
 	if err := t.manager.UpdateTask(sessionKey, input.TaskID, input.Instruction); err != nil {
 		return tools.Result{}, err
 	}
-	return tools.Text(fmt.Sprintf("Instruction sent to task %s.", input.TaskID)), nil
+	return tools.Result{Text: fmt.Sprintf("Instruction sent to task %s.", input.TaskID), Pending: true}, nil
 }
 
 // ListAsyncTasksTool enumerates every async task tracked in the current session.

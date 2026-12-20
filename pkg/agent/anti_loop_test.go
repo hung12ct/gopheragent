@@ -1,10 +1,12 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
+	"github.com/hung12ct/gopheragent/pkg/tools"
 )
 
 // turnDetect records one call as its own model decision (one assistant
@@ -399,5 +401,33 @@ func BenchmarkLoopDetector_DetectNoLoop(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		ld.Detect()
+	}
+}
+
+// pollTool answers every call with the same pending result.
+type pollTool struct{}
+
+func (pollTool) Descriptor() tools.ToolDescriptor {
+	return tools.ToolDescriptor{Name: "poll", Description: "polls", Display: tools.DefaultDisplay("poll", "polls")}
+}
+
+func (pollTool) Execute(context.Context, string) (tools.Result, error) {
+	return tools.Result{Text: "still running", Pending: true}, nil
+}
+
+func TestDetectLoops_PendingResultIsNotALoop(t *testing.T) {
+	var turns []LLMResult
+	for i := range loopKillThreshold + 2 {
+		turns = append(turns, LLMResult{ToolCalls: []PendingToolCall{{ID: fmt.Sprintf("c%d", i), Name: "poll", ArgsJSON: `{"id":"x"}`}}})
+	}
+	turns = append(turns, LLMResult{Content: "finished"})
+	loop, _ := setup(&scriptProvider{turns: turns}, pollTool{})
+
+	resp, err := loop.RunIteration(context.Background(), "s1", "wait for it")
+	if err != nil {
+		t.Fatalf("polling a pending job was treated as a loop: %v", err)
+	}
+	if resp != "finished" {
+		t.Fatalf("expected 'finished', got %q", resp)
 	}
 }

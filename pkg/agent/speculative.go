@@ -29,6 +29,7 @@ type speculativeExec struct {
 	structured any
 	err        error
 	degraded   *tools.Degradation
+	pending    bool
 }
 
 // newSpeculativeMap returns an initialized map keyed by tool call ID.
@@ -137,7 +138,7 @@ func (al *AgentLoop) spawnSpeculative(
 		// sub-agent emitter. The wave executor owns user-visible emissions
 		// for this call when it processes the result.
 		res, err := executeTool(specCtx, tool, name, argsJSON)
-		sm.result, sm.structured, sm.err, sm.degraded = res.Text, res.Structured, err, res.Degraded
+		sm.result, sm.structured, sm.err, sm.degraded, sm.pending = res.Text, res.Structured, err, res.Degraded, res.Pending
 	}()
 }
 
