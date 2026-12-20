@@ -435,21 +435,31 @@ func (al *AgentLoop) runToolBody(ctx context.Context, st *iterationState, tool t
 }
 
 // toolCallContext carries what a running tool may use: progress and
-// sub-agent event forwarding (non-blocking: a slow reader misses events, the
-// EventHandlers never do, since a budget counts on them), dynamic context,
-// HITL, pricing and the call's correlation ID.
+// sub-agent event forwarding, dynamic context, HITL, pricing and the call's
+// correlation ID. Forwarded sub-agent events block until the reader takes
+// them (ctx.Done is the way out), so a slow reader never misses a worker's
+// content or its done; tool progress stays non-blocking, as a dropped update
+// is superseded by the next. EventHandlers see every event either way.
 func (al *AgentLoop) toolCallContext(ctx context.Context, st *iterationState, toolName, callID string) context.Context {
-	forward := func(ev StreamEvent) {
-		select {
-		case st.streamChan <- ev:
-		default:
-		}
+	handle := func(ev StreamEvent) {
 		for _, h := range al.EventHandlers {
 			safeCallHandler(h, ctx, st.sessionKey, ev)
 		}
 	}
+	forward := func(ev StreamEvent) {
+		select {
+		case st.streamChan <- ev:
+		case <-ctx.Done():
+		}
+		handle(ev)
+	}
 	toolCtx := tools.WithProgressFunc(ctx, func(msg string) {
-		forward(Event(ToolProgressEvent{Name: toolName, ToolCallID: callID, Message: msg}))
+		ev := Event(ToolProgressEvent{Name: toolName, ToolCallID: callID, Message: msg})
+		select {
+		case st.streamChan <- ev:
+		default:
+		}
+		handle(ev)
 	})
 	toolCtx = WithDynamicContextFunc(toolCtx, bindSessionKey(al.DynamicContext, st.sessionKey))
 	toolCtx = WithConfirmHITL(toolCtx, al.ConfirmHITL)
