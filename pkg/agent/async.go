@@ -383,12 +383,8 @@ func (m *AsyncTaskManager) CancelTask(ctx context.Context, sessionKey, taskID st
 func (m *AsyncTaskManager) UpdateTask(sessionKey, taskID, instruction string) error {
 	m.mu.RLock()
 	task, ok := m.ActiveTasks[taskID]
+	ok = ok && task.sessionKey == sessionKey && task.final == nil
 	m.mu.RUnlock()
-	if ok {
-		m.mu.RLock()
-		ok = task.sessionKey == sessionKey && task.final == nil
-		m.mu.RUnlock()
-	}
 	if !ok {
 		return fmt.Errorf("agent: task %q is not active or not running locally", taskID)
 	}
