@@ -223,6 +223,10 @@ func (t *UpdateAsyncTaskTool) Descriptor() tools.ToolDescriptor {
 }
 
 func (t *UpdateAsyncTaskTool) Execute(ctx context.Context, inputJSON string) (tools.Result, error) {
+	sessionKey, ok := agent.SessionKeyFromContext(ctx)
+	if !ok {
+		return tools.Result{}, fmt.Errorf("tools: sessionKey not found in context")
+	}
 	var input struct {
 		TaskID      string `json:"task_id"`
 		Instruction string `json:"instruction"`
@@ -231,7 +235,7 @@ func (t *UpdateAsyncTaskTool) Execute(ctx context.Context, inputJSON string) (to
 		return tools.Result{}, fmt.Errorf("tools: invalid json: %w", err)
 	}
 
-	if err := t.manager.UpdateTask(input.TaskID, input.Instruction); err != nil {
+	if err := t.manager.UpdateTask(sessionKey, input.TaskID, input.Instruction); err != nil {
 		return tools.Result{}, err
 	}
 	return tools.Text(fmt.Sprintf("Instruction sent to task %s.", input.TaskID)), nil

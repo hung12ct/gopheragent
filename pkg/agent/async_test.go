@@ -150,7 +150,7 @@ func TestAsyncTaskManager_UpdateTaskDeliversInstruction(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	// The worker has already exited — UpdateTask must now report "not active".
-	if err := mgr.UpdateTask(id, "extra directive"); err == nil {
+	if err := mgr.UpdateTask("parent", id, "extra directive"); err == nil {
 		t.Fatal("expected 'not active' error for a completed task")
 	}
 }
@@ -245,5 +245,48 @@ func TestAsyncTaskManager_SyncTasksMarksOrphanedAsInterrupted(t *testing.T) {
 	got := mgr.SyncTasks(context.Background(), "parent")
 	if got["orphan-1"].Status != "interrupted" {
 		t.Fatalf("expected orphan marked as 'interrupted', got %q", got["orphan-1"].Status)
+	}
+}
+
+func TestAsyncTaskManager_OtherSessionCannotCancelOrUpdate(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	mgr := NewAsyncTaskManager(sm, tools.NewRegistry(), &slowProvider{})
+
+	id, err := mgr.StartTask(context.Background(), "owner", "worker", "long task")
+	if err != nil {
+		t.Fatalf("StartTask failed: %v", err)
+	}
+	defer func() { _ = mgr.CancelTask(context.Background(), "owner", id) }()
+
+	if err := mgr.CancelTask(context.Background(), "intruder", id); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected 'not found' for another session's cancel, got %v", err)
+	}
+	if err := mgr.UpdateTask("intruder", id, "steer"); err == nil {
+		t.Fatal("expected error for another session's update")
+	}
+	mgr.mu.RLock()
+	_, alive := mgr.ActiveTasks[id]
+	mgr.mu.RUnlock()
+	if !alive {
+		t.Fatal("task was cancelled by another session")
+	}
+}
+
+func TestAsyncTaskManager_UpdateTaskFullQueueErrors(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	mgr := NewAsyncTaskManager(sm, tools.NewRegistry(), &slowProvider{})
+
+	id, err := mgr.StartTask(context.Background(), "owner", "worker", "long task")
+	if err != nil {
+		t.Fatalf("StartTask failed: %v", err)
+	}
+	defer func() { _ = mgr.CancelTask(context.Background(), "owner", id) }()
+
+	var lastErr error
+	for i := 0; i < 20 && lastErr == nil; i++ {
+		lastErr = mgr.UpdateTask("owner", id, "steer")
+	}
+	if lastErr == nil || !strings.Contains(lastErr.Error(), "full") {
+		t.Fatalf("expected 'full' error once the queue fills, got %v", lastErr)
 	}
 }

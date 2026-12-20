@@ -20,6 +20,10 @@ type ActiveTask struct {
 	// the worker. Buffered — senders never block, but excess instructions are
 	// drained at each iteration boundary.
 	InstructionChan chan string
+
+	// sessionKey is the parent session that owns the task. Cancel and update
+	// requests from any other session are refused as "not found".
+	sessionKey string
 }
 
 // AsyncTaskManager owns the lifecycle of background worker agents. Each task
@@ -111,6 +115,7 @@ func (m *AsyncTaskManager) StartTask(parentCtx context.Context, sessionKey, agen
 	m.ActiveTasks[taskID] = &ActiveTask{
 		CancelFunc:      cancel,
 		InstructionChan: make(chan string, 10),
+		sessionKey:      sessionKey,
 	}
 	m.mu.Unlock()
 
@@ -240,6 +245,7 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, taskID, sessionKey, agen
 func (m *AsyncTaskManager) CancelTask(ctx context.Context, sessionKey, taskID string) error {
 	m.mu.Lock()
 	task, ok := m.ActiveTasks[taskID]
+	ok = ok && task.sessionKey == sessionKey
 	if ok {
 		task.CancelFunc()
 		delete(m.ActiveTasks, taskID)
@@ -266,20 +272,22 @@ func (m *AsyncTaskManager) CancelTask(ctx context.Context, sessionKey, taskID st
 	return nil
 }
 
-// UpdateTask delivers a steering instruction to a running worker. It is
-// non-blocking: if the worker's buffer is full, the instruction is dropped.
-func (m *AsyncTaskManager) UpdateTask(taskID, instruction string) error {
+// UpdateTask delivers a steering instruction to a running worker owned by
+// sessionKey. It is non-blocking: when the worker's buffer is full the
+// instruction is refused with an error rather than dropped silently.
+func (m *AsyncTaskManager) UpdateTask(sessionKey, taskID, instruction string) error {
 	m.mu.RLock()
 	task, ok := m.ActiveTasks[taskID]
 	m.mu.RUnlock()
-	if !ok {
+	if !ok || task.sessionKey != sessionKey {
 		return fmt.Errorf("agent: task %q is not active or not running locally", taskID)
 	}
 	select {
 	case task.InstructionChan <- instruction:
+		return nil
 	default:
+		return fmt.Errorf("agent: task %q instruction queue is full", taskID)
 	}
-	return nil
 }
 
 // SyncTasks reconciles persisted task metadata with the manager's in-memory
