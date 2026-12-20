@@ -3,8 +3,9 @@ package agent
 import "context"
 
 // SubAgentEmitter forwards a StreamEvent from a sub-agent into its parent
-// agent's stream. Sends must be non-blocking: a stalled parent consumer must
-// never be able to deadlock a sub-agent.
+// agent's stream. The emitter the agent loop installs blocks until the
+// parent's reader takes the event, with the tool call's ctx.Done as the way
+// out, so a slow reader slows the sub-agent instead of losing its events.
 type SubAgentEmitter func(ev StreamEvent)
 
 type subAgentEmitterKey struct{}

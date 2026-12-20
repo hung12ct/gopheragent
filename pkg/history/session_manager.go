@@ -210,7 +210,9 @@ func (sm *FileSessionManager) SaveAsyncTasks(ctx context.Context, sessionKey str
 }
 
 // FinishAsyncTask stores task only when sessionKey currently holds a task
-// with the same TaskID, then persists. It never creates a session.
+// with the same TaskID, then persists. It does not create a session in
+// memory; as with every write here, a Delete that lands while the file is
+// being rewritten can still leave the file behind.
 func (sm *FileSessionManager) FinishAsyncTask(ctx context.Context, sessionKey string, task AsyncTask) (bool, error) {
 	if _, err := sm.AsyncTasks(ctx, sessionKey); err != nil {
 		return false, err
