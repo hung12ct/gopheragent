@@ -96,3 +96,16 @@ func TestGenerateStream_FunctionResponseNamedByCall(t *testing.T) {
 		t.Fatalf("FunctionResponse names = %v, want %v", names, want)
 	}
 }
+
+func TestGenerateStream_CallWithoutArgsIsEmptyObject(t *testing.T) {
+	p := streamProvider(t,
+		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"now"}}]},"finishReason":"STOP"}]}`,
+	)
+	res, _, err := runStream(t, p)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(res.ToolCalls) != 1 || res.ToolCalls[0].ArgsJSON != "{}" {
+		t.Fatalf("tool calls = %+v, want one call with {} args", res.ToolCalls)
+	}
+}

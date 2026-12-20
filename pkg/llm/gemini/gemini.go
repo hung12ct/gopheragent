@@ -163,11 +163,10 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 				streamChan <- agent.Event(agent.ContentEvent{Text: part.Text})
 			}
 			if part.FunctionCall != nil {
-				argsBytes, _ := json.Marshal(part.FunctionCall.Args)
 				pendingCalls = append(pendingCalls, agent.PendingToolCall{
 					ID:           pendingCallID(part.FunctionCall, pendingCalls),
 					Name:         part.FunctionCall.Name,
-					ArgsJSON:     string(argsBytes),
+					ArgsJSON:     argsJSON(part.FunctionCall.Args),
 					ProviderMeta: part.ThoughtSignature,
 				})
 			}
@@ -206,6 +205,20 @@ func usageFrom(m *genai.GenerateContentResponseUsageMetadata) agent.TokenUsage {
 		// promptTokenCount already includes the cached part.
 		CacheReadTokens: int(m.CachedContentTokenCount),
 	}
+}
+
+// argsJSON encodes a call's arguments. A call without arguments has a nil
+// map, which encodes as "null"; schema validation rejects that as a
+// non-object, so it is sent on as an empty object.
+func argsJSON(args map[string]any) string {
+	if len(args) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }
 
 // skipThoughtSignature is the placeholder Gemini accepts in place of a real
