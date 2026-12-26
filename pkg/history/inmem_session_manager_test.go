@@ -248,3 +248,17 @@ func TestInMemSessionManager_EvictionDropsEveryMap(t *testing.T) {
 		t.Fatalf("eviction left %d entries behind", n)
 	}
 }
+
+func TestInMemSessionManager_ForkListsAsRecent(t *testing.T) {
+	ctx := context.Background()
+	sm := NewInMemSessionManager("sys")
+	_ = sm.SaveHistory(ctx, "a", []Message{{Role: "user", Content: "hi"}})
+	time.Sleep(time.Millisecond)
+	fork, err := sm.Fork(ctx, "a", 1)
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if got, _ := sm.Query(ctx, "", SessionQueryOpts{}); len(got) != 2 || got[0].Key != fork {
+		t.Fatalf("want the fork first, got %+v", got)
+	}
+}

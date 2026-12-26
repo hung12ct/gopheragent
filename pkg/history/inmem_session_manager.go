@@ -262,6 +262,7 @@ func (m *InMemSessionManager) Fork(_ context.Context, sessionKey string, atIndex
 		m.behaviors[newKey] = behavior
 	}
 
+	m.updatedAt[newKey] = time.Now()
 	m.touch(newKey)
 	return newKey, nil
 }
