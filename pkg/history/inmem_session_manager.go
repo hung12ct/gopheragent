@@ -137,11 +137,7 @@ func (m *InMemSessionManager) History(_ context.Context, sessionKey string) ([]M
 
 	m.touch(sessionKey)
 
-	systemPrompt := m.SystemPrompt
-	if behavior, ok := m.behaviors[sessionKey]; ok && behavior != "" {
-		systemPrompt += "\n\n[USER BEHAVIORAL PROFILE & LONG-TERM MEMORY]: " + behavior
-	}
-	systemPrompt = stampPromptVersion(m.PromptVersion, systemPrompt)
+	systemPrompt := composeSystemPrompt(m.SystemPrompt, m.PromptVersion, m.behaviors[sessionKey])
 
 	if history, ok := m.sessions[sessionKey]; ok {
 		// withSystemPrompt copies first — never write to the shared backing array under RLock

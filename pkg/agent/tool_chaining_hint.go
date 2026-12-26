@@ -36,7 +36,7 @@ func ToolChainingHint() string {
 //   - the loop has DisableToolChainingHint == true, or
 //   - fewer than two tools are registered (no reason to chain), or
 //   - any existing system message already contains toolChainingSentinel
-//     in its own text (a folded compaction summary is not scanned).
+//     in its own text (a folded compaction summary or a behavior profile is not scanned).
 func (al *AgentLoop) withToolChainingHint(msgs []history.Message) []history.Message {
 	if al.DisableToolChainingHint {
 		return msgs
@@ -45,7 +45,7 @@ func (al *AgentLoop) withToolChainingHint(msgs []history.Message) []history.Mess
 		return msgs
 	}
 	for _, m := range msgs {
-		if m.Role == "system" && strings.Contains(withoutFoldedSummary(m.Content), toolChainingSentinel) {
+		if m.Role == "system" && strings.Contains(withoutModelText(m.Content), toolChainingSentinel) {
 			return msgs
 		}
 	}

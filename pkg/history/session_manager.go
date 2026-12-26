@@ -108,11 +108,7 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 	behavior := sm.behaviors[sessionKey]
 	sm.mu.RUnlock()
 
-	systemPrompt := sm.SystemPrompt
-	if behavior != "" {
-		systemPrompt += "\n\n[USER BEHAVIORAL PROFILE & LONG-TERM MEMORY]: " + behavior
-	}
-	systemPrompt = stampPromptVersion(sm.PromptVersion, systemPrompt)
+	systemPrompt := composeSystemPrompt(sm.SystemPrompt, sm.PromptVersion, behavior)
 
 	if ok {
 		result, _ := withSystemPrompt(cachedMsgs, systemPrompt)
@@ -166,12 +162,8 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 			sm.titles[sessionKey] = stored.Title
 		}
 	}
-	behavior = sm.behaviors[sessionKey]
-	systemPrompt = sm.SystemPrompt
-	if behavior != "" {
-		systemPrompt += "\n\n[USER BEHAVIORAL PROFILE & LONG-TERM MEMORY]: " + behavior
-	}
-	result, _ := withSystemPrompt(cached.Messages, stampPromptVersion(sm.PromptVersion, systemPrompt))
+	systemPrompt = composeSystemPrompt(sm.SystemPrompt, sm.PromptVersion, sm.behaviors[sessionKey])
+	result, _ := withSystemPrompt(cached.Messages, systemPrompt)
 	sm.mu.Unlock()
 
 	return result, nil

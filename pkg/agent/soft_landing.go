@@ -19,7 +19,7 @@ func withSoftLandingHint(iteration, maxIters int, msgs []history.Message) []hist
 		return msgs
 	}
 	for _, m := range msgs {
-		if m.Role == "system" && strings.Contains(withoutFoldedSummary(m.Content), softLandingSentinel) {
+		if m.Role == "system" && strings.Contains(withoutModelText(m.Content), softLandingSentinel) {
 			return msgs
 		}
 	}

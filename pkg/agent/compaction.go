@@ -147,14 +147,15 @@ func (c *Compactor) summarize(ctx context.Context, previous string, span []histo
 	return out, res.Usage, nil
 }
 
-// withoutFoldedSummary returns a system message's own text: everything
-// before a compaction summary folded into it. Marker scans read only this,
-// since a summary condenses conversation text that may quote any marker.
-func withoutFoldedSummary(content string) string {
+// withoutModelText returns a system message's own text: everything before a
+// compaction summary folded into it, less the behavior profile. Marker scans
+// read only this, since both condense conversation text that may quote any
+// marker.
+func withoutModelText(content string) string {
 	if i := strings.Index(content, summaryOpen); i >= 0 {
-		return content[:i]
+		content = content[:i]
 	}
-	return content
+	return history.WithoutBehaviorProfile(content)
 }
 
 // stripSummaryClose removes the summary's closing tag until none is left:

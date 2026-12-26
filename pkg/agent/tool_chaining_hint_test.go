@@ -178,3 +178,37 @@ func TestAgentLoop_HintReachesLLM_ButNotPersistedSession(t *testing.T) {
 		}
 	}
 }
+
+// A behavior profile is written by a model from what the user said, so it
+// can quote a marker too; the operator's own text around it still counts.
+func TestMarkerScans_IgnoreBehaviorProfile(t *testing.T) {
+	ctx := context.Background()
+	head := func(prompt, profile string) []history.Message {
+		sm := history.NewInMemSessionManager(prompt)
+		if err := sm.SaveHistory(ctx, "s", []history.Message{{Role: "system"}, {Role: "user", Content: "hi"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := sm.UpdateBehaviorSummary("s", profile); err != nil {
+			t.Fatal(err)
+		}
+		msgs, err := sm.History(ctx, "s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return msgs
+	}
+	quoting := "asks about <output_of:t1.id>"
+	msgs := head("base", quoting)
+	if !strings.Contains(msgs[0].Content, quoting) {
+		t.Fatalf("profile missing from the prompt: %q", msgs[0].Content)
+	}
+	if got := newLoopWithTools(2).withToolChainingHint(msgs); got[0].Content == msgs[0].Content {
+		t.Fatal("a profile quoting the marker switched the hint off")
+	}
+	// Text appended after the profile is the host's.
+	msgs = head("base", "likes Go")
+	msgs[0].Content += "\n\nUse <output_of:id> to chain."
+	if got := newLoopWithTools(2).withToolChainingHint(msgs); got[0].Content != msgs[0].Content {
+		t.Fatal("hint injected although the host documents the syntax")
+	}
+}

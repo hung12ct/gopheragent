@@ -163,11 +163,7 @@ func (sm *MySQLSessionManager) History(ctx context.Context, sessionKey string) (
 	behavior := sm.behaviors[sessionKey]
 	sm.mu.RUnlock()
 
-	systemPrompt := sm.SystemPrompt
-	if behavior != "" {
-		systemPrompt += "\n\n[USER BEHAVIORAL PROFILE & LONG-TERM MEMORY]: " + behavior
-	}
-	systemPrompt = stampPromptVersion(sm.PromptVersion, systemPrompt)
+	systemPrompt := composeSystemPrompt(sm.SystemPrompt, sm.PromptVersion, behavior)
 
 	if ok {
 		result, prepended := withSystemPrompt(session.Messages, systemPrompt)
