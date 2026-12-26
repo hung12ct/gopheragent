@@ -61,8 +61,8 @@ func (s *SummaryProvider) SummarizeBehaviors(ctx context.Context, newMsgs []hist
 			role = "AI"
 		}
 		content := m.Content
-		if len(content) > 300 {
-			content = content[:300] + "..."
+		if head, cut := firstRunes(content, summaryMessageRunes); cut {
+			content = head + "..."
 		}
 		fmt.Fprintf(&sb, "[%s]: %s\n", strings.ToUpper(role), content)
 	}
@@ -123,5 +123,26 @@ Be specific and actionable — this is injected into the AI system prompt.`
 		}
 	}
 
-	return strings.TrimSpace(result.String()), nil
+	// Nothing streamed (a filter, a refusal) is not an empty profile.
+	if updated := strings.TrimSpace(result.String()); updated != "" {
+		return updated, nil
+	}
+	return previousSummary, nil
+}
+
+// summaryMessageRunes caps each message of the summary transcript.
+const summaryMessageRunes = 300
+
+// firstRunes returns the first n runes of s, and whether that cut anything.
+func firstRunes(s string, n int) (string, bool) {
+	if len(s) <= n {
+		return s, false // n bytes never hold more than n runes
+	}
+	for i := range s {
+		if n == 0 {
+			return s[:i], true
+		}
+		n--
+	}
+	return s, false
 }

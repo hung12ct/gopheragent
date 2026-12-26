@@ -1,8 +1,14 @@
 package openai
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -55,5 +61,45 @@ func TestSummaryProvider_SystemOnlyHistory(t *testing.T) {
 	}
 	if result != "" {
 		t.Errorf("expected empty for system-only history, got %q", result)
+	}
+}
+
+// summaryServer answers every chat completion with a stream holding content,
+// and keeps the last request body.
+func summaryServer(t *testing.T, content string) (*SummaryProvider, *[]byte) {
+	t.Helper()
+	var body []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", content)
+	}))
+	t.Cleanup(srv.Close)
+	sp, err := NewSummaryProvider("k", "m", WithBaseURL(srv.URL+"/v1"))
+	if err != nil {
+		t.Fatalf("NewSummaryProvider: %v", err)
+	}
+	return sp, &body
+}
+
+func TestSummaryProvider_EmptyReplyKeepsProfile(t *testing.T) {
+	sp, _ := summaryServer(t, " ")
+	got, err := sp.SummarizeBehaviors(context.Background(), []history.Message{{Role: "user", Content: "hi"}}, "likes Go")
+	if err != nil || got != "likes Go" {
+		t.Fatalf("got %q, %v; want the previous profile", got, err)
+	}
+}
+
+func TestSummaryProvider_CutsTranscriptByRune(t *testing.T) {
+	sp, body := summaryServer(t, "ok")
+	msgs := []history.Message{{Role: "user", Content: "a" + strings.Repeat("ế", 400)}}
+	if _, err := sp.SummarizeBehaviors(context.Background(), msgs, ""); err != nil {
+		t.Fatalf("SummarizeBehaviors: %v", err)
+	}
+	if bytes.Contains(*body, []byte("\uFFFD")) || bytes.Contains(*body, []byte(`\ufffd`)) {
+		t.Fatal("transcript was cut inside a character")
+	}
+	if !bytes.Contains(*body, []byte("a"+strings.Repeat("ế", 299)+"...")) {
+		t.Fatal("transcript does not hold the first 300 characters")
 	}
 }
