@@ -5,11 +5,11 @@
 package openai
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -253,14 +253,16 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 }
 
 // toolCallAccum gathers one streamed tool call; OpenAI splits a call's
-// fields across chunks keyed by index.
+// fields across chunks.
 type toolCallAccum struct {
-	id   string
-	name string
-	args string
+	index int
+	id    string
+	name  string
+	args  strings.Builder
 }
 
-// pendingToolCalls returns the accumulated calls in stream index order.
+// pendingToolCalls returns the accumulated calls in stream index order, calls
+// sharing an index in order of arrival.
 // Arguments that are empty or whitespace-only (some compatible servers send
 // "" for a call without parameters) become "{}", so history stores a value
 // every provider can decode.
@@ -269,15 +271,14 @@ type toolCallAccum struct {
 // empty or repeated id within one turn. Results are paired with calls by id,
 // so such a call gets a fresh one here; otherwise two calls would share one
 // result and the unanswered twin would fail the next request.
-func pendingToolCalls(acc map[int]*toolCallAccum) []agent.PendingToolCall {
+func pendingToolCalls(acc []*toolCallAccum) []agent.PendingToolCall {
 	if len(acc) == 0 {
 		return nil
 	}
-	indices := slices.Sorted(maps.Keys(acc))
-	calls := make([]agent.PendingToolCall, 0, len(indices))
-	for _, idx := range indices {
-		tc := acc[idx]
-		args := tc.args
+	slices.SortStableFunc(acc, func(a, b *toolCallAccum) int { return cmp.Compare(a.index, b.index) })
+	calls := make([]agent.PendingToolCall, 0, len(acc))
+	for _, tc := range acc {
+		args := tc.args.String()
 		if strings.TrimSpace(args) == "" {
 			args = "{}"
 		}

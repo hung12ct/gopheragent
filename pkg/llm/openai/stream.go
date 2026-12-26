@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
@@ -34,7 +35,7 @@ type streamDelta struct {
 type streamAcc struct {
 	out     chan<- agent.StreamEvent
 	content strings.Builder
-	calls   map[int]*toolCallAccum // by stream index
+	calls   []*toolCallAccum // in order of arrival
 	usage   agent.TokenUsage
 	finish  openai.FinishReason
 }
@@ -95,19 +96,25 @@ func (a *streamAcc) add(chunk *streamChunk) {
 	}
 }
 
-// addToolCall merges one fragment into the call at its index.
+// addToolCall merges one fragment into the latest call at its index, or opens
+// a new call. Some compatible servers number every parallel call 0 or send no
+// index, so a fragment naming a function under a new ID also opens one. The
+// ID alone does not: some servers make up a new one for every fragment.
 func (a *streamAcc) addToolCall(tc *openai.ToolCall) {
 	idx := 0
 	if tc.Index != nil {
 		idx = *tc.Index
 	}
-	call := a.calls[idx]
-	if call == nil {
-		if a.calls == nil {
-			a.calls = make(map[int]*toolCallAccum)
+	var call *toolCallAccum
+	for _, c := range slices.Backward(a.calls) {
+		if c.index == idx {
+			call = c
+			break
 		}
-		call = &toolCallAccum{}
-		a.calls[idx] = call
+	}
+	if call == nil || (tc.ID != "" && tc.Function.Name != "" && call.id != "" && call.id != tc.ID) {
+		call = &toolCallAccum{index: idx}
+		a.calls = append(a.calls, call)
 	}
 	if tc.ID != "" {
 		call.id = tc.ID
@@ -115,7 +122,7 @@ func (a *streamAcc) addToolCall(tc *openai.ToolCall) {
 	if tc.Function.Name != "" {
 		call.name = tc.Function.Name
 	}
-	call.args += tc.Function.Arguments
+	call.args.WriteString(tc.Function.Arguments)
 }
 
 // chunkErr returns the error object of a chunk as the SDK's error type, nil
