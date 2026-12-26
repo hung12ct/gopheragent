@@ -8,16 +8,14 @@ import (
 	"time"
 )
 
-const backgroundSumTriggerThreshold = 20
-const backgroundSumNewMsgThreshold = 10 // min new messages since last summarization before re-triggering
-
 // InMemSessionManager is a thread-safe in-memory session store with optional TTL eviction.
 type InMemSessionManager struct {
 	mu              sync.RWMutex
 	sessions        map[string][]Message
 	asyncTasks      map[string]map[string]AsyncTask
 	behaviors       map[string]string
-	lastSumLen      map[string]int
+	lastSumLen      map[string]int // messages already summarized
+	summaries       summaryRuns
 	updatedAt       map[string]time.Time // last SetHistory wall-clock; used by Query
 	deletedAt       map[string]time.Time // soft-delete tombstone; zero = not deleted
 	titles          map[string]string    // optional per-session sidebar label
@@ -50,6 +48,7 @@ func NewInMemSessionManager(systemPrompt ...string) *InMemSessionManager {
 		asyncTasks:   make(map[string]map[string]AsyncTask),
 		behaviors:    make(map[string]string),
 		lastSumLen:   make(map[string]int),
+		summaries:    make(summaryRuns),
 		updatedAt:    make(map[string]time.Time),
 		deletedAt:    make(map[string]time.Time),
 		titles:       make(map[string]string),
@@ -144,12 +143,33 @@ func (m *InMemSessionManager) History(_ context.Context, sessionKey string) ([]M
 	return []Message{{Role: "system", Content: systemPrompt}}, nil
 }
 
-// UpdateBehaviorSummary is the callback used by BackgroundBehaviorSummarizer to inject long-term memory
+// UpdateBehaviorSummary replaces the session's behavior profile, which
+// History joins to the system prompt. No-op for a session with no history.
 func (m *InMemSessionManager) UpdateBehaviorSummary(sessionKey string, newSummary string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.behaviors[sessionKey] = newSummary
+	if _, ok := m.sessions[sessionKey]; ok {
+		m.behaviors[sessionKey] = newSummary
+	}
 	return nil
+}
+
+// summarize runs one background summary and stores its profile, unless the
+// session was deleted or its profile replaced meanwhile. The messages count
+// as read either way: a failing model is asked again after the next batch,
+// not on every save.
+func (m *InMemSessionManager) summarize(sessionKey string, run *summaryRun) {
+	updated, err := summarize(m.SummaryProvider, run.msgs, run.previous)
+	logSummary(sessionKey, err)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.summaries.end(sessionKey, run) {
+		return
+	}
+	m.lastSumLen[sessionKey] = countAfterSave(run.upTo, len(m.sessions[sessionKey]))
+	if err == nil && m.behaviors[sessionKey] == run.previous {
+		m.behaviors[sessionKey] = updated
+	}
 }
 
 // SaveHistory atomically replaces the persisted log with msgs. InMem owns
@@ -165,24 +185,16 @@ func (m *InMemSessionManager) SaveHistory(_ context.Context, sessionKey string, 
 	m.sessions[sessionKey] = cp
 	m.updatedAt[sessionKey] = time.Now()
 	m.touch(sessionKey)
-	msgLen := len(cp)
-	lastLen := m.lastSumLen[sessionKey]
-	shouldSummarize := m.SummaryProvider != nil &&
-		msgLen >= backgroundSumTriggerThreshold &&
-		msgLen >= lastLen+backgroundSumNewMsgThreshold
-	var newMessages []Message
-	var prevSummary string
-	if shouldSummarize {
-		m.lastSumLen[sessionKey] = msgLen
-		start := max(lastLen, 0)
-		newMessages = make([]Message, msgLen-start)
-		copy(newMessages, cp[start:])
-		prevSummary = m.behaviors[sessionKey]
+	var run *summaryRun
+	if m.SummaryProvider != nil {
+		counted := countAfterSave(m.lastSumLen[sessionKey], len(cp))
+		m.lastSumLen[sessionKey] = counted
+		run = m.summaries.begin(sessionKey, cp, counted, m.behaviors[sessionKey])
 	}
 	m.mu.Unlock()
 
-	if shouldSummarize {
-		BackgroundBehaviorSummarizer(sessionKey, newMessages, prevSummary, m.SummaryProvider, m.UpdateBehaviorSummary)
+	if run != nil {
+		go m.summarize(sessionKey, run)
 	}
 	return nil
 }
@@ -258,6 +270,7 @@ func (m *InMemSessionManager) Fork(_ context.Context, sessionKey string, atIndex
 
 	if behavior, ok := m.behaviors[sessionKey]; ok && behavior != "" {
 		m.behaviors[newKey] = behavior
+		m.lastSumLen[newKey] = countAfterSave(m.lastSumLen[sessionKey], len(msgs))
 	}
 
 	m.updatedAt[newKey] = time.Now()
@@ -280,6 +293,7 @@ func (m *InMemSessionManager) purgeKeyLocked(sessionKey string) {
 	delete(m.asyncTasks, sessionKey)
 	delete(m.behaviors, sessionKey)
 	delete(m.lastSumLen, sessionKey)
+	delete(m.summaries, sessionKey)
 	delete(m.updatedAt, sessionKey)
 	delete(m.deletedAt, sessionKey)
 	delete(m.titles, sessionKey)

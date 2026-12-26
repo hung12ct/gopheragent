@@ -23,7 +23,8 @@ import (
 type FileSessionManager struct {
 	sessions        map[string]*Session
 	behaviors       map[string]string
-	lastSumLen      map[string]int
+	lastSumLen      map[string]int // messages already summarized
+	summaries       summaryRuns
 	updatedAt       map[string]time.Time
 	deletedAt       map[string]time.Time
 	titles          map[string]string
@@ -64,11 +65,13 @@ func (sm *FileSessionManager) WithPromptVersion(version string) *FileSessionMana
 // UpdatedAt / DeletedAt / Title sit alongside the Session blob so they
 // survive process restarts without needing a Session struct change.
 type fileSessionWrapper struct {
-	Session   Session    `json:"session"`
-	Behavior  string     `json:"behavior,omitempty"`
-	UpdatedAt time.Time  `json:"updated_at,omitempty"`
-	DeletedAt *time.Time `json:"deleted_at,omitempty"`
-	Title     string     `json:"title,omitempty"`
+	Session  Session `json:"session"`
+	Behavior string  `json:"behavior,omitempty"`
+	// Summarized counts the messages Behavior already covers.
+	Summarized int        `json:"summarized_messages,omitempty"`
+	UpdatedAt  time.Time  `json:"updated_at,omitempty"`
+	DeletedAt  *time.Time `json:"deleted_at,omitempty"`
+	Title      string     `json:"title,omitempty"`
 }
 
 // NewFileSessionManager creates a file-backed session manager.
@@ -88,6 +91,7 @@ func NewFileSessionManager(storagePath string, systemPrompt ...string) (*FileSes
 		sessions:     make(map[string]*Session),
 		behaviors:    make(map[string]string),
 		lastSumLen:   make(map[string]int),
+		summaries:    make(summaryRuns),
 		updatedAt:    make(map[string]time.Time),
 		deletedAt:    make(map[string]time.Time),
 		titles:       make(map[string]string),
@@ -148,6 +152,9 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 		if stored.Behavior != "" {
 			sm.behaviors[sessionKey] = stored.Behavior
 		}
+		if stored.Summarized > 0 {
+			sm.lastSumLen[sessionKey] = stored.Summarized
+		}
 		if !stored.UpdatedAt.IsZero() {
 			sm.updatedAt[sessionKey] = stored.UpdatedAt
 		}
@@ -182,8 +189,42 @@ func (sm *FileSessionManager) SaveHistory(ctx context.Context, sessionKey string
 	copy(messages, msgs)
 	session.Messages = messages
 	sm.updatedAt[sessionKey] = time.Now()
+	var run *summaryRun
+	if sm.SummaryProvider != nil {
+		counted := countAfterSave(sm.lastSumLen[sessionKey], len(messages))
+		sm.lastSumLen[sessionKey] = counted
+		run = sm.summaries.begin(sessionKey, messages, counted, sm.behaviors[sessionKey])
+	}
 	sm.mu.Unlock()
+	if run != nil {
+		go sm.summarize(sessionKey, run)
+	}
 	return sm.persist(ctx, sessionKey)
+}
+
+// summarize runs one background summary and writes its profile, unless the
+// session was deleted or its profile replaced meanwhile. The messages count
+// as read either way: a failing model is asked again after the next batch,
+// not on every save.
+func (sm *FileSessionManager) summarize(sessionKey string, run *summaryRun) {
+	updated, err := summarize(sm.SummaryProvider, run.msgs, run.previous)
+	sm.mu.Lock()
+	if !sm.summaries.end(sessionKey, run) {
+		sm.mu.Unlock()
+		return
+	}
+	if session, ok := sm.sessions[sessionKey]; ok {
+		sm.lastSumLen[sessionKey] = countAfterSave(run.upTo, len(session.Messages))
+	}
+	if err == nil && sm.behaviors[sessionKey] == run.previous {
+		sm.behaviors[sessionKey] = updated
+	}
+	sm.mu.Unlock()
+	// A Delete landing here leaves persist nothing to write.
+	if werr := sm.persist(context.Background(), sessionKey); err == nil {
+		err = werr
+	}
+	logSummary(sessionKey, err)
 }
 
 // loadIfMissing reads sessionKey's file into the cache when it is not
@@ -332,12 +373,23 @@ func (sm *FileSessionManager) FinishAsyncTask(ctx context.Context, sessionKey st
 	return true, sm.persist(ctx, sessionKey)
 }
 
-// UpdateBehaviorSummary is the callback used by BackgroundBehaviorSummarizer.
+// UpdateBehaviorSummary replaces the session's behavior profile and writes
+// it to disk. No-op for a session that does not exist.
 func (sm *FileSessionManager) UpdateBehaviorSummary(sessionKey string, newSummary string) error {
+	ctx := context.Background()
+	if err := sm.loadIfMissing(ctx, sessionKey); err != nil {
+		return err
+	}
 	sm.mu.Lock()
-	sm.behaviors[sessionKey] = newSummary
+	_, ok := sm.sessions[sessionKey]
+	if ok {
+		sm.behaviors[sessionKey] = newSummary
+	}
 	sm.mu.Unlock()
-	return nil
+	if !ok {
+		return nil
+	}
+	return sm.persist(ctx, sessionKey)
 }
 
 // Fork creates a new session whose message history is a copy of the first
@@ -371,6 +423,7 @@ func (sm *FileSessionManager) Fork(ctx context.Context, sessionKey string, atInd
 
 	if behavior, ok := sm.behaviors[sessionKey]; ok && behavior != "" {
 		sm.behaviors[newKey] = behavior
+		sm.lastSumLen[newKey] = countAfterSave(sm.lastSumLen[sessionKey], len(msgs))
 	}
 	sm.mu.Unlock()
 
@@ -413,6 +466,7 @@ func (sm *FileSessionManager) purgeKeyLocked(sessionKey string) {
 	delete(sm.sessions, sessionKey)
 	delete(sm.behaviors, sessionKey)
 	delete(sm.lastSumLen, sessionKey)
+	delete(sm.summaries, sessionKey)
 	delete(sm.updatedAt, sessionKey)
 	delete(sm.deletedAt, sessionKey)
 	delete(sm.titles, sessionKey)
@@ -600,10 +654,8 @@ func (sm *FileSessionManager) PurgeDeletedBefore(ctx context.Context, before tim
 	return purged, nil
 }
 
-// persist writes the in-memory wrapper to disk and triggers background
-// summarization if conditions are met. Internal helper invoked by
-// SaveHistory, SaveAsyncTasks, SoftDelete, Restore, and Fork — the
-// SessionManager interface no longer exposes a standalone Save.
+// persist writes the in-memory wrapper to disk. Internal helper invoked by
+// every write — the SessionManager interface has no standalone Save.
 //
 // The key's file lock is held from the snapshot to the rename: a Delete
 // either lands first (the cache entry is gone and nothing is written) or
@@ -618,32 +670,10 @@ func (sm *FileSessionManager) persist(_ context.Context, sessionKey string) erro
 		sm.mu.Unlock()
 		return nil
 	}
-	msgLen := len(session.Messages)
-	lastLen := sm.lastSumLen[sessionKey]
-	shouldSummarize := sm.SummaryProvider != nil &&
-		msgLen >= backgroundSumTriggerThreshold &&
-		msgLen >= lastLen+backgroundSumNewMsgThreshold
-
-	var newMessages []Message
-	var prevSummary string
-	if shouldSummarize {
-		sm.lastSumLen[sessionKey] = msgLen
-		start := lastLen
-		if start < 0 {
-			start = 0
-		}
-		newMessages = make([]Message, msgLen-start)
-		copy(newMessages, session.Messages[start:])
-		prevSummary = sm.behaviors[sessionKey]
-	}
-	snapshot := Session{Key: session.Key, Messages: make([]Message, msgLen), AsyncTasks: maps.Clone(session.AsyncTasks)}
-	copy(snapshot.Messages, session.Messages)
+	snapshot := Session{Key: session.Key, Messages: session.Messages, AsyncTasks: maps.Clone(session.AsyncTasks)}
 	behavior := sm.behaviors[sessionKey]
+	summarized := sm.lastSumLen[sessionKey]
 	sm.mu.Unlock()
-
-	if shouldSummarize {
-		BackgroundBehaviorSummarizer(sessionKey, newMessages, prevSummary, sm.SummaryProvider, sm.UpdateBehaviorSummary)
-	}
 
 	if sm.storage == "" {
 		return nil
@@ -661,7 +691,7 @@ func (sm *FileSessionManager) persist(_ context.Context, sessionKey string) erro
 	if updatedAt.IsZero() {
 		updatedAt = time.Now()
 	}
-	stored := fileSessionWrapper{Session: snapshot, Behavior: behavior, UpdatedAt: updatedAt, Title: title}
+	stored := fileSessionWrapper{Session: snapshot, Behavior: behavior, Summarized: summarized, UpdatedAt: updatedAt, Title: title}
 	if !deletedAt.IsZero() {
 		dt := deletedAt
 		stored.DeletedAt = &dt
