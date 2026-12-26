@@ -92,7 +92,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 	scheduled, droppedCalls := al.applyToolCallBudget(ctx, st, result.ToolCalls)
 
 	if len(result.ToolCalls) == 0 {
-		iterErr = al.handleFinalAnswer(ctx, st, *msgs, finalContent)
+		iterErr = al.handleFinalAnswer(ctx, st, *msgs, finalContent, result.ProviderMeta)
 		return 0, true
 	}
 

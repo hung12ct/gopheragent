@@ -118,12 +118,13 @@ func (r *streamReader) result() agent.LLMResult {
 			}
 		}
 	}
-	return agent.LLMResult{
-		Content:      text.String(),
-		ToolCalls:    calls,
-		Usage:        tokenUsage(r.msg.Usage),
-		ProviderMeta: encodeThinking(r.msg.Content, r.complete),
+	res := agent.LLMResult{Content: text.String(), ToolCalls: calls, Usage: tokenUsage(r.msg.Usage)}
+	if len(calls) > 0 {
+		// Only a tool loop needs its thinking back. On a final answer it
+		// would be stored and sent again with every later request.
+		res.ProviderMeta = encodeThinking(r.msg.Content, r.complete)
 	}
+	return res
 }
 
 // droppedToolUse reports whether result left out a cut tool_use.

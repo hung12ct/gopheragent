@@ -188,7 +188,7 @@ type TokenUsage struct {
 // ToolCalls must be populated when the model wants to invoke tools.
 // Usage carries token accounting when the provider reports it.
 // ProviderMeta is opaque turn-level state the provider needs back when the
-// turn is replayed; the loop stores it on the assistant tool-call message
+// turn is replayed; the loop stores it on the assistant message
 // (history.Message.ProviderMeta) and never reads it.
 type LLMResult struct {
 	Content      string

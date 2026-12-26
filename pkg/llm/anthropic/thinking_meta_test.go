@@ -52,3 +52,23 @@ func TestThinkingBlocks_ForeignOrThinkingOnlyMeta(t *testing.T) {
 		{Role: "assistant", ProviderMeta: meta},
 	}, `[{"role":"user","content":[{"type":"text","text":"q"}]}]`)
 }
+
+func TestThinkingBlocks_NotKeptForFinalAnswer(t *testing.T) {
+	res, _, err := runStream(t, streamProvider(t,
+		sse("message_start", streamStart),
+		sse("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`),
+		sse("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`),
+		sse("content_block_stop", `{"type":"content_block_stop","index":0}`),
+		sse("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`),
+		sse("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}}`),
+		sse("content_block_stop", `{"type":"content_block_stop","index":1}`),
+		sse("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}`),
+		sse("message_stop", `{"type":"message_stop"}`),
+	))
+	if err != nil {
+		t.Fatalf("GenerateStream: %v", err)
+	}
+	if res.Content != "hi" || res.ProviderMeta != nil {
+		t.Fatalf("content %q, meta %q; want hi and no meta", res.Content, res.ProviderMeta)
+	}
+}
