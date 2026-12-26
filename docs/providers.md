@@ -12,6 +12,9 @@ not statically link the other vendors' SDKs:
 | OpenAI-compatible | `pkg/llm/openai` | `openai.NewCompat(key, model, baseURL)` | OpenRouter, Ollama, Groq, vLLM, Together, ... |
 
 All providers auto-discover API keys from environment variables when key is `""`.
+The exception is a compatible endpoint: `OPENAI_API_KEY` is read only for
+OpenAI's own API, so it never reaches another vendor. Pass that endpoint's key
+explicitly, or `""` for a local server that needs none.
 
 OpenRouter uses the existing OpenAI-compatible provider; it does not need a
 separate adapter:

@@ -20,7 +20,7 @@ type Embedder struct {
 }
 
 // NewEmbedder constructs an embedder. apiKey falls back to
-// OPENAI_API_KEY. model defaults to text-embedding-3-small.
+// OPENAI_API_KEY, unless WithBaseURL names another endpoint. model defaults to text-embedding-3-small.
 // Pass WithBaseURL to embed against an OpenAI-compatible endpoint
 // (Ollama, vLLM, Together, a gateway) instead of api.openai.com.
 func NewEmbedder(apiKey string, model string, opts ...ClientOption) (*Embedder, error) {

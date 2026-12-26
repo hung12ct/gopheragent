@@ -40,7 +40,7 @@ type Transcriber struct {
 var _ audio.Transcriber = (*Transcriber)(nil)
 
 // NewTranscriber constructs a transcriber. apiKey falls back to
-// OPENAI_API_KEY. model defaults to whisper-1.
+// OPENAI_API_KEY, unless WithBaseURL names another endpoint. model defaults to whisper-1.
 func NewTranscriber(apiKey string, model string, opts ...ClientOption) (*Transcriber, error) {
 	client, err := newClientFor(apiKey, "NewTranscriber", opts)
 	if err != nil {

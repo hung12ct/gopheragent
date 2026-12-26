@@ -14,7 +14,6 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -98,24 +97,14 @@ func (p *Provider) Capabilities() agent.LLMCapabilities {
 	}
 }
 
-// resolveAPIKey falls back to OPENAI_API_KEY when apiKey is empty.
-func resolveAPIKey(apiKey string) string {
-	if apiKey == "" {
-		return os.Getenv("OPENAI_API_KEY")
-	}
-	return apiKey
-}
-
 // New creates a wrapper over OpenAI's API.
 // Auto-discovers OPENAI_API_KEY from environment if apiKey is empty.
 //
 // Pass WithBaseURL to target an OpenAI-compatible endpoint instead;
 // NewCompat is the same thing with baseURL required rather than optional.
+// The environment variable is not read for such an endpoint: the key is
+// OpenAI's, and an empty apiKey sends no Authorization header.
 func New(apiKey string, model string, opts ...Option) (*Provider, error) {
-	apiKey = resolveAPIKey(apiKey)
-	if apiKey == "" {
-		return nil, errors.New("openai: New: OPENAI_API_KEY is not set in environment")
-	}
 	if model == "" {
 		model = openai.GPT4o
 	}
