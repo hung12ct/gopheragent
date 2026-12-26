@@ -289,3 +289,39 @@ func TestFile_TruncatesAtCharacterBoundary(t *testing.T) {
 		t.Fatalf("binary content cut to %d bytes, want 4", len(content))
 	}
 }
+
+func TestFromDir_FileSwappedForLinkIsRefused(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	ref := filepath.Join(root, "alpha", "ref.md")
+	if err := os.Mkdir(filepath.Dir(ref), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for p, s := range map[string]string{
+		filepath.Join(root, "alpha", "SKILL.md"): skillDoc("alpha", "A."),
+		ref:                                      "reference",
+	} {
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set, err := FromDir(context.Background(), root, TrustedSource())
+	if err != nil {
+		t.Fatalf("FromDir: %v", err)
+	}
+	if content, _, err := set.File(context.Background(), "alpha", "ref.md"); err != nil || content != "reference" {
+		t.Fatalf("before the swap: %q, %v", content, err)
+	}
+	if err := os.Remove(ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, ref); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if content, _, err := set.File(context.Background(), "alpha", "ref.md"); err == nil {
+		t.Fatalf("followed a link out of the root: %q", content)
+	}
+}

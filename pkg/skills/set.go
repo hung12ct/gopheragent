@@ -157,8 +157,10 @@ func (s *Set) Body(name string) (string, error) {
 //
 // rel is checked by exact lookup against the allowlist captured at load
 // time, not by path arithmetic. A path that was not present when the Set
-// was built is rejected before any syscall, which closes traversal,
-// symlink-swap, and case-folding in one rule instead of three defenses.
+// was built is rejected before any syscall, which closes traversal and
+// case-folding in one rule. A listed file later replaced by a symbolic link
+// is up to the fs.FS: FromDir refuses one that leads out of the root,
+// os.DirFS follows it.
 //
 // Content over the resource limit is truncated, at a character boundary,
 // rather than refused, so an oversized reference is still partly useful;

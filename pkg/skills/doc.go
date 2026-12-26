@@ -23,9 +23,9 @@
 // This package loads from an io/fs.FS rather than a directory path, which is
 // what makes it usable from a library rather than only from a CLI:
 //
-//	skills.FromFS(ctx, os.DirFS("./skills"), skills.TrustedSource())  // disk
-//	skills.FromFS(ctx, embeddedFS, skills.TrustedSource())            // //go:embed
-//	skills.FromFS(ctx, tenantFS)                                      // database, S3, …
+//	skills.FromFS(ctx, embeddedFS, skills.TrustedSource())  // //go:embed
+//	skills.FromFS(ctx, tenantFS)                            // database, S3, …
+//	skills.FromDir(ctx, "./skills", skills.TrustedSource()) // disk
 //
 // An embed.FS needs no filesystem at all, so skills ship inside the binary
 // and work in a distroless container. A custom FS covers per-tenant content.
@@ -36,8 +36,8 @@
 // merging skills by directory precedence. Those belong to CLI products that
 // own the user's filesystem. In a server, $HOME belongs to a service account
 // and the working directory means nothing. Adopters who want that behavior
-// can build the source list themselves and pass each directory through
-// os.DirFS.
+// can build the source list themselves and pass each directory to
+// FromDir.
 //
 // # Trust
 //
@@ -81,7 +81,7 @@
 //
 // With the YAML builder, a skills: block does everything. By hand:
 //
-//	set, err := skills.FromFS(ctx, os.DirFS("./skills"), skills.TrustedSource())
+//	set, err := skills.FromDir(ctx, "./skills", skills.TrustedSource())
 //	if err != nil {
 //	    return err
 //	}

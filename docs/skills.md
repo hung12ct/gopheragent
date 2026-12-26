@@ -80,11 +80,11 @@ loop, sm, cfg, err := builder.BuildFromYAMLContext(ctx, "agent.yaml", catalog, p
 
 ## From Go
 
-`pkg/skills` loads from any `io/fs.FS`, not from a directory path. That is what
-makes it work outside a CLI:
+`pkg/skills` loads from any `io/fs.FS`, not only from a directory path. That is
+what makes it work outside a CLI:
 
 ```go
-set, err := skills.FromFS(ctx, os.DirFS("./skills"), skills.TrustedSource())  // disk
+set, err := skills.FromDir(ctx, "./skills", skills.TrustedSource())             // disk
 
 //go:embed skills
 var skillFS embed.FS
@@ -98,10 +98,14 @@ work in a distroless image. A custom `fs.FS` covers per-tenant content. And
 because `fs.ValidPath` rejects `..` and absolute paths at the stdlib boundary,
 path traversal is structurally impossible rather than defended against.
 
+`FromDir` confines every read to the directory, so a file swapped for a symbolic
+link that leads outside is refused. `FromFS` with `os.DirFS` would follow it.
+A directory that does not exist is an error, not an empty set.
+
 Wiring by hand:
 
 ```go
-set, err := skills.FromFS(ctx, os.DirFS("./skills"), skills.TrustedSource())
+set, err := skills.FromDir(ctx, "./skills", skills.TrustedSource())
 if err != nil {
     return err
 }
