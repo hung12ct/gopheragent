@@ -150,8 +150,9 @@ sources:
 Untrusted skills still load. What changes is the path the model takes to reach
 them: they appear under a separate `read_skill_untrusted` tool carrying
 `RequiresConfirmation`, so your HITL gate fires and a human sees the
-instructions first. The two tools have disjoint name enums, and trust is
-re-checked on execute, so the model cannot route around the gate.
+instructions first. Their bundled files go through `read_skill_file_untrusted`,
+gated the same way. Trusted and untrusted tools have disjoint name enums, and
+trust is re-checked on execute, so the model cannot route around the gate.
 
 Two things GopherAgent will not do, both permanent:
 

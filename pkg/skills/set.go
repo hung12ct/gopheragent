@@ -97,8 +97,6 @@ func (s *Set) Get(name string) (Skill, bool) {
 }
 
 // HasFiles reports whether any admitted skill exposes resource files.
-// Registration uses this to skip the resource-reading tool entirely when it
-// would have nothing to serve.
 func (s *Set) HasFiles() bool {
 	if s == nil {
 		return false
