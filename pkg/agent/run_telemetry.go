@@ -148,6 +148,7 @@ func (al *AgentLoop) endRun(ctx context.Context, span trace.Span, rt *runTelemet
 	case outcome == semconv.RunOutcomeDone:
 		span.SetStatus(codes.Ok, "")
 	case err != nil && outcome != semconv.RunOutcomeCancelled && outcome != semconv.RunOutcomeApprovalPending:
+		span.SetAttributes(semconv.ErrorType.String(ErrorType(err)))
 		span.RecordError(err)
 		span.SetStatus(codes.Error, outcome)
 	}

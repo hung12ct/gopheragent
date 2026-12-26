@@ -67,6 +67,9 @@ const (
 	GenAIToolCallResult = attribute.Key("gen_ai.tool.call.result")
 )
 
+// ErrorType is the low-cardinality class of the error that ended a span.
+const ErrorType = attribute.Key("error.type")
+
 // EnvCaptureContent is the OpenTelemetry GenAI opt-in for recording message
 // content. "true", "span_only", or "span_and_event" (case-insensitive) enable
 // span capture; anything else, including unset, leaves it off.

@@ -149,6 +149,7 @@ func (al *AgentLoop) startIterationSpan(ctx context.Context, sessionKey string, 
 		}
 		if span != nil {
 			if err != nil {
+				span.SetAttributes(semconv.ErrorType.String(ErrorType(err)))
 				span.RecordError(err)
 				span.SetStatus(codes.Error, err.Error())
 			} else {

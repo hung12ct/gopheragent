@@ -27,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/telemetry/semconv"
 	"github.com/hung12ct/gopheragent/pkg/tools"
 )
@@ -145,7 +146,7 @@ func (t *instrumentedTool) Execute(ctx context.Context, argsJSON string) (tools.
 	start := time.Now()
 	result, err := t.Tool.Execute(ctx, argsJSON)
 	elapsed := time.Since(start)
-	if capture && err == nil {
+	if capture && (err == nil || result.Text != "") {
 		span.SetAttributes(semconv.GenAIToolCallResult.String(semconv.Truncate(result.Text, t.maxBytes)))
 	}
 
@@ -158,6 +159,7 @@ func (t *instrumentedTool) Execute(ctx context.Context, argsJSON string) (tools.
 	}
 	if span != nil {
 		if err != nil {
+			span.SetAttributes(semconv.ErrorType.String(agent.ErrorType(err)))
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 		} else {

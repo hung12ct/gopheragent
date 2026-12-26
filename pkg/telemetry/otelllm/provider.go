@@ -222,14 +222,28 @@ func (p *instrumentedProvider) GenerateStream(
 	if capture {
 		span.SetAttributes(inputAttrs(memory, p.contentMax)...)
 	}
+	var streamed *contentTee
+	if capture && streamChan != nil {
+		streamed = newContentTee(ctx, streamChan, p.contentMax)
+		streamChan = streamed.in
+	}
 	start := time.Now()
 
 	res, err := p.next.GenerateStream(ctx, memory, availableTools, streamChan)
-	if capture && err == nil {
-		span.SetAttributes(outputAttr(res, p.contentMax))
+	elapsed := time.Since(start)
+	if capture {
+		// The caller gets res as the provider returned it; only the record
+		// falls back to the streamed text.
+		rec := res
+		if text := streamed.close(); rec.Content == "" {
+			rec.Content = text
+		}
+		if err == nil || rec.Content != "" || len(rec.ToolCalls) > 0 {
+			span.SetAttributes(outputAttr(rec, err, p.contentMax))
+		}
 	}
 
-	p.recordDuration(ctx, time.Since(start))
+	p.recordDuration(ctx, elapsed)
 	p.recordResult(ctx, span, res, err)
 	if span != nil {
 		span.End()
@@ -259,14 +273,18 @@ func (p *instrumentedProvider) recordDuration(ctx context.Context, d time.Durati
 }
 
 // recordResult sets usage attributes on the span and emits token counters, then
-// marks the span status from err.
+// marks the span status from err. Usage the provider did not report is left
+// out: a zero would count as a real value in averages and cost queries.
 func (p *instrumentedProvider) recordResult(ctx context.Context, span trace.Span, res agent.LLMResult, err error) {
 	if span != nil {
-		span.SetAttributes(
-			semconv.GenAIUsageInputTokens.Int(res.Usage.PromptTokens),
-			semconv.GenAIUsageOutputTokens.Int(res.Usage.CompletionTokens),
-		)
+		if u := res.Usage; u.PromptTokens > 0 || u.CompletionTokens > 0 {
+			span.SetAttributes(
+				semconv.GenAIUsageInputTokens.Int(u.PromptTokens),
+				semconv.GenAIUsageOutputTokens.Int(u.CompletionTokens),
+			)
+		}
 		if err != nil {
+			span.SetAttributes(semconv.ErrorType.String(agent.ErrorType(err)))
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 		} else {

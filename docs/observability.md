@@ -219,6 +219,13 @@ variable, resolved once at construction:
 The default never renames an existing span or splits a metric series, so
 dashboards survive the upgrade; opt in when you migrate them.
 
+A span that ended in an error carries `error.type`: a stable label for errors
+the module classifies (`timeout`, `rate_limited`, `auth`, ...; see
+`agent.ErrorType`), else the error's Go type. A `chat` span has
+`gen_ai.usage.*` only when the provider reported usage, and with content
+capture on, a call that broke off keeps the text streamed so far, with
+`finish_reason` `error`.
+
 ## Metrics
 
 Recorded on the meter; via the OTLP→Prometheus bridge the names gain the
