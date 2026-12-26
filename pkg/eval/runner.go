@@ -2,6 +2,7 @@ package eval
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"sync"
 	"time"
@@ -88,7 +89,7 @@ func (r *Runner) dispatch(ctx context.Context, s Suite, results [][]TrialReport)
 func (r *Runner) runTrial(ctx context.Context, s Suite, task Task, trial int) TrialReport {
 	out := TrialReport{TaskID: task.ID, Trial: trial, TerminatedBy: "done"}
 	timeout := effectiveTimeout(task, s)
-	transcripts, err := r.runTurns(ctx, s, task, trial, timeout)
+	transcripts, err := r.runTurns(ctx, task, trial, timeout)
 	if err != nil {
 		out.Error = err.Error()
 	}
@@ -102,14 +103,16 @@ func (r *Runner) runTrial(ctx context.Context, s Suite, task Task, trial int) Tr
 
 // runTurns runs a trial's turns within timeout. The transcripts it returns
 // with an error are those of the turns that did run.
-func (r *Runner) runTurns(ctx context.Context, s Suite, task Task, trial int, timeout time.Duration) ([]*Transcript, error) {
+func (r *Runner) runTurns(ctx context.Context, task Task, trial int, timeout time.Duration) ([]*Transcript, error) {
 	ctx, cancel := withTimeout(ctx, timeout)
 	defer cancel()
 	target, err := r.NewTarget(ctx, task.ID, trial)
 	if err != nil {
 		return nil, fmt.Errorf("factory: %w", err)
 	}
-	sessionKey := fmt.Sprintf("eval/%s/%s/trial-%d", s.Name, task.ID, trial)
+	// Random, so that no trial goes on with an earlier run's conversation in a
+	// store that outlives the run, and free of characters a store may refuse.
+	sessionKey := "eval-" + rand.Text()
 	out := make([]*Transcript, 0, len(task.Turns))
 	for i, turn := range task.Turns {
 		if err := ctx.Err(); err != nil {

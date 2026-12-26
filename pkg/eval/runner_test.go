@@ -198,6 +198,33 @@ func TestRunSuiteOnTranscriptTwoPhase(t *testing.T) {
 	}
 }
 
+func TestRunSuiteSessionsAreNew(t *testing.T) {
+	// Two runs over one persistent store must not share a conversation.
+	store, err := history.NewFileSessionManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	factory := func(context.Context, string, int) (Target, error) {
+		llm := &llmfake.ScriptedProvider{Turns: []llmfake.Turn{{Content: "ok"}}}
+		return WrapLoop(agent.New(store, tools.NewRegistry(), llm)), nil
+	}
+	keys := make(map[string]bool)
+	r := &Runner{NewTarget: factory, OnTranscript: func(tr *Transcript) { keys[tr.SessionKey] = true }}
+	suite := Suite{Name: "a/b", Trials: 2, Tasks: []Task{SingleTurn("x/y", "go", NoError(), Contains("ok"))}}
+	for range 2 {
+		rep, err := r.RunSuite(context.Background(), suite)
+		if err != nil {
+			t.Fatalf("RunSuite: %v", err)
+		}
+		if !rep.Tasks[0].PassAllK {
+			t.Fatalf("task did not pass: %v", problems(rep.Tasks[0]))
+		}
+	}
+	if len(keys) != 4 {
+		t.Fatalf("4 trials used %d sessions", len(keys))
+	}
+}
+
 func TestRunSuiteErrors(t *testing.T) {
 	if _, err := (&Runner{}).RunSuite(context.Background(), Suite{Name: "s", Tasks: []Task{SingleTurn("t", "go")}}); err == nil {
 		t.Fatalf("expected error for nil factory")
