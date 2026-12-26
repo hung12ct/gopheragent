@@ -1,6 +1,7 @@
 package builtin
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -29,9 +30,18 @@ func init() {
 		"203.0.113.0/24",  // TEST-NET-3 (RFC 5737)
 		"224.0.0.0/4",     // multicast
 		"240.0.0.0/4",     // reserved (RFC 1112)
+		"192.0.0.0/24",    // IETF protocol assignments (RFC 6890)
+		"198.18.0.0/15",   // benchmarking (RFC 2544)
 		"::1/128",         // IPv6 loopback
 		"fc00::/7",        // IPv6 unique-local (ULA)
 		"fe80::/10",       // IPv6 link-local
+		"fec0::/10",       // IPv6 site-local (deprecated, still routed by some networks)
+		"ff00::/8",        // IPv6 multicast
+		"::/96",           // IPv4-compatible IPv6 (deprecated)
+		"64:ff9b:1::/48",  // local-use NAT64 (RFC 8215)
+		"100::/64",        // discard-only (RFC 6666)
+		"2001::/32",       // Teredo tunnels
+		"2001:db8::/32",   // documentation (RFC 3849)
 	}
 	for _, cidr := range blocks {
 		_, network, err := net.ParseCIDR(cidr)
@@ -52,8 +62,29 @@ func isPrivateIP(ip net.IP) bool {
 			return true
 		}
 	}
+	if v4 := embeddedIPv4(ip); v4 != nil {
+		return isPrivateIP(v4)
+	}
 	return false
 }
+
+// embeddedIPv4 returns the IPv4 address that a NAT64 (64:ff9b::/96) or 6to4
+// (2002::/16) address is translated to on the way out, or nil. Those ranges
+// are not blocked whole: behind NAT64 every public IPv4 host looks like this.
+func embeddedIPv4(ip net.IP) net.IP {
+	switch {
+	case len(ip) != net.IPv6len:
+		return nil
+	case bytes.HasPrefix(ip, nat64Prefix):
+		return ip[12:16]
+	case ip[0] == 0x20 && ip[1] == 0x02:
+		return ip[2:6]
+	}
+	return nil
+}
+
+// nat64Prefix is the well-known NAT64 prefix, 64:ff9b::/96 (RFC 6052).
+var nat64Prefix = []byte{0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0}
 
 // newSSRFSafeTransport returns an *http.Transport whose DialContext rejects
 // connections to private, loopback, link-local, or reserved IP addresses.
