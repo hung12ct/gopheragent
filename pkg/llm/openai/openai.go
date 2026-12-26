@@ -154,6 +154,9 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		if m.Role == "tool" && m.ToolCallID != "" {
 			msg.ToolCallID = m.ToolCallID
 		}
+		if m.Role == "assistant" {
+			msg.ReasoningContent = p.reasoningFor(m.ProviderMeta)
+		}
 		// assistant message that invoked tools: needs ToolCalls array
 		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
 			for _, tc := range m.ToolCalls {
@@ -234,9 +237,10 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		return agent.LLMResult{Content: acc.content.String(), Usage: acc.usage}, err
 	}
 	result := agent.LLMResult{
-		Content:   acc.content.String(),
-		ToolCalls: pendingToolCalls(acc.calls),
-		Usage:     acc.usage,
+		Content:      acc.content.String(),
+		ToolCalls:    pendingToolCalls(acc.calls),
+		Usage:        acc.usage,
+		ProviderMeta: p.encodeReasoning(acc.reasoning.String()),
 	}
 	if acc.refused {
 		// The API ends a refusal with a plain "stop".

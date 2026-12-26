@@ -30,16 +30,22 @@ type streamDelta struct {
 	Content   string            `json:"content"`
 	Refusal   string            `json:"refusal"`
 	ToolCalls []openai.ToolCall `json:"tool_calls"`
+	// Endpoints that show the model's reasoning use one of these names.
+	ReasoningContent optionalText `json:"reasoning_content"`
+	Reasoning        optionalText `json:"reasoning"`
 }
 
 // streamAcc accumulates one streamed response and forwards its events.
 type streamAcc struct {
 	out     chan<- agent.StreamEvent
 	content strings.Builder
-	calls   []*toolCallAccum // in order of arrival
-	usage   agent.TokenUsage
-	refused bool
-	finish  openai.FinishReason
+	// reasoning is the reasoning_content text only: that is the name an
+	// endpoint may require back.
+	reasoning strings.Builder
+	calls     []*toolCallAccum // in order of arrival
+	usage     agent.TokenUsage
+	refused   bool
+	finish    openai.FinishReason
 }
 
 // read consumes stream to its end. A nil return means the response arrived
@@ -88,6 +94,14 @@ func (a *streamAcc) add(chunk *streamChunk) {
 	choice := &chunk.Choices[0]
 	if r := choice.FinishReason; r != "" && r != openai.FinishReasonNull {
 		a.finish = r
+	}
+	thought := string(choice.Delta.ReasoningContent)
+	a.reasoning.WriteString(thought)
+	if thought == "" {
+		thought = string(choice.Delta.Reasoning)
+	}
+	if thought != "" {
+		a.out <- agent.Event(agent.ThoughtEvent{Message: thought})
 	}
 	a.addContent(choice.Delta.Content)
 	if text := choice.Delta.Refusal; text != "" {

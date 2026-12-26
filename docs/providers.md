@@ -137,6 +137,12 @@ The OpenAI provider also takes `WithReasoningEffort(effort)`, sent verbatim as
 Completions; `WithReasoningEffort("none")` switches reasoning off so tools work.
 Models that also reject `"none"` cannot use tools through this provider.
 
+Reasoning that a compatible endpoint streams (`reasoning_content` or
+`reasoning`) arrives as `ThoughtEvent`, apart from the answer.
+`reasoning_content` is also kept in the message's `ProviderMeta` and sent back
+to the endpoint it came from, as DeepSeek's thinking models require when a
+request carries tools.
+
 The Anthropic provider takes `WithEffort(effort)`, sent verbatim as
 `output_config.effort`. A `ThinkingBudget` turns adaptive thinking on and picks
 an effort level when `WithEffort` is unset; models that predate adaptive
