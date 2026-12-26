@@ -118,6 +118,34 @@ func TestTrajectoryArgMatchers(t *testing.T) {
 	}
 }
 
+func TestArgMatcherValues(t *testing.T) {
+	cases := []struct {
+		name string
+		m    ArgMatcher
+		args string
+		want bool
+	}{
+		{"exact long ids differ", ArgsExact(`{"id":9007199254740993}`), `{"id":9007199254740992}`, false},
+		{"exact long ids equal", ArgsExact(`{"id":9007199254740993}`), `{"id": 9007199254740993}`, true},
+		{"exact number forms", ArgsExact(`{"n":[1,20]}`), `{"n":[1.0,2e1]}`, true},
+		{"exact type differs", ArgsExact(`{"n":1}`), `{"n":"1"}`, false},
+		{"exact null", ArgsExact(`{"n":null}`), `{"n":null}`, true},
+		{"exact missing key", ArgsExact(`{"n":null}`), `{"m":null}`, false},
+		{"exact trailing data", ArgsExact(`{"n":1}`), `{"n":1}{"n":2}`, false},
+		{"subset long ids differ", ArgsSubset(map[string]any{"id": int64(9007199254740993)}), `{"id":9007199254740992}`, false},
+		{"subset go number", ArgsSubset(map[string]any{"n": 5}), `{"n":5.0,"x":1}`, true},
+		{"subset nested", ArgsSubset(map[string]any{"o": map[string]any{"a": []int{1}}}), `{"o":{"a":[1]}}`, true},
+		{"subset not encodable", ArgsSubset(map[string]any{"c": make(chan int)}), `{}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, reason := tc.m.MatchArgs(tc.args); got != tc.want {
+				t.Fatalf("match = %v, want %v (%s)", got, tc.want, reason)
+			}
+		})
+	}
+}
+
 func TestTrajectoryHeterogeneousMatchersOnDuplicateTool(t *testing.T) {
 	// Greedy first-fit would let AnyArgs consume search{q:x}, stranding the
 	// ArgsSubset{q:x} matcher; bipartite matching finds the valid assignment.

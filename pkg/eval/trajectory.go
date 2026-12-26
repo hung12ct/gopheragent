@@ -3,9 +3,12 @@ package eval
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"reflect"
+	"io"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -68,11 +71,12 @@ func AnyArgs() ArgMatcher {
 }
 
 // ArgsExact matches when the call args equal wantJSON after canonicalization
-// (parse both, deep-compare) so key order and whitespace do not matter. Falls
-// back to raw string equality when wantJSON is not valid JSON.
+// (parse both, deep-compare) so key order and whitespace do not matter.
+// Integers compare exactly, however long. Falls back to raw string equality
+// when wantJSON is not valid JSON.
 func ArgsExact(wantJSON string) ArgMatcher {
 	var want any
-	wantOK := json.Unmarshal([]byte(wantJSON), &want) == nil
+	wantOK := decodeArgs(wantJSON, &want) == nil
 	return argMatcherFunc(func(argsJSON string) (bool, string) {
 		if !wantOK {
 			if argsJSON == wantJSON {
@@ -81,10 +85,10 @@ func ArgsExact(wantJSON string) ArgMatcher {
 			return false, fmt.Sprintf("args %q != %q", argsJSON, wantJSON)
 		}
 		var got any
-		if err := json.Unmarshal([]byte(argsJSON), &got); err != nil {
+		if err := decodeArgs(argsJSON, &got); err != nil {
 			return false, fmt.Sprintf("args not JSON: %q", argsJSON)
 		}
-		if reflect.DeepEqual(got, want) {
+		if equalJSON(got, want) {
 			return true, ""
 		}
 		return false, fmt.Sprintf("args %s != %s", argsJSON, wantJSON)
@@ -92,17 +96,22 @@ func ArgsExact(wantJSON string) ArgMatcher {
 }
 
 // ArgsSubset matches when every key in want is present in the call args with
-// an equal value; extra keys in the call are ignored.
+// an equal value; extra keys in the call are ignored. A want that cannot be
+// encoded as JSON matches nothing.
 func ArgsSubset(want map[string]any) ArgMatcher {
 	// Canonicalize wanted values through a JSON round-trip so numeric types
-	// line up with the float64 that decoding actual args produces.
+	// line up with what decoding the actual args produces.
 	canon := make(map[string]any, len(want))
-	if b, err := json.Marshal(want); err == nil {
-		_ = json.Unmarshal(b, &canon)
+	b, wantErr := json.Marshal(want)
+	if wantErr == nil {
+		wantErr = decodeArgs(string(b), &canon)
 	}
 	return argMatcherFunc(func(argsJSON string) (bool, string) {
+		if wantErr != nil {
+			return false, fmt.Sprintf("expected args are not JSON: %v", wantErr)
+		}
 		var got map[string]any
-		if err := json.Unmarshal([]byte(argsJSON), &got); err != nil {
+		if err := decodeArgs(argsJSON, &got); err != nil {
 			return false, fmt.Sprintf("args not an object: %q", argsJSON)
 		}
 		for k, wv := range canon {
@@ -110,12 +119,57 @@ func ArgsSubset(want map[string]any) ArgMatcher {
 			if !ok {
 				return false, fmt.Sprintf("args missing key %q", k)
 			}
-			if !reflect.DeepEqual(gv, wv) {
+			if !equalJSON(gv, wv) {
 				return false, fmt.Sprintf("args[%q] = %v, want %v", k, gv, wv)
 			}
 		}
 		return true, ""
 	})
+}
+
+// decodeArgs decodes one JSON value, keeping numbers as written: as float64,
+// two long IDs that differ in the last digits would be equal.
+func decodeArgs(s string, out any) error {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("data after the JSON value")
+	}
+	return nil
+}
+
+// equalJSON compares two values decoded by decodeArgs.
+func equalJSON(a, b any) bool {
+	switch a := a.(type) {
+	case map[string]any:
+		b, ok := b.(map[string]any)
+		return ok && maps.EqualFunc(a, b, equalJSON)
+	case []any:
+		b, ok := b.([]any)
+		return ok && slices.EqualFunc(a, b, equalJSON)
+	case json.Number:
+		b, ok := b.(json.Number)
+		return ok && equalNumbers(a, b)
+	default:
+		return a == b // string, bool or nil
+	}
+}
+
+// equalNumbers compares integers by their digits, and by value as soon as one
+// side is written with a fraction or an exponent (1, 1.0 and 1e0 are equal).
+func equalNumbers(a, b json.Number) bool {
+	if a == b {
+		return true
+	}
+	if !strings.ContainsAny(string(a)+string(b), ".eE") {
+		return false
+	}
+	fa, errA := a.Float64()
+	fb, errB := b.Float64()
+	return errA == nil && errB == nil && fa == fb
 }
 
 // ArgsRegex matches when the string value at top-level key matches pattern.
