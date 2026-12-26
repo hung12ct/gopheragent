@@ -12,7 +12,7 @@ import (
 func WriteMarkdown(w io.Writer, rep *SuiteReport) error {
 	var b strings.Builder
 	s := rep.Summary
-	fmt.Fprintf(&b, "## Eval: %s — %d/%d passed (%.1f%%)\n\n", rep.Suite, s.Passed, s.Tasks, s.PassRate*100)
+	fmt.Fprintf(&b, "## Eval: %s — %s\n\n", rep.Suite, s)
 	b.WriteString("| Task | Result | pass@k | pass^k | Tokens | Cost | Latency (avg) |\n")
 	b.WriteString("|------|--------|--------|--------|-------:|-----:|--------------:|\n")
 	for _, task := range rep.Tasks {
@@ -21,7 +21,7 @@ func WriteMarkdown(w io.Writer, rep *SuiteReport) error {
 			task.TaskID, taskLabel(task), yesNo(task.PassAtK), yesNo(task.PassAllK),
 			toks, cost, lat.Round(time.Millisecond))
 	}
-	writeFailureSections(&b, rep)
+	writeProblemSections(&b, rep)
 	fmt.Fprintf(&b, "\nTotals: %d tokens · $%.4f · %s\n",
 		s.TotalUsage.TotalTokens, s.TotalCostUSD, s.Duration.Round(time.Millisecond))
 	if s.BelowThreshold {
@@ -31,18 +31,19 @@ func WriteMarkdown(w io.Writer, rep *SuiteReport) error {
 	return err
 }
 
-// writeFailureSections appends a collapsible <details> block per failing task.
-func writeFailureSections(b *strings.Builder, rep *SuiteReport) {
+// writeProblemSections appends a collapsible <details> block per task that
+// did not pass.
+func writeProblemSections(b *strings.Builder, rep *SuiteReport) {
 	for _, task := range rep.Tasks {
-		if task.Pass {
+		if task.Outcome == OutcomePassed {
 			continue
 		}
-		detail := failureDetail(task)
-		if detail == "" {
+		lines := problems(task)
+		if len(lines) == 0 {
 			continue
 		}
-		fmt.Fprintf(b, "\n<details><summary>%s — failures</summary>\n\n", task.TaskID)
-		for line := range strings.SplitSeq(detail, "\n") {
+		fmt.Fprintf(b, "\n<details><summary>%s — %s</summary>\n\n", task.TaskID, task.Outcome)
+		for _, line := range lines {
 			fmt.Fprintf(b, "- %s\n", line)
 		}
 		b.WriteString("\n</details>\n")
@@ -66,14 +67,15 @@ func taskAverages(task TaskReport) (int, float64, time.Duration) {
 	return toks / n, cost / float64(n), lat / time.Duration(n)
 }
 
-// taskLabel renders a task's outcome, mirroring the JUnit writer's
-// pass/skipped/failure split so the two reports agree.
+// taskLabel renders a task's outcome for the table.
 func taskLabel(task TaskReport) string {
-	switch {
-	case task.Pass && hasOnlyUnknownGrades(task):
-		return "SKIP"
-	case task.Pass:
+	switch task.Outcome {
+	case OutcomePassed:
 		return "PASS"
+	case OutcomeInconclusive:
+		return "INCONCLUSIVE"
+	case OutcomeError:
+		return "ERROR"
 	default:
 		return "FAIL"
 	}

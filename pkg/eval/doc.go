@@ -15,6 +15,13 @@
 //     Trajectory) are deterministic; Judge calls an LLM.
 //   - Suite   — a named collection of Tasks with shared defaults.
 //
+// # Outcomes
+//
+// Every turn, trial and task has an Outcome. Besides passed and failed there
+// are error (a grader broke, or the run failed and no grader such as FailsWith
+// expected it to) and inconclusive (no grader decided). Only passed is a pass.
+// Errors count against the pass rate; inconclusive tasks are left out of it.
+//
 // # Grading philosophy
 //
 // Grade outcomes first: prefer checking the final answer and the tool

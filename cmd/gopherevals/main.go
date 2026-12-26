@@ -66,7 +66,7 @@ func main() {
 	if err := writeReports(f, rep); err != nil {
 		log.Fatalf("gopherevals: %v", err)
 	}
-	fmt.Printf("suite %q: %d/%d passed (%.1f%%)\n", rep.Suite, rep.Summary.Passed, rep.Summary.Tasks, rep.Summary.PassRate*100)
+	fmt.Printf("suite %q: %s\n", rep.Suite, rep.Summary)
 	if rep.Summary.BelowThreshold {
 		log.Fatalf("gopherevals: pass rate %.1f%% below threshold %.1f%%", rep.Summary.PassRate*100, suite.PassRateThreshold*100)
 	}

@@ -30,12 +30,13 @@ type Task struct {
 
 // PassPolicy decides how grades and trials combine into pass/fail.
 type PassPolicy struct {
-	// MinScore: a trial passes when the mean of its non-excluded grade scores
-	// is >= MinScore. When 0 (the default), a trial passes only if every
-	// non-Unknown, non-error grade has Pass=true.
+	// MinScore: a turn passes when the mean score of its grades that are not
+	// Unknown is >= MinScore. When 0 (the default), it passes only if each of
+	// those grades has Pass=true. A trial passes when its graded turns do.
 	MinScore float64
 	// AllTrials selects pass^k: the task passes only if every trial passes.
 	// Default (false) is pass@k: at least one passing trial passes the task.
+	// A task that does not pass takes its worst trial's Outcome.
 	AllTrials bool
 }
 

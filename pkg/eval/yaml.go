@@ -49,8 +49,10 @@ type expectConfig struct {
 	Tools   *toolsConfig  `yaml:"tools"`
 	Answer  *answerConfig `yaml:"answer"`
 	NoError bool          `yaml:"no_error"`
-	HITL    *hitlConfig   `yaml:"hitl"`
-	Judge   *judgeConfig  `yaml:"judge"`
+	// FailsWith expects the run to fail with an error holding this text.
+	FailsWith string       `yaml:"fails_with"`
+	HITL      *hitlConfig  `yaml:"hitl"`
+	Judge     *judgeConfig `yaml:"judge"`
 }
 
 type hitlConfig struct {
@@ -200,6 +202,9 @@ func validateExpect(prefix string, e *expectConfig, judge agent.LLMProvider, iss
 	if e.Answer != nil && e.Answer.Regex != "" {
 		checkRegex(prefix+".answer.regex", e.Answer.Regex, issues)
 	}
+	if e.NoError && e.FailsWith != "" {
+		*issues = append(*issues, prefix+": set only one of no_error / fails_with")
+	}
 	if e.HITL != nil {
 		if !e.HITL.Triggered && !e.HITL.None {
 			*issues = append(*issues, prefix+".hitl needs triggered: true or none: true")
@@ -282,6 +287,9 @@ func compileGraders(e *expectConfig, judge agent.LLMProvider) []Grader {
 	}
 	if e.NoError {
 		gs = append(gs, NoError())
+	}
+	if e.FailsWith != "" {
+		gs = append(gs, FailsWith(e.FailsWith))
 	}
 	if e.HITL != nil {
 		if e.HITL.None {

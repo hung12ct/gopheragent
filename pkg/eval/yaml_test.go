@@ -2,6 +2,8 @@ package eval
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -136,6 +138,21 @@ suite:
 	}
 	if len(s.Tasks[0].Turns[0].Graders) != 1 {
 		t.Fatalf("expected a judge grader")
+	}
+}
+
+func TestLoadSuiteFailsWith(t *testing.T) {
+	y := "suite:\n  name: s\n  tasks:\n    - id: a\n      input: x\n      expect: { fails_with: \"budget\"%s }\n"
+	s, err := ParseSuiteBytes("f.yaml", fmt.Appendf(nil, y, ""), nil)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	g := s.Tasks[0].Turns[0].Graders[0].Grade(context.Background(), &Transcript{Err: errors.New("budget spent")})
+	if !g.Pass || !g.AcceptsError {
+		t.Fatalf("grade = %+v", g)
+	}
+	if _, err := ParseSuiteBytes("f.yaml", fmt.Appendf(nil, y, ", no_error: true"), nil); err == nil {
+		t.Fatal("no_error with fails_with should fail validation")
 	}
 }
 

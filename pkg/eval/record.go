@@ -104,26 +104,16 @@ func regradeTask(ctx context.Context, task Task, byTrial map[int][]*Transcript) 
 // regradeTrial re-grades one trial's turns from stored transcripts.
 func regradeTrial(ctx context.Context, task Task, trialNum int, turns []*Transcript) TrialReport {
 	sort.Slice(turns, func(i, j int) bool { return turns[i].TurnIndex < turns[j].TurnIndex })
-	out := TrialReport{TaskID: task.ID, Trial: trialNum, Pass: true, TerminatedBy: "done"}
-	for _, tr := range turns {
+	out := TrialReport{TaskID: task.ID, Trial: trialNum, TerminatedBy: "done"}
+	for i, tr := range turns {
 		var graders []Grader
 		if tr.TurnIndex < len(task.Turns) {
 			graders = task.Turns[tr.TurnIndex].Graders
 		}
-		turnRep := gradeTurn(ctx, tr.TurnIndex, tr.Input, tr, graders, task.Policy)
-		out.Turns = append(out.Turns, turnRep)
-		out.Usage.PromptTokens += tr.Usage.PromptTokens
-		out.Usage.CompletionTokens += tr.Usage.CompletionTokens
-		out.Usage.TotalTokens += tr.Usage.TotalTokens
-		out.Usage.CacheReadTokens += tr.Usage.CacheReadTokens
-		out.Usage.CacheWriteTokens += tr.Usage.CacheWriteTokens
-		out.CostUSD += tr.CostUSD
-		out.Latency += tr.Latency
-		out.TerminatedBy = tr.TerminatedBy
-		if !turnRep.Pass {
-			out.Pass = false
-		}
+		out.addTurn(tr)
+		out.Turns[i].grade(ctx, tr, graders, task.Policy)
 	}
+	out.settle()
 	return out
 }
 

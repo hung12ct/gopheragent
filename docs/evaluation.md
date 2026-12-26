@@ -13,6 +13,23 @@
 Tasks can be multi-turn conversations sharing one session, run over N trials
 with pass@k / pass^k reported, and executed with bounded concurrency.
 
+## Outcomes
+
+| Outcome | Meaning | Pass rate | JUnit | `RunT` |
+|---|---|---|---|---|
+| `passed` | something was checked, and every check that decided held | counts for | testcase | passes |
+| `failed` | a grader found the result wrong | counts against | `<failure>` | fails |
+| `error` | a grader broke (a judge without a valid key), or the run failed and no grader expected it | counts against | `<error>` | fails |
+| `inconclusive` | no grader decided: the judge answered `unknown`, or nothing is graded | left out | `<skipped>` | skips |
+
+The worst turn decides a trial, in the order failed, error, inconclusive,
+passed. Under pass@k one passing trial passes the task; under pass^k the worst
+trial decides it.
+
+A failed run is an error even when its graders pass, since "no tool was called"
+also holds for a run that never started. When a task expects the failure, say so
+with `eval.FailsWith("budget")`, or `fails_with: budget` in YAML.
+
 ## Run it two ways
 
 ```go
