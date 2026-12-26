@@ -22,6 +22,7 @@ import (
 // after the drainer signals completion — no concurrent map access.
 type speculativeExec struct {
 	id         string
+	callID     string // the ID the tool ran under, kept when the call is announced
 	name       string
 	doneCh     chan struct{}
 	cancel     context.CancelFunc
@@ -127,6 +128,7 @@ func (al *AgentLoop) spawnSpeculative(
 	specCtx, cancel := context.WithCancel(ctx)
 	sm := &speculativeExec{
 		id:     id,
+		callID: newToolCallID(),
 		name:   name,
 		doneCh: make(chan struct{}),
 		cancel: cancel,
@@ -159,7 +161,8 @@ func (al *AgentLoop) spawnSpeculative(
 		// Run with the speculation-scoped ctx: no progress reporter, and a
 		// sub-agent emitter that only buffers. The wave executor owns
 		// user-visible emissions for this call when it processes the result.
-		res, err := executeTool(WithSubAgentEmitter(specCtx, sm.bufferEvent), tool, name, argsJSON)
+		toolCtx := WithSubAgentEmitter(tools.WithToolCallID(specCtx, sm.callID), sm.bufferEvent)
+		res, err := executeTool(toolCtx, tool, name, argsJSON)
 		sm.result, sm.structured, sm.err, sm.degraded, sm.pending = res.Text, res.Structured, err, res.Degraded, res.Pending
 	}()
 }

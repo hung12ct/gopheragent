@@ -245,7 +245,19 @@ func (al *AgentLoop) permissionFor(ctx context.Context, st *iterationState, tCal
 // targets, same emit ordering. Refactor cardinal rule: do not change
 // behavior here.
 func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws *waveState, tCall PendingToolCall) {
-	tool, desc, ok := al.gateToolCall(ctx, st, ws, tCall)
+	st.specMu.Lock()
+	sm, speculated := st.specMap[tCall.ID]
+	st.specMu.Unlock()
+
+	// One ID for the whole call, so whoever rules on it, runs it or records
+	// it can tell it is the same one. A speculated call already runs under its.
+	var callID string
+	if speculated {
+		callID = sm.callID
+	} else {
+		callID = newToolCallID()
+	}
+	tool, desc, ok := al.gateToolCall(tools.WithToolCallID(ctx, callID), st, ws, tCall)
 	if !ok {
 		return
 	}
@@ -257,14 +269,6 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 		cacheKey = toolCacheKey(tCall.Name, tCall.ArgsJSON)
 	}
 
-	// Peek the speculative map before emitting so the tool_call event can
-	// flag Reused=true at announcement time. The actual await/execute path
-	// below uses the same (sm, speculated) values.
-	st.specMu.Lock()
-	sm, speculated := st.specMap[tCall.ID]
-	st.specMu.Unlock()
-
-	callID := newToolCallID()
 	al.emit(ctx, st.sessionKey, st.streamChan, Event(ToolCallEvent{
 		ID:       callID,
 		Name:     tCall.Name,
@@ -346,6 +350,9 @@ func (al *AgentLoop) gateToolCall(ctx context.Context, st *iterationState, ws *w
 	// would otherwise run without a prompt; Prompt falls through to the
 	// existing HITL flow.
 	permDecision := al.permissionFor(ctx, st, tCall)
+	if r, ok := policyRulings[permDecision]; ok {
+		al.observeVerdict(ctx, tCall, r, false)
+	}
 	if permDecision == PermissionAllow && desc.RequiresConfirmation {
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Permission policy auto-approved %s (bypassing HITL).", tCall.Name)}))
 	}

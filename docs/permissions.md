@@ -67,6 +67,8 @@ left without a decision stay pending. `PendingApprovals(ctx, sessionKey)`
 lists what is open, for asking again after a restart or for routing a reply
 to `Resume` instead of `Run`.
 
+- `agent.WithVerdictHook` observes every ruling, by the policy or a person,
+  once per call, including those handed to `Resume`.
 - A new `Run` on the session seals pending calls as cancelled, which is
   how a user moving on reads to the model.
 - Runs on one session are serialized within one `AgentLoop`. With several
