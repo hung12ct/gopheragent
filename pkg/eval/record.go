@@ -2,12 +2,15 @@ package eval
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,15 +61,19 @@ func ReadTranscripts(r io.Reader) ([]*Transcript, error) {
 // without invoking the agent — cheap iteration on a revised judge rubric or a
 // tightened trajectory. Transcripts are matched to tasks by TaskID and to
 // turns by TurnIndex; a transcript for a task not in the suite is ignored.
+//
+// The recording must cover the suite: a trial or turn that is missing or
+// recorded twice, or a turn whose input is no longer the suite's, makes the
+// trial an error. Trials recorded beyond the suite's count are graded too.
 func GradeRecorded(ctx context.Context, s Suite, ts []*Transcript) (*SuiteReport, error) {
-	if len(s.Tasks) == 0 {
-		return nil, fmt.Errorf("eval: GradeRecorded: suite %q has no tasks", s.Name)
+	if err := s.validate(); err != nil {
+		return nil, fmt.Errorf("eval: GradeRecorded: %w", err)
 	}
 	start := time.Now()
 	byTask := indexTranscripts(ts)
 	rep := &SuiteReport{Suite: s.Name, StartedAt: start, Tasks: make([]TaskReport, len(s.Tasks))}
 	for ti, task := range s.Tasks {
-		rep.Tasks[ti] = regradeTask(ctx, task, byTask[task.ID])
+		rep.Tasks[ti] = regradeTask(ctx, task, effectiveTrials(task, s), byTask[task.ID])
 	}
 	rep.Summary = summarize(rep.Tasks, s.PassRateThreshold, time.Since(start))
 	return rep, nil
@@ -87,15 +94,18 @@ func indexTranscripts(ts []*Transcript) map[string]map[int][]*Transcript {
 }
 
 // regradeTask rebuilds a TaskReport from stored transcripts, in ascending
-// trial order for deterministic output.
-func regradeTask(ctx context.Context, task Task, byTrial map[int][]*Transcript) TaskReport {
-	trialNums := make([]int, 0, len(byTrial))
-	for n := range byTrial {
-		trialNums = append(trialNums, n)
+// trial order for deterministic output. Trials 1..want are always reported,
+// recorded or not.
+func regradeTask(ctx context.Context, task Task, want int, byTrial map[int][]*Transcript) TaskReport {
+	nums := slices.Collect(maps.Keys(byTrial))
+	for n := 1; n <= want; n++ {
+		if _, ok := byTrial[n]; !ok {
+			nums = append(nums, n)
+		}
 	}
-	sort.Ints(trialNums)
-	trials := make([]TrialReport, 0, len(trialNums))
-	for _, n := range trialNums {
+	slices.Sort(nums)
+	trials := make([]TrialReport, 0, len(nums))
+	for _, n := range nums {
 		trials = append(trials, regradeTrial(ctx, task, n, byTrial[n]))
 	}
 	return aggregateTask(task, trials)
@@ -103,11 +113,11 @@ func regradeTask(ctx context.Context, task Task, byTrial map[int][]*Transcript) 
 
 // regradeTrial re-grades one trial's turns from stored transcripts.
 func regradeTrial(ctx context.Context, task Task, trialNum int, turns []*Transcript) TrialReport {
-	sort.Slice(turns, func(i, j int) bool { return turns[i].TurnIndex < turns[j].TurnIndex })
-	out := TrialReport{TaskID: task.ID, Trial: trialNum, TerminatedBy: "done"}
+	slices.SortStableFunc(turns, func(a, b *Transcript) int { return cmp.Compare(a.TurnIndex, b.TurnIndex) })
+	out := TrialReport{TaskID: task.ID, Trial: trialNum, TerminatedBy: "done", Error: checkRecording(task, turns)}
 	for i, tr := range turns {
 		var graders []Grader
-		if tr.TurnIndex < len(task.Turns) {
+		if tr.TurnIndex >= 0 && tr.TurnIndex < len(task.Turns) {
 			graders = task.Turns[tr.TurnIndex].Graders
 		}
 		out.addTurn(tr)
@@ -115,6 +125,43 @@ func regradeTrial(ctx context.Context, task Task, trialNum int, turns []*Transcr
 	}
 	out.settle()
 	return out
+}
+
+// checkRecording says how a trial's transcripts, sorted by turn, differ from
+// the task's turns; "" when they cover it exactly.
+func checkRecording(task Task, turns []*Transcript) string {
+	if len(turns) == 0 {
+		return "no transcript recorded"
+	}
+	var issues []string
+	next := 0
+	for _, tr := range turns {
+		for ; next < min(tr.TurnIndex, len(task.Turns)); next++ {
+			issues = append(issues, fmt.Sprintf("turn %d was not recorded", next))
+		}
+		switch {
+		case tr.TurnIndex < 0 || tr.TurnIndex >= len(task.Turns):
+			issues = append(issues, fmt.Sprintf("recorded turn %d is not in the suite", tr.TurnIndex))
+		case tr.TurnIndex < next:
+			issues = append(issues, fmt.Sprintf("turn %d was recorded twice", tr.TurnIndex))
+		default:
+			next++
+			if !sameInput(Turn{Input: tr.Input}, task.Turns[tr.TurnIndex]) {
+				issues = append(issues, fmt.Sprintf("turn %d was recorded with another input", tr.TurnIndex))
+			}
+		}
+	}
+	for ; next < len(task.Turns); next++ {
+		issues = append(issues, fmt.Sprintf("turn %d was not recorded", next))
+	}
+	return strings.Join(issues, "; ")
+}
+
+// sameInput compares two inputs in the form a transcript stores them.
+func sameInput(a, b Turn) bool {
+	aj, errA := json.Marshal(a.message())
+	bj, errB := json.Marshal(b.message())
+	return errA == nil && errB == nil && bytes.Equal(aj, bj)
 }
 
 // TaskFromHistory builds a golden Task from a recorded session: each user

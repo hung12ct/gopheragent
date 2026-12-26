@@ -45,4 +45,6 @@ go run ./cmd/gopherevals -suite suite.yaml -agent agent.yaml -junit eval.xml -th
 Reports emit as JSON, JUnit XML (rendered natively by GitHub Actions), and
 Markdown. Capture transcripts once with `-save-transcripts` and re-grade them
 against a revised rubric via `-from-transcripts` without re-running the agent.
+The recording must match the suite: a missing trial or turn, or an input that
+has changed since, is reported as an error.
 See [`examples/agent_eval`](../examples/agent_eval).

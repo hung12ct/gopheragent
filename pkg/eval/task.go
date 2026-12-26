@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -53,6 +54,36 @@ type Suite struct {
 	// PassRateThreshold in [0,1]: RunSuite marks Summary.BelowThreshold when
 	// the task pass rate falls under it. 0 disables the check.
 	PassRateThreshold float64
+}
+
+// validate refuses a suite whose report could not be trusted: reports and
+// transcripts name a task by its ID, and a task without turns runs nothing.
+func (s Suite) validate() error {
+	if len(s.Tasks) == 0 {
+		return fmt.Errorf("suite %q has no tasks", s.Name)
+	}
+	seen := make(map[string]bool, len(s.Tasks))
+	for i, t := range s.Tasks {
+		switch {
+		case t.ID == "":
+			return fmt.Errorf("suite %q: task %d has no ID", s.Name, i)
+		case seen[t.ID]:
+			return fmt.Errorf("suite %q: task ID %q is used twice", s.Name, t.ID)
+		case len(t.Turns) == 0:
+			return fmt.Errorf("suite %q: task %q has no turns", s.Name, t.ID)
+		}
+		seen[t.ID] = true
+	}
+	return nil
+}
+
+// message returns the turn's input as it is sent, its role defaulted to user.
+func (t Turn) message() history.Message {
+	msg := t.Input
+	if msg.Role == "" {
+		msg.Role = "user"
+	}
+	return msg
 }
 
 // SingleTurn builds a one-turn Task from a plain-text input — the common case.

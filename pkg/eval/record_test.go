@@ -3,6 +3,7 @@ package eval
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,6 +68,65 @@ func TestGradeRecordedMultiTurn(t *testing.T) {
 	}
 	if !rep.Tasks[0].Pass || len(rep.Tasks[0].Trials[0].Turns) != 2 {
 		t.Fatalf("multi-turn regrade wrong: %+v", rep.Tasks[0])
+	}
+}
+
+func TestGradeRecordedReportsGaps(t *testing.T) {
+	turn := func(trial, idx int, input, answer string) *Transcript {
+		return &Transcript{TaskID: "conv", Trial: trial, TurnIndex: idx, TerminatedBy: "done",
+			Input: history.Message{Role: "user", Content: input}, FinalAnswer: answer}
+	}
+	first, second := turn(1, 0, "a", "first"), turn(1, 1, "b", "second")
+	cases := []struct {
+		name   string
+		trials int
+		ts     []*Transcript
+		want   Outcome
+		reason string
+	}{
+		{"complete", 1, []*Transcript{second, first}, OutcomePassed, ""},
+		{"last turn cut", 1, []*Transcript{first}, OutcomeError, "turn 1 was not recorded"},
+		{"first turn missing", 1, []*Transcript{second}, OutcomeError, "turn 0 was not recorded"},
+		{"nothing recorded", 1, nil, OutcomeError, "no transcript recorded"},
+		{"trial missing", 2, []*Transcript{first, second}, OutcomeError, "trial 2: no transcript recorded"},
+		{"turn twice", 1, []*Transcript{first, first, second}, OutcomeError, "turn 0 was recorded twice"},
+		{"turn not in suite", 1, []*Transcript{first, second, turn(1, 7, "c", "x")}, OutcomeError, "recorded turn 7 is not in the suite"},
+		{"other input", 1, []*Transcript{turn(1, 0, "z", "first"), second}, OutcomeError, "turn 0 was recorded with another input"},
+		{"wrong answer stands", 1, []*Transcript{turn(1, 0, "a", "nope")}, OutcomeFailed, "turn 1 was not recorded"},
+		{"extra trial", 1, []*Transcript{first, second, turn(2, 0, "a", "nope"), turn(2, 1, "b", "second")}, OutcomeFailed, "trial 2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			suite := Suite{Name: "s", Trials: tc.trials, Tasks: []Task{{ID: "conv", Policy: PassPolicy{AllTrials: true}, Turns: []Turn{
+				{Input: history.Message{Content: "a"}, Graders: []Grader{Contains("first")}},
+				{Input: history.Message{Content: "b"}, Graders: []Grader{Contains("second")}},
+			}}}}
+			rep, err := GradeRecorded(context.Background(), suite, tc.ts)
+			if err != nil {
+				t.Fatalf("GradeRecorded: %v", err)
+			}
+			why := strings.Join(problems(rep.Tasks[0]), "\n")
+			if rep.Tasks[0].Outcome != tc.want || !strings.Contains(why, tc.reason) {
+				t.Fatalf("outcome = %q, want %q; problems:\n%s", rep.Tasks[0].Outcome, tc.want, why)
+			}
+		})
+	}
+}
+
+func TestSuiteRefusesAmbiguousTasks(t *testing.T) {
+	cases := map[string][]Task{
+		"used twice": {SingleTurn("a", "1"), SingleTurn("a", "2")},
+		"no ID":      {SingleTurn("", "1")},
+		"no turns":   {{ID: "a"}},
+	}
+	for want, tasks := range cases {
+		s := Suite{Name: "s", Tasks: tasks}
+		if _, err := (&Runner{NewTarget: loopFactory()}).RunSuite(context.Background(), s); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("RunSuite: err = %v, want %q", err, want)
+		}
+		if _, err := GradeRecorded(context.Background(), s, nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("GradeRecorded: err = %v, want %q", err, want)
+		}
 	}
 }
 

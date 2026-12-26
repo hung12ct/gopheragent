@@ -27,7 +27,7 @@ type Runner struct {
 
 // RunSuite executes every (task, trial) pair with bounded concurrency and
 // returns the aggregated report. The returned error covers harness failures
-// only (nil factory, empty suite); task and grader failures live in the
+// only (nil factory, a suite without tasks, a task without turns or a unique ID); task and grader failures live in the
 // report. Grader panics are recovered into Grade.Err, which makes the task
 // an error. A cancelled ctx leaves later trials marked ctx-terminated but still
 // emits a partial report.
@@ -35,8 +35,8 @@ func (r *Runner) RunSuite(ctx context.Context, s Suite) (*SuiteReport, error) {
 	if r.NewTarget == nil {
 		return nil, fmt.Errorf("eval: RunSuite: NewTarget factory is nil")
 	}
-	if len(s.Tasks) == 0 {
-		return nil, fmt.Errorf("eval: RunSuite: suite %q has no tasks", s.Name)
+	if err := s.validate(); err != nil {
+		return nil, fmt.Errorf("eval: RunSuite: %w", err)
 	}
 	start := time.Now()
 	results := make([][]TrialReport, len(s.Tasks))
@@ -100,11 +100,7 @@ func (r *Runner) runTrial(ctx context.Context, s Suite, task Task, trial int) Tr
 	}
 	sessionKey := fmt.Sprintf("eval/%s/%s/trial-%d", s.Name, task.ID, trial)
 	for i, turn := range task.Turns {
-		msg := turn.Input
-		if msg.Role == "" {
-			msg.Role = "user"
-		}
-		tr := Capture(trialCtx, target, sessionKey, msg, r.Capture)
+		tr := Capture(trialCtx, target, sessionKey, turn.message(), r.Capture)
 		tr.TaskID, tr.Trial, tr.TurnIndex = task.ID, trial, i
 		if r.OnTranscript != nil {
 			r.OnTranscript(tr)
