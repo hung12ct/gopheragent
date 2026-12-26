@@ -34,7 +34,7 @@ func TestHandler_EmitsUsageAndBudget(t *testing.T) {
 
 	body := rec.Body.String()
 	mustContain(t, body,
-		`# TYPE gopheragent_session_prompt_tokens_total counter`,
+		`# TYPE gopheragent_session_prompt_tokens counter`,
 		`gopheragent_session_prompt_tokens_total{session_key="alpha"} 300`,
 		`gopheragent_session_completion_tokens_total{session_key="beta"} 50`,
 		`gopheragent_session_tokens_total{session_key="alpha"} 500`,
@@ -75,8 +75,8 @@ func TestHandler_EmptyTrackerStillValid(t *testing.T) {
 	bt := agent.NewBudgetTracker(0)
 	body := string(render(bt))
 	mustContain(t, body,
-		"# TYPE gopheragent_session_prompt_tokens_total counter",
-		"# TYPE gopheragent_session_tokens_total counter",
+		"# TYPE gopheragent_session_prompt_tokens counter",
+		"# TYPE gopheragent_session_tokens counter",
 	)
 	if !strings.HasSuffix(body, "# EOF\n") {
 		t.Fatalf("empty output must still terminate with # EOF")
@@ -97,6 +97,43 @@ func TestHandler_DeterministicOrdering(t *testing.T) {
 	if a >= b || b >= c {
 		t.Fatalf("session keys must be sorted; got indices a=%d b=%d c=%d", a, b, c)
 	}
+}
+
+// A counter's family name must not end in _total; its samples must.
+func TestHandler_CounterFamiliesAreValidOpenMetrics(t *testing.T) {
+	bt := agent.NewBudgetTracker(100)
+	bt.Handler()(context.Background(), "s", usageEvent(t, 1, 1, 2))
+	counters := map[string]bool{}
+	for line := range strings.Lines(string(render(bt))) {
+		f := strings.Fields(line)
+		if len(f) == 4 && f[1] == "TYPE" && f[3] == "counter" {
+			counters[f[2]] = true
+			if strings.HasSuffix(f[2], "_total") {
+				t.Errorf("counter family %q ends in _total", f[2])
+			}
+		}
+		if name, _, ok := strings.Cut(line, "{"); ok && counters[strings.TrimSuffix(name, "_total")] && !strings.HasSuffix(name, "_total") {
+			t.Errorf("counter sample %q lacks _total", name)
+		}
+	}
+	if len(counters) == 0 {
+		t.Fatal("no counter families rendered")
+	}
+}
+
+func TestHandler_ExposesDollars(t *testing.T) {
+	bt := agent.NewBudgetTracker(0)
+	bt.Charge("s", agent.TokenUsage{TotalTokens: 10, CostUSD: 0.25})
+	if body := string(render(bt)); strings.Contains(body, "budget_remaining_usd") {
+		t.Fatalf("remaining dollars without a dollar budget:\n%s", body)
+	}
+	bt.BudgetUSD = 1
+	mustContain(t, string(render(bt)),
+		"# TYPE gopheragent_session_cost_usd counter",
+		`gopheragent_session_cost_usd_total{session_key="s"} 0.25`,
+		`gopheragent_session_budget_usd{session_key="s"} 1`,
+		`gopheragent_session_budget_remaining_usd{session_key="s"} 0.75`,
+	)
 }
 
 func mustContain(t *testing.T, body string, wants ...string) {

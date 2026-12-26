@@ -260,7 +260,7 @@ sum(rate(gopheragent_tool_errors_total[5m])) by (gen_ai_tool_name)
 
 ## Token-budget endpoint (no collector)
 
-Independently of OTLP, a `BudgetTracker` exposes per-session token usage as a
+Independently of OTLP, a `BudgetTracker` exposes per-session tokens and dollars as a
 Prometheus/OpenMetrics text endpoint:
 
 ```go
