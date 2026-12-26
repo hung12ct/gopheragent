@@ -23,9 +23,12 @@ import (
 //     link-local addresses (incl. 169.254.169.254 cloud metadata) are blocked
 //     after DNS resolution to defeat rebinding attacks.
 //   - an optional host allowlist further restricts which hostnames may be
-//     called; hosts in the allowlist also bypass the SSRF IP check.
+//     called, redirect targets included; hosts in the allowlist also bypass
+//     the SSRF IP check.
 //   - method whitelist: GET / HEAD / POST / PUT / PATCH / DELETE
-//   - configurable client timeout, body size cap, max redirects
+//   - configurable client timeout and body size cap
+//   - at most 10 redirects; one that leaves the original host does not carry
+//     the caller's headers, which may hold an API key
 //
 // Non-GET/HEAD methods trigger RequiresConfirmation() so the HITL layer
 // can gate mutating calls.
@@ -51,7 +54,46 @@ func NewHTTPRequestTool() *HTTPRequestTool {
 // Called per-Execute so WithTimeout / WithAllowedHosts changes are always
 // reflected without races.
 func (t *HTTPRequestTool) httpClient() *http.Client {
-	return &http.Client{Timeout: t.timeout, Transport: t.transport}
+	return &http.Client{Timeout: t.timeout, Transport: t.transport, CheckRedirect: t.checkRedirect}
+}
+
+// maxHTTPRedirects is net/http's own limit, which a custom CheckRedirect
+// replaces.
+const maxHTTPRedirects = 10
+
+// checkRedirect applies to each hop what Execute checked for the first URL.
+func (t *HTTPRequestTool) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxHTTPRedirects {
+		return fmt.Errorf("tools: stopped after %d redirects", maxHTTPRedirects)
+	}
+	if err := t.checkHost(req.URL); err != nil {
+		return fmt.Errorf("redirect refused: %w", err)
+	}
+	if !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+		keepNeutralHeaders(req.Header)
+	}
+	return nil
+}
+
+// checkHost refuses a URL whose host is not in the allowlist, if there is one.
+func (t *HTTPRequestTool) checkHost(u *url.URL) error {
+	if t.allowedHosts != nil && !t.allowedHosts[strings.ToLower(u.Hostname())] {
+		return fmt.Errorf("tools: host %q is not in the allowlist", u.Hostname())
+	}
+	return nil
+}
+
+// keepNeutralHeaders drops every header that could carry a credential.
+// net/http strips only the standard ones (Authorization, Cookie), not the
+// likes of X-Api-Key, so this keeps a known-harmless few instead.
+func keepNeutralHeaders(h http.Header) {
+	for k := range h {
+		switch k {
+		case "Accept", "Accept-Language", "Content-Type", "User-Agent":
+		default:
+			delete(h, k)
+		}
+	}
 }
 
 // WithTimeout overrides the HTTP client timeout.
@@ -72,7 +114,8 @@ func (t *HTTPRequestTool) WithMaxBytes(n int64) *HTTPRequestTool {
 }
 
 // WithAllowedHosts restricts the tool to only call the given hostnames
-// (exact match, case-insensitive). Hosts in the list also bypass the SSRF
+// (exact match, case-insensitive); a redirect to any other host fails the
+// call. Hosts in the list also bypass the SSRF
 // IP-range check, so you can safely allowlist internal endpoints that would
 // otherwise be blocked (e.g. "127.0.0.1" in tests, or a known internal API).
 // Leaving this unset allows any public host while still blocking private IPs.
@@ -155,8 +198,8 @@ func (t *HTTPRequestTool) Execute(ctx context.Context, argsJSON string) (tools.R
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return tools.Result{}, fmt.Errorf("tools: only http(s) URLs are permitted, got %q", u.Scheme)
 	}
-	if t.allowedHosts != nil && !t.allowedHosts[strings.ToLower(u.Hostname())] {
-		return tools.Result{}, fmt.Errorf("tools: host %q is not in the allowlist", u.Hostname())
+	if err := t.checkHost(u); err != nil {
+		return tools.Result{}, err
 	}
 
 	var body io.Reader
