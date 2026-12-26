@@ -6,6 +6,7 @@ import (
 
 	"github.com/hung12ct/gopheragent/pkg/tools"
 	"github.com/sashabaranov/go-openai"
+	"golang.org/x/sync/errgroup"
 )
 
 // Embedder implements tools.Embedder using OpenAI's embeddings API.
@@ -35,30 +36,71 @@ func NewEmbedder(apiKey string, model string, opts ...ClientOption) (*Embedder, 
 	return &Embedder{client: client, model: m}, nil
 }
 
+// The API's limits for one embeddings request. The token limit is applied to
+// bytes: a token is at least one byte, so a batch within it always fits, and
+// no tokenizer is needed.
+const (
+	maxEmbedInputs = 2048
+	maxEmbedTokens = 300_000
+	// embedParallel bounds the requests one Embed call has in flight.
+	embedParallel = 4
+)
+
 // Embed returns one vector per input in the same order. Empty input returns
-// (nil, nil).
+// (nil, nil). Input over the API's limits for one request is sent as several,
+// a few at a time; the first failure cancels the rest and fails the call.
 func (e *Embedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, nil
 	}
+	out := make([][]float32, len(texts))
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(embedParallel)
+	for start := 0; start < len(texts); {
+		end := start + embedBatchLen(texts[start:])
+		batch, dst := texts[start:end], out[start:end]
+		g.Go(func() error { return e.embedBatch(ctx, batch, dst) })
+		start = end
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// embedBatchLen returns how many of the leading texts fit in one request. It
+// is at least 1: a text too long on its own is left for the API to refuse.
+func embedBatchLen(texts []string) int {
+	size := 0
+	for i, t := range texts {
+		size += len(t)
+		if i == maxEmbedInputs || (i > 0 && size > maxEmbedTokens) {
+			return i
+		}
+	}
+	return len(texts)
+}
+
+// embedBatch embeds texts with one request, writing each vector to the same
+// position in dst.
+func (e *Embedder) embedBatch(ctx context.Context, texts []string, dst [][]float32) error {
 	resp, err := e.client.CreateEmbeddings(ctx, openai.EmbeddingRequest{
 		Input: texts,
 		Model: e.model,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("openai: Embedder: create embeddings: %w", classifyErr(err))
+		return fmt.Errorf("openai: Embedder: create embeddings: %w", classifyErr(err))
 	}
 	if len(resp.Data) != len(texts) {
-		return nil, fmt.Errorf("openai: Embedder: got %d embeddings for %d inputs", len(resp.Data), len(texts))
+		return fmt.Errorf("openai: Embedder: got %d embeddings for %d inputs", len(resp.Data), len(texts))
 	}
-	out := make([][]float32, len(texts))
 	for _, d := range resp.Data {
 		if d.Index < 0 || d.Index >= len(texts) {
-			return nil, fmt.Errorf("openai: Embedder: embedding index %d out of range", d.Index)
+			return fmt.Errorf("openai: Embedder: embedding index %d out of range", d.Index)
 		}
-		out[d.Index] = d.Embedding
+		dst[d.Index] = d.Embedding
 	}
-	return out, nil
+	return nil
 }
 
 var _ tools.Embedder = (*Embedder)(nil)
