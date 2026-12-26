@@ -163,7 +163,9 @@ func captureEvent(tr *Transcript, answer *strings.Builder, ev agent.StreamEvent,
 			tr.TerminatedBy = "max_iters"
 		}
 	case agent.LimitExhaustedEvent:
-		if top {
+		// Hitting MaxIters emits this event too, right after the more
+		// specific MaxItersReachedEvent.
+		if top && p.Kind != agent.LimitKindMaxIters {
 			tr.TerminatedBy = "limit_exhausted"
 		}
 	case agent.ActionRequiredEvent:
