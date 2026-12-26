@@ -2,23 +2,26 @@ package eval
 
 import (
 	"fmt"
+	"html"
 	"io"
 	"strings"
 	"time"
 )
 
 // WriteMarkdown writes a PR-comment-friendly summary: a per-task table plus
-// collapsible failure details.
+// collapsible details of what did not pass. Names and reasons are shown as code:
+// reasons quote the model, and an @mention, image or link in them must not work
+// in a posted comment.
 func WriteMarkdown(w io.Writer, rep *SuiteReport) error {
 	var b strings.Builder
 	s := rep.Summary
-	fmt.Fprintf(&b, "## Eval: %s — %s\n\n", rep.Suite, s)
+	fmt.Fprintf(&b, "## Eval: %s — %s\n\n", codeSpan(rep.Suite), s)
 	b.WriteString("| Task | Result | pass@k | pass^k | Tokens | Cost | Latency (avg) |\n")
 	b.WriteString("|------|--------|--------|--------|-------:|-----:|--------------:|\n")
 	for _, task := range rep.Tasks {
 		toks, cost, lat := taskAverages(task)
 		fmt.Fprintf(&b, "| %s | %s | %s | %s | %d | $%.4f | %s |\n",
-			task.TaskID, taskLabel(task), yesNo(task.PassAtK), yesNo(task.PassAllK),
+			strings.ReplaceAll(codeSpan(task.TaskID), "|", `\|`), taskLabel(task), yesNo(task.PassAtK), yesNo(task.PassAllK),
 			toks, cost, lat.Round(time.Millisecond))
 	}
 	writeProblemSections(&b, rep)
@@ -49,13 +52,38 @@ func writeProblemSections(b *strings.Builder, rep *SuiteReport) {
 		if len(lines) == 0 {
 			continue
 		}
-		fmt.Fprintf(b, "\n<details><summary>%s — %s</summary>\n\n", task.TaskID, task.Outcome)
+		fmt.Fprintf(b, "\n<details><summary><code>%s</code> — %s</summary>\n\n", html.EscapeString(oneLine(task.TaskID)), task.Outcome)
 		for _, line := range lines {
-			fmt.Fprintf(b, "- %s\n", line)
+			fmt.Fprintf(b, "- %s\n", codeSpan(line))
 		}
 		b.WriteString("\n</details>\n")
 	}
 }
+
+// codeSpan renders s as inline code on one line, whatever backticks it holds.
+func codeSpan(s string) string {
+	s = oneLine(s)
+	if s == "" {
+		return ""
+	}
+	longest, run := 0, 0
+	for i := range len(s) {
+		if s[i] != '`' {
+			run = 0
+			continue
+		}
+		run++
+		longest = max(longest, run)
+	}
+	fence := strings.Repeat("`", longest+1)
+	if longest > 0 {
+		s = " " + s + " " // a backtick at an end would join the fence
+	}
+	return fence + s + fence
+}
+
+// oneLine joins the words of s with single spaces.
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // taskAverages returns mean tokens, cost, and latency across a task's trials.
 func taskAverages(task TaskReport) (int, float64, time.Duration) {

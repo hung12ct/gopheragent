@@ -131,9 +131,43 @@ func TestWriteMarkdown(t *testing.T) {
 		t.Fatalf("WriteMarkdown: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"Eval: demo", "1/4 passed (33.3%), 1 failed, 1 errored, 1 inconclusive", "| ok | PASS |", "| bad | FAIL |", "| maybe | INCONCLUSIVE |", "| broken | ERROR |", "Paris", "too vague", "401 invalid key", "below threshold"} {
+	for _, want := range []string{"Eval: `demo`", "1/4 passed (33.3%), 1 failed, 1 errored, 1 inconclusive", "| `ok` | PASS |", "| `bad` | FAIL |", "| `maybe` | INCONCLUSIVE |", "| `broken` | ERROR |", "Paris", "too vague", "401 invalid key", "below threshold"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("markdown missing %q\n%s", want, out)
+		}
+	}
+}
+
+func TestWriteMarkdownQuotesModelText(t *testing.T) {
+	trial := TrialReport{Trial: 1, Outcome: OutcomeFailed, Turns: []TurnReport{{Outcome: OutcomeFailed,
+		Grades: []Grade{{Grader: "judge", Reason: "says `@octocat`\n\n</details>\n![x](http://evil.example/p.png)"}}}}}
+	rep := &SuiteReport{Suite: "s", Tasks: []TaskReport{{TaskID: "a|b</summary>", Outcome: OutcomeFailed, Trials: []TrialReport{trial}}}}
+	var buf bytes.Buffer
+	if err := WriteMarkdown(&buf, rep); err != nil {
+		t.Fatalf("WriteMarkdown: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"| `a\\|b</summary>` | FAIL |",
+		"<summary><code>a|b&lt;/summary&gt;</code> — failed</summary>",
+		"- `` trial 1 turn 0: judge: says `@octocat` </details> ![x](http://evil.example/p.png) ``\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("markdown missing %q\n%s", want, out)
+		}
+	}
+}
+
+func TestCodeSpan(t *testing.T) {
+	for in, want := range map[string]string{
+		"":        "",
+		"a":       "`a`",
+		"a\r\n b": "`a b`",
+		"`a`":     "`` `a` ``",
+		"x```y":   "```` x```y ````",
+	} {
+		if got := codeSpan(in); got != want {
+			t.Errorf("codeSpan(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
