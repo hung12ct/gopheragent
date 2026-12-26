@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -50,20 +52,59 @@ func buildResource(cfg Config) *resourcepb.Resource {
 	return res
 }
 
-// item is one queued event with the span context of the Send that produced
-// it, so trace correlation survives batch mode's background encoding.
+// item is one event as it will be sent. It is encoded when Send is called, so
+// an event that cannot be encoded fails there, and later changes to its
+// payload have no effect. The span context keeps trace correlation in batch
+// mode.
 type item struct {
-	ev Event
-	sc trace.SpanContext
+	kind, name, tenant string
+	body               string
+	at, observed       time.Time
+	sc                 trace.SpanContext
 }
 
-func itemsFor(ctx context.Context, events []Event) []item {
+// encodeEvents validates and encodes events, reporting every bad one.
+func encodeEvents(ctx context.Context, events []Event, now time.Time) ([]item, error) {
 	sc := trace.SpanContextFromContext(ctx)
-	items := make([]item, len(events))
-	for i, e := range events {
-		items[i] = item{ev: e, sc: sc}
+	items := make([]item, 0, len(events))
+	var errs []error
+	for _, e := range events {
+		it, err := encodeEvent(e, now)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		it.sc = sc
+		items = append(items, it)
 	}
-	return items
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func encodeEvent(e Event, now time.Time) (item, error) {
+	if e == nil {
+		return item{}, fmt.Errorf("%w: nil event", ErrInvalidEvent)
+	}
+	if err := e.Validate(); err != nil {
+		return item{}, err
+	}
+	at := e.common().Time
+	if at.IsZero() {
+		at = now
+	}
+	body, err := eventJSON(e, at)
+	if err != nil {
+		return item{}, fmt.Errorf("%w: %w", ErrInvalidEvent, err)
+	}
+	return item{
+		kind: e.Kind(), name: EventName(e),
+		// Protobuf refuses invalid UTF-8, and with it the whole request. The
+		// JSON body is already clean.
+		tenant: strings.ToValidUTF8(e.common().TenantID, "\uFFFD"),
+		body:   string(body), at: at, observed: now,
+	}, nil
 }
 
 // encoder numbers and signs records. Each client is one stream: a random
@@ -74,38 +115,23 @@ type encoder struct {
 	key    []byte // nil: records are numbered but unsigned
 }
 
-func newEncoder(key []byte) (*encoder, error) {
-	id, err := newEventID()
-	if err != nil {
-		return nil, err
-	}
-	return &encoder{stream: id, key: key}, nil
+func newEncoder(key []byte) *encoder {
+	return &encoder{stream: newEventID(), key: key}
 }
 
-// record turns a validated event into an OTLP LogRecord: the JSON event as
-// the body, identity and integrity fields as attributes, and the event's span
-// as trace correlation. The event ID and sequence are fixed here, before any
-// retry, so a retried delivery is recognizably the same record.
-func (enc *encoder) record(it item, now time.Time) (*logspb.LogRecord, error) {
-	at := it.ev.common().Time
-	if at.IsZero() {
-		at = now
-	}
-	body, err := eventJSON(it.ev, at)
-	if err != nil {
-		return nil, err
-	}
-	id, err := newEventID()
-	if err != nil {
-		return nil, err
-	}
-	r := Record{Stream: enc.stream, Sequence: enc.seq.Add(1), EventID: id, EventName: EventName(it.ev), Body: string(body)}
+// record turns an encoded event into an OTLP LogRecord: the JSON event as the
+// body, identity and integrity fields as attributes, and the event's span as
+// trace correlation. The event ID and sequence are fixed here, before any
+// retry, so a retried delivery is recognizably the same record. It cannot
+// fail: a sequence number given out is a record sent.
+func (enc *encoder) record(it item) *logspb.LogRecord {
+	r := Record{Stream: enc.stream, Sequence: enc.seq.Add(1), EventID: newEventID(), EventName: it.name, Body: it.body}
 	attrs := make([]*commonpb.KeyValue, 0, 7)
 	attrs = append(attrs,
 		strKV(attrEventName, r.EventName),
 		strKV(attrEventID, r.EventID),
 		strKV(attrEventType, r.EventName),
-		strKV(attrTenantID, it.ev.common().TenantID),
+		strKV(attrTenantID, it.tenant),
 		strKV(attrStream, r.Stream),
 		intKV(attrSequence, r.Sequence),
 	)
@@ -113,8 +139,8 @@ func (enc *encoder) record(it item, now time.Time) (*logspb.LogRecord, error) {
 		attrs = append(attrs, strKV(attrSignature, sign(enc.key, r)))
 	}
 	rec := &logspb.LogRecord{
-		TimeUnixNano:         uint64(at.UnixNano()),
-		ObservedTimeUnixNano: uint64(now.UnixNano()),
+		TimeUnixNano:         uint64(it.at.UnixNano()),
+		ObservedTimeUnixNano: uint64(it.observed.UnixNano()),
 		SeverityNumber:       logspb.SeverityNumber_SEVERITY_NUMBER_INFO,
 		SeverityText:         "INFO",
 		Body:                 &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: r.Body}},
@@ -125,7 +151,7 @@ func (enc *encoder) record(it item, now time.Time) (*logspb.LogRecord, error) {
 		rec.TraceId, rec.SpanId = tid[:], sid[:]
 		rec.Flags = uint32(it.sc.TraceFlags())
 	}
-	return rec, nil
+	return rec
 }
 
 // eventJSON marshals e once and prefixes the envelope fields onto the raw
@@ -150,12 +176,10 @@ func eventJSON(e Event, at time.Time) ([]byte, error) {
 	return buf, nil
 }
 
-func newEventID() (string, error) {
+func newEventID() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("auditlog: random id: %w", err)
-	}
-	return hex.EncodeToString(b[:]), nil
+	_, _ = rand.Read(b[:]) // never fails: crypto/rand aborts the process instead
+	return hex.EncodeToString(b[:])
 }
 
 // buildRequest wraps records in one ExportLogsServiceRequest.

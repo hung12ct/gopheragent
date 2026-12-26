@@ -167,8 +167,8 @@ err := c.Send(ctx, auditlog.DataModification{
 | `ModeBlocking` (default) | after the collector acknowledged | agent actions, approvals, policy verdicts |
 | `ModeBatch` | after validation and queueing | high-volume events (data access) |
 
-`ModeBatch` validates synchronously — an invalid event still fails at `Send`
-— then a single background worker exports up to `Batch.MaxBatch` (400)
+`ModeBatch` validates and encodes synchronously — an invalid event, or a payload
+that has no JSON form, still fails at `Send` with `ErrInvalidEvent` — then a single background worker exports up to `Batch.MaxBatch` (400)
 records per request, or whatever is queued after `Batch.MaxWait` (1s). The
 queue holds `Batch.BufferSize` (10000) events; beyond that `Send` **drops and
 returns `ErrBufferFull`**, and the drop is counted. Export failures go to

@@ -91,31 +91,15 @@ func NewJSONLWriter(w io.Writer) *JSONLWriter { return &JSONLWriter{w: w, now: t
 
 // Send validates every event, then writes one line per event: the same body
 // the OTLP client sends, wrapped with its event name.
-func (j *JSONLWriter) Send(_ context.Context, events ...Event) error {
-	var verrs []error
-	for _, e := range events {
-		if e == nil {
-			verrs = append(verrs, fmt.Errorf("%w: nil event", ErrInvalidEvent))
-		} else if err := e.Validate(); err != nil {
-			verrs = append(verrs, err)
-		}
-	}
-	if err := errors.Join(verrs...); err != nil {
+func (j *JSONLWriter) Send(ctx context.Context, events ...Event) error {
+	items, err := encodeEvents(ctx, events, j.now())
+	if err != nil {
 		return err
 	}
-	now := j.now()
 	var buf []byte
-	for _, e := range events {
-		at := e.common().Time
-		if at.IsZero() {
-			at = now
-		}
-		body, err := eventJSON(e, at)
-		if err != nil {
-			return err
-		}
-		buf = append(buf, `{"event_name":"`+EventName(e)+`","event":`...)
-		buf = append(append(buf, body...), "}\n"...)
+	for _, it := range items {
+		buf = append(buf, `{"event_name":"`+it.name+`","event":`...)
+		buf = append(append(buf, it.body...), "}\n"...)
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()

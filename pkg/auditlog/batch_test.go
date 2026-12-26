@@ -152,3 +152,41 @@ func TestBatch_FailClosedWritesStartedSynchronously(t *testing.T) {
 }
 
 func containsStr(s, sub string) bool { return strings.Contains(s, sub) }
+
+// One event that cannot be encoded is the sender's error, not the batch's.
+func TestBatch_UnencodableEventFailsAtSend(t *testing.T) {
+	r := &logsReceiver{}
+	c := batchClient(t, r, BatchConfig{MaxWait: time.Hour})
+	_ = c.Send(context.Background(), sampleEvent)
+	bad := Custom{Common: Common{TenantID: "acme"}, Name: "x", Payload: map[string]any{"c": make(chan int)}}
+	if err := c.Send(context.Background(), bad); !errors.Is(err, ErrInvalidEvent) {
+		t.Errorf("err = %v, want ErrInvalidEvent", err)
+	}
+	invalidUTF8 := sampleEvent
+	invalidUTF8.TenantID = "acme\xff"
+	_ = c.Send(context.Background(), invalidUTF8)
+	_ = c.Send(context.Background(), sampleEvent)
+	if err := c.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var recs []Record
+	for _, lr := range r.records() {
+		recs = append(recs, RecordFromOTLP(lr))
+	}
+	if rep := Verify(testKey, recs); len(recs) != 3 || !rep.OK() {
+		t.Fatalf("records=%d report=%+v, want the 3 good events with no gap", len(recs), rep)
+	}
+}
+
+// Payloads are encoded when sent: the caller may reuse its map afterwards.
+func TestBatch_PayloadIsFixedAtSend(t *testing.T) {
+	r := &logsReceiver{}
+	c := batchClient(t, r, BatchConfig{MaxWait: time.Hour})
+	payload := map[string]any{"v": "sent"}
+	_ = c.Send(context.Background(), Custom{Common: Common{TenantID: "acme"}, Name: "x", Payload: payload})
+	payload["v"] = "changed"
+	_ = c.Flush(context.Background())
+	if body := r.records()[0].GetBody().GetStringValue(); !containsStr(body, `"v":"sent"`) {
+		t.Fatalf("body = %s", body)
+	}
+}

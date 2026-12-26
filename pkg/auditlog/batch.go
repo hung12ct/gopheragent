@@ -126,7 +126,7 @@ func (b *batcher) export() {
 	if err := b.c.sendItems(ctx, b.pending); err != nil {
 		b.c.cfg.OnError(ctx, fmt.Errorf("auditlog: batch of %d: %w", len(b.pending), err))
 	}
-	clear(b.pending) // drop event references for the GC
+	clear(b.pending) // drop event bodies for the GC
 	b.pending = b.pending[:0]
 }
 

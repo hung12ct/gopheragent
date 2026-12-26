@@ -100,17 +100,13 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	enc, err := newEncoder(cfg.HMACKey)
-	if err != nil {
-		return nil, err
-	}
 	var exp exporter
 	if cfg.Protocol == ProtocolHTTP {
 		exp = newHTTPExporter(cfg, tc)
 	} else if exp, err = newGRPCExporter(ctx, cfg, tc); err != nil {
 		return nil, err
 	}
-	c := &Client{cfg: cfg, res: buildResource(cfg), exp: exp, enc: enc, metrics: newClientMetrics(cfg.Meter), now: time.Now}
+	c := &Client{cfg: cfg, res: buildResource(cfg), exp: exp, enc: newEncoder(cfg.HMACKey), metrics: newClientMetrics(cfg.Meter), now: time.Now}
 	if cfg.Mode == ModeBatch {
 		c.batch = newBatcher(c, cfg.Batch)
 	}
@@ -128,13 +124,14 @@ func (c *Client) Send(ctx context.Context, events ...Event) error {
 	if c.closed {
 		return ErrClosed
 	}
-	if err := c.validate(ctx, events); err != nil || len(events) == 0 {
+	items, err := c.encode(ctx, events)
+	if err != nil || len(items) == 0 {
 		return err
 	}
 	if c.batch != nil {
-		return c.batch.enqueue(ctx, itemsFor(ctx, events))
+		return c.batch.enqueue(ctx, items)
 	}
-	return c.sendItems(ctx, itemsFor(ctx, events))
+	return c.sendItems(ctx, items)
 }
 
 // SendSync delivers synchronously regardless of Mode, like ModeBlocking.
@@ -148,10 +145,11 @@ func (c *Client) SendSync(ctx context.Context, events ...Event) error {
 	if closed {
 		return ErrClosed
 	}
-	if err := c.validate(ctx, events); err != nil || len(events) == 0 {
+	items, err := c.encode(ctx, events)
+	if err != nil || len(items) == 0 {
 		return err
 	}
-	return c.sendItems(ctx, itemsFor(ctx, events))
+	return c.sendItems(ctx, items)
 }
 
 // Fingerprint returns Hash(HMACKey, value), or "" without a key.
@@ -194,32 +192,20 @@ func (c *Client) Close(ctx context.Context) error {
 	return drainErr
 }
 
-func (c *Client) validate(ctx context.Context, events []Event) error {
-	var verrs []error
-	for _, e := range events {
-		if e == nil {
-			verrs = append(verrs, fmt.Errorf("%w: nil event", ErrInvalidEvent))
-		} else if err := e.Validate(); err != nil {
-			verrs = append(verrs, err)
-		}
-	}
-	err := errors.Join(verrs...)
+// encode validates and encodes events; if any is invalid, none is returned.
+func (c *Client) encode(ctx context.Context, events []Event) ([]item, error) {
+	items, err := encodeEvents(ctx, events, c.now())
 	if err != nil {
 		c.metrics.count(ctx, events, resultInvalid)
 	}
-	return err
+	return items, err
 }
 
-// sendItems encodes and exports one request, recording the outcome.
+// sendItems exports one request, recording the outcome.
 func (c *Client) sendItems(ctx context.Context, items []item) error {
-	now := c.now()
-	recs := make([]*logspb.LogRecord, 0, len(items))
-	for _, it := range items {
-		rec, err := c.enc.record(it, now)
-		if err != nil {
-			return err
-		}
-		recs = append(recs, rec)
+	recs := make([]*logspb.LogRecord, len(items))
+	for i, it := range items {
+		recs[i] = c.enc.record(it)
 	}
 	start := time.Now()
 	err := c.exportWithRetry(ctx, buildRequest(c.res, recs))
@@ -317,7 +303,7 @@ func (cm *clientMetrics) countItems(ctx context.Context, items []item, result st
 		return
 	}
 	for _, it := range items {
-		cm.records.Add(ctx, 1, cm.sets[[2]string{it.ev.Kind(), result}])
+		cm.records.Add(ctx, 1, cm.sets[[2]string{it.kind, result}])
 	}
 }
 
