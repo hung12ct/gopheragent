@@ -101,6 +101,12 @@ func TestMySQLIntegration_ReadFailureIsAnError(t *testing.T) {
 		if got, err := open().AsyncTasks(cancelled, "s"); err == nil {
 			t.Fatalf("AsyncTasks on a failed query = %+v, want an error", got)
 		}
+		// Without messages in a store, the column is what History reads.
+		if store := open().MessageStore; store != nil {
+			if err := store.Delete(context.Background(), "s"); err != nil {
+				t.Fatal(err)
+			}
+		}
 		mustExec(t, db, "UPDATE "+table+` SET messages = '{"not":"a history"}' WHERE session_key = 's'`)
 		if got, err := open().History(context.Background(), "s"); err == nil {
 			t.Fatalf("History of an undecodable row = %+v, want an error", got)
@@ -277,6 +283,23 @@ func TestMySQLIntegration_StoreAdoptsColumnHistory(t *testing.T) {
 	if err := db.QueryRow("SELECT messages FROM " + table + " WHERE session_key = 's'").Scan(&column); err != nil || column != "[]" {
 		t.Fatalf("messages column = %q, %v; want it emptied by the save", column, err)
 	}
+}
+
+// v0.51.0 and before kept a session's old messages in the column after it moved
+// to a store. The store's are the newer ones.
+func TestMySQLIntegration_StoreWinsOverStaleColumn(t *testing.T) {
+	db, table := mysqlTestDB(t)
+	mustSave(t, newTestMySQLManager(t, db, table), "s", "stale 1", "stale 2", "stale 3")
+	store := newTestMessageStore(t, db, table)
+	mustExec(t, db, "INSERT INTO "+table+`_msgs (session_key, idx, payload) VALUES
+		('s', 0, '{"role":"system","content":"sys"}'), ('s', 1, '{"role":"user","content":"new"}')`)
+	sm := newTestMySQLManager(t, db, table, WithMySQLMessageStore(store))
+	wantHistory(t, sm, "s", "new")
+	if metas, err := sm.Query(context.Background(), "", SessionQueryOpts{}); err != nil || metas[0].MessageCount != 2 {
+		t.Fatalf("Query = %+v, %v; want 2 messages", metas, err)
+	}
+	mustSave(t, sm, "s", "new", "newer")
+	wantHistory(t, sm, "s", "new", "newer")
 }
 
 func TestMySQLIntegration_ProfileIsWrittenAtOnce(t *testing.T) {

@@ -43,7 +43,8 @@ const (
 //
 // A table created by an older version gains payload_digest on construction
 // and keeps its key collation; see NewMySQLSessionManagerWithOptions for the
-// optional ALTER.
+// optional ALTER. Do not let that version write to the table alongside this
+// one: it leaves payload_digest stale, and a later save may then skip a row.
 //
 // Used by a MySQLSessionManager on the same *sql.DB, its writes join the
 // manager's transactions.

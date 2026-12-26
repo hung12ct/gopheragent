@@ -9,6 +9,10 @@ import "context"
 // turn). Pass WithMySQLMessageStore to flip to a per-row store —
 // MySQLAppendOnlyMessageStore is the canonical implementation; integrators
 // can plug in their own (DynamoDB, Redis Streams, S3, etc.).
+//
+// Sessions saved before the store was plugged in are read from the column and
+// move to the store on their next save. Unplugging a store does not move them
+// back, and what it holds wins again if it is plugged in later.
 type MessageStore interface {
 	// Save makes the stored log of sessionKey equal to messages: changed
 	// messages are rewritten wherever they sit, and stored ones past the

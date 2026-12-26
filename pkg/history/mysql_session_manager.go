@@ -184,16 +184,20 @@ func (sm *MySQLSessionManager) load(ctx context.Context, sessionKey string) (*st
 		return nil, fmt.Errorf("history: read session %q: %w", sessionKey, err)
 	}
 	out.behavior = behavior.String
-	if err := json.Unmarshal(column, &out.messages); err != nil {
-		return nil, fmt.Errorf("history: decode session %q: %w", sessionKey, err)
-	}
-	// A save through the message store empties the column, so messages in it
-	// are newer than any the store holds: the session was last saved before
-	// the store was plugged in. The next save moves them.
-	if sm.MessageStore != nil && len(out.messages) == 0 {
+	// The store wins over the column: v0.51.0 and before left the column as it
+	// was when they saved through a store. With nothing in the store, the
+	// session was last saved before the store was plugged in, and the next
+	// save moves it.
+	if sm.MessageStore != nil {
 		if out.messages, err = sm.MessageStore.Load(ctx, sessionKey); err != nil {
 			return nil, fmt.Errorf("history: load messages of session %q: %w", sessionKey, err)
 		}
+		if len(out.messages) > 0 {
+			return &out, nil
+		}
+	}
+	if err := json.Unmarshal(column, &out.messages); err != nil {
+		return nil, fmt.Errorf("history: decode session %q: %w", sessionKey, err)
 	}
 	return &out, nil
 }
@@ -248,8 +252,7 @@ func (sm *MySQLSessionManager) writeMessages(ctx context.Context, sessionKey str
 	}
 	store := sm.txStore()
 	if store == nil {
-		// Messages first: until the row is written, a session moving out of
-		// the column still reads from it.
+		// Messages first: the column is emptied only once the store has them.
 		if err := sm.MessageStore.Save(ctx, sessionKey, msgs); err != nil {
 			return err
 		}
@@ -559,25 +562,23 @@ func (sm *MySQLSessionManager) Query(ctx context.Context, prefix string, opts Se
 	return out, nil
 }
 
-// countStored fills in the counts of sessions whose messages are in the
-// MessageStore, as an empty column shows.
+// countStored replaces the column's counts with the MessageStore's for the
+// sessions it holds, as load does with the messages.
 func (sm *MySQLSessionManager) countStored(ctx context.Context, metas []SessionMeta) error {
-	keys := make([]string, 0, len(metas))
-	for i := range metas {
-		if metas[i].MessageCount == 0 {
-			keys = append(keys, metas[i].Key)
-		}
-	}
-	if len(keys) == 0 {
+	if len(metas) == 0 {
 		return nil
+	}
+	keys := make([]string, len(metas))
+	for i := range metas {
+		keys[i] = metas[i].Key
 	}
 	counts, err := sm.MessageStore.Count(ctx, keys)
 	if err != nil {
 		return fmt.Errorf("history: query: %w", err)
 	}
 	for i := range metas {
-		if metas[i].MessageCount == 0 {
-			metas[i].MessageCount = counts[metas[i].Key]
+		if n := counts[metas[i].Key]; n > 0 {
+			metas[i].MessageCount = n
 		}
 	}
 	return nil
