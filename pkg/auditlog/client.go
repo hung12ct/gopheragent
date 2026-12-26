@@ -86,8 +86,9 @@ type Client struct {
 	batch   *batcher // nil in ModeBlocking
 	now     func() time.Time
 
-	mu     sync.RWMutex // guards closed against in-flight batch enqueues
+	mu     sync.Mutex
 	closed bool
+	sends  sync.WaitGroup // running Sends; Close waits for them
 }
 
 var (
@@ -128,11 +129,10 @@ func (c *Client) Send(ctx context.Context, events ...Event) error {
 	if c == nil {
 		return nil
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock() // held only across the non-blocking enqueue, never I/O
-	if c.closed {
+	if !c.begin() {
 		return ErrClosed
 	}
+	defer c.sends.Done()
 	items, err := c.encode(ctx, events)
 	if err != nil || len(items) == 0 {
 		return err
@@ -148,17 +148,27 @@ func (c *Client) SendSync(ctx context.Context, events ...Event) error {
 	if c == nil {
 		return nil
 	}
-	c.mu.RLock()
-	closed := c.closed
-	c.mu.RUnlock()
-	if closed {
+	if !c.begin() {
 		return ErrClosed
 	}
+	defer c.sends.Done()
 	items, err := c.encode(ctx, events)
 	if err != nil || len(items) == 0 {
 		return err
 	}
 	return c.sendItems(ctx, items)
+}
+
+// begin registers a running Send, to be ended with sends.Done. It reports
+// false once the client is closed.
+func (c *Client) begin() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.sends.Add(1)
+	return true
 }
 
 // Fingerprint returns Hash(HMACKey, value), or "" without a key.
@@ -178,8 +188,9 @@ func (c *Client) Flush(ctx context.Context) error {
 	return c.batch.flush(ctx)
 }
 
-// Close drains the batch buffer (ModeBatch) and releases the connection.
-// Send fails with ErrClosed afterwards.
+// Close waits for running Sends, drains the batch buffer (ModeBatch) and
+// releases the connection, which cuts off whatever is still running when ctx
+// ends. Send fails with ErrClosed afterwards.
 func (c *Client) Close(ctx context.Context) error {
 	if c == nil {
 		return nil
@@ -191,14 +202,26 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 	c.closed = true
 	c.mu.Unlock()
-	var drainErr error
+	drainErr := waitFor(ctx, &c.sends)
 	if c.batch != nil {
-		drainErr = c.batch.close(ctx)
+		drainErr = errors.Join(drainErr, c.batch.close(ctx))
 	}
 	if err := c.exp.close(); err != nil {
 		return errors.Join(drainErr, fmt.Errorf("auditlog: close: %w", err))
 	}
 	return drainErr
+}
+
+// waitFor waits for wg, at most until ctx ends.
+func waitFor(ctx context.Context, wg *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("auditlog: close: sends still running: %w", ctx.Err())
+	}
 }
 
 // encode validates and encodes events; if any is invalid, none is returned.
