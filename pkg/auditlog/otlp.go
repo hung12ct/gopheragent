@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -63,6 +64,34 @@ type item struct {
 	sc                 trace.SpanContext
 }
 
+// maxRequestBytes is where a request is cut, well under the 4 MiB that gRPC
+// receivers take by default. One larger event still goes out on its own.
+const maxRequestBytes = 1 << 20
+
+// size estimates the item's share of a request: its text plus the IDs,
+// signature and keys around it.
+func (it *item) size() int { return len(it.body) + len(it.tenant) + 768 }
+
+// splitItems cuts items into requests of at most maxRequestBytes.
+func splitItems(items []item) iter.Seq[[]item] {
+	return func(yield func([]item) bool) {
+		start, size := 0, 0
+		for i := range items {
+			n := items[i].size()
+			if i > start && size+n > maxRequestBytes {
+				if !yield(items[start:i]) {
+					return
+				}
+				start, size = i, 0
+			}
+			size += n
+		}
+		if start < len(items) {
+			yield(items[start:])
+		}
+	}
+}
+
 // encodeEvents validates and encodes events, reporting every bad one.
 func encodeEvents(ctx context.Context, events []Event, now time.Time) ([]item, error) {
 	sc := trace.SpanContextFromContext(ctx)
@@ -97,6 +126,9 @@ func encodeEvent(e Event, now time.Time) (item, error) {
 	body, err := eventJSON(e, at)
 	if err != nil {
 		return item{}, fmt.Errorf("%w: %w", ErrInvalidEvent, err)
+	}
+	if len(body) > maxBodyLen {
+		return item{}, fmt.Errorf("%w: %s is %d bytes encoded, max %d", ErrInvalidEvent, e.Kind(), len(body), maxBodyLen)
 	}
 	return item{
 		kind: e.Kind(), name: EventName(e),

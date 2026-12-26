@@ -190,3 +190,28 @@ func TestBatch_PayloadIsFixedAtSend(t *testing.T) {
 		t.Fatalf("body = %s", body)
 	}
 }
+
+func largeEvent(n int) Custom {
+	return Custom{Common: Common{TenantID: "acme"}, Name: "x", Payload: map[string]any{"v": strings.Repeat("a", n)}}
+}
+
+// gRPC receivers refuse messages over 4 MiB by default.
+func TestClient_LargeEventsAreSplitAcrossRequests(t *testing.T) {
+	for _, mode := range []Mode{ModeBatch, ModeBlocking} {
+		r := &logsReceiver{}
+		c := newTestClient(t, Config{Endpoint: startGRPCReceiver(t, r), Insecure: true, HMACKey: testKey, Mode: mode, Batch: BatchConfig{MaxWait: time.Hour}})
+		events := make([]Event, 12)
+		for i := range events {
+			events[i] = largeEvent(500 << 10)
+		}
+		if err := errors.Join(c.Send(context.Background(), events...), c.Flush(context.Background())); err != nil {
+			t.Fatalf("mode %d: %v", mode, err)
+		}
+		if n := len(r.records()); n != len(events) {
+			t.Fatalf("mode %d: delivered %d of %d", mode, n, len(events))
+		}
+		if err := c.Send(context.Background(), largeEvent(2<<20)); !errors.Is(err, ErrInvalidEvent) {
+			t.Fatalf("mode %d: a 2 MiB event: err = %v, want ErrInvalidEvent", mode, err)
+		}
+	}
+}

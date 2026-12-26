@@ -201,8 +201,25 @@ func (c *Client) encode(ctx context.Context, events []Event) ([]item, error) {
 	return items, err
 }
 
-// sendItems exports one request, recording the outcome.
+// sendItems exports items, split into requests a collector accepts. The first
+// failure ends it: the events not yet sent are counted as failed.
 func (c *Client) sendItems(ctx context.Context, items []item) error {
+	sent := 0
+	for part := range splitItems(items) {
+		if err := c.sendRequest(ctx, part); err != nil {
+			c.metrics.countItems(ctx, items[sent+len(part):], resultFailed)
+			if sent > 0 {
+				err = fmt.Errorf("auditlog: %d of %d events were sent: %w", sent, len(items), err)
+			}
+			return err
+		}
+		sent += len(part)
+	}
+	return nil
+}
+
+// sendRequest exports one request, recording the outcome.
+func (c *Client) sendRequest(ctx context.Context, items []item) error {
 	recs := make([]*logspb.LogRecord, len(items))
 	for i, it := range items {
 		recs[i] = c.enc.record(it)

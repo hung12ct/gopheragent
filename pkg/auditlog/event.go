@@ -23,6 +23,7 @@ const (
 	maxTextLen      = 4096
 	maxContextPairs = 32
 	maxListLen      = 64
+	maxBodyLen      = 1 << 20 // the encoded event
 )
 
 // Common is embedded in every event: who acted, for which tenant, and when.

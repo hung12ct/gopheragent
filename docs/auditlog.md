@@ -137,7 +137,9 @@ Every event embeds `Common` — `tenant_id` (required), `actor_id`,
 `impersonator_id`, `source_ips`, `app_id`, `session_id`, `context`, `time` —
 and is validated before sending (required fields, enums, length limits). An
 invalid event fails at your boundary with `ErrInvalidEvent`; if any event in a
-`Send` is invalid, none is sent.
+`Send` is invalid, none is sent. An event may be at most 1 MiB once encoded, and
+one `Send` over about 1 MiB goes out as several requests, so its error may come
+after some events were written (it says how many).
 
 | Event | Records |
 |---|---|
@@ -169,7 +171,7 @@ err := c.Send(ctx, auditlog.DataModification{
 
 `ModeBatch` validates and encodes synchronously — an invalid event, or a payload
 that has no JSON form, still fails at `Send` with `ErrInvalidEvent` — then a single background worker exports up to `Batch.MaxBatch` (400)
-records per request, or whatever is queued after `Batch.MaxWait` (1s). The
+records or about 1 MiB per request, or whatever is queued after `Batch.MaxWait` (1s). The
 queue holds `Batch.BufferSize` (10000) events; beyond that `Send` **drops and
 returns `ErrBufferFull`**, and the drop is counted. Export failures go to
 `Config.OnError`. A crash loses what is queued, so `Flush` at checkpoints and
