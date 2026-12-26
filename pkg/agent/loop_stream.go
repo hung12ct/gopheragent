@@ -956,12 +956,13 @@ func latestUserMessage(msgs []history.Message) string {
 }
 
 // estimateTokens returns a rough token count using the 4-chars/token heuristic,
-// plus a flat cost per image part (see estimatePartTokens).
+// plus a flat cost per image part (see estimatePartTokens). Provider state is
+// counted because it is sent back too: a turn's reasoning can outweigh its answer.
 // Accurate within ~20% for English text; sufficient for MaxTokenBudget enforcement.
 func estimateTokens(msgs []history.Message) int {
 	var total int
 	for _, m := range msgs {
-		total += len(m.Content)/4 + estimatePartTokens(m.Parts)
+		total += len(m.Content)/4 + len(m.ProviderMeta)/4 + estimatePartTokens(m.Parts)
 		for _, tc := range m.ToolCalls {
 			total += len(tc.Arguments) / 4
 		}
