@@ -10,6 +10,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // skillFileName is matched byte-exactly against directory entries rather
@@ -363,6 +364,9 @@ func collectFiles(fsys fs.FS, dir string, entries []fs.DirEntry, cfg config) []s
 				return
 			}
 			name := e.Name()
+			if strings.ContainsFunc(name, breaksLine) {
+				continue
+			}
 			full := path.Join(sub, name)
 			if e.IsDir() {
 				if _, skip := cfg.skipDirs[name]; skip || depth >= cfg.maxDepth {
@@ -391,6 +395,12 @@ func collectFiles(fsys fs.FS, dir string, entries []fs.DirEntry, cfg config) []s
 	walk(dir, entries, 0)
 	sort.Strings(files)
 	return files
+}
+
+// breaksLine reports whether r could end the line a file name is listed on,
+// letting the name go on as text of its own in the model's context.
+func breaksLine(r rune) bool {
+	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
 }
 
 // relTo returns full expressed relative to dir, using forward slashes.

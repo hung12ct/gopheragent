@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/skills"
@@ -203,10 +204,13 @@ func readSkill(set *skills.Set, name string, want skills.Trust) (tools.Result, e
 // wrapSkillBody frames the instructions so the model can tell where they
 // start and stop, and lists the skill's bundled files without reading any
 // of them — that is the whole point of tier three.
+//
+// A closing tag inside the body is escaped: text after it would otherwise
+// read as coming from the host rather than from the skill.
 func wrapSkillBody(sk skills.Skill, body string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<skill name=%q>\n", sk.Name)
-	b.WriteString(body)
+	b.WriteString(escapeSkillClose(body))
 	if !strings.HasSuffix(body, "\n") {
 		b.WriteByte('\n')
 	}
@@ -215,13 +219,21 @@ func wrapSkillBody(sk skills.Skill, body string) string {
 		b.WriteString(fileToolFor(sk.Trust))
 		b.WriteString(" only if the instructions above call for it.\">\n")
 		for _, f := range sk.Files {
-			b.WriteString(f)
+			b.WriteString(escapeSkillClose(f))
 			b.WriteByte('\n')
 		}
 		b.WriteString("</skill_files>\n")
 	}
 	b.WriteString("</skill>")
 	return b.String()
+}
+
+// skillClose matches the start of any closing tag of the frame, as loosely
+// as a model might read it. It covers </skill_files> as well.
+var skillClose = regexp.MustCompile(`(?i)<(\s*/\s*skill)`)
+
+func escapeSkillClose(s string) string {
+	return skillClose.ReplaceAllString(s, "&lt;$1")
 }
 
 // readSkillFile serves one bundled resource, refusing a skill whose trust
