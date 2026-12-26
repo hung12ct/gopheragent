@@ -23,7 +23,9 @@ type Task struct {
 	Turns []Turn
 	// Trials overrides Suite.Trials for this task (0 = inherit).
 	Trials int
-	// Timeout bounds one whole trial (all turns). 0 = inherit Suite.Timeout.
+	// Timeout bounds the agent over one whole trial (all turns). Grading does
+	// not count: each turn's graders get the same time again, for themselves.
+	// 0 = inherit Suite.Timeout.
 	Timeout time.Duration
 	// Policy decides pass/fail across graders and trials.
 	Policy PassPolicy

@@ -29,8 +29,8 @@ type Runner struct {
 // returns the aggregated report. The returned error covers harness failures
 // only (nil factory, a suite without tasks, a task without turns or a unique ID); task and grader failures live in the
 // report. Grader panics are recovered into Grade.Err, which makes the task
-// an error. A cancelled ctx leaves later trials marked ctx-terminated but still
-// emits a partial report.
+// an error. A cancelled ctx makes the trials it cut short errors but still
+// emits a full report.
 func (r *Runner) RunSuite(ctx context.Context, s Suite) (*SuiteReport, error) {
 	if r.NewTarget == nil {
 		return nil, fmt.Errorf("eval: RunSuite: NewTarget factory is nil")
@@ -83,42 +83,66 @@ func (r *Runner) dispatch(ctx context.Context, s Suite, results [][]TrialReport)
 }
 
 // runTrial executes one trial: build a fresh target, run every turn on a
-// shared session, grade each turn, and combine into a TrialReport.
+// shared session, then grade the turns and combine them into a TrialReport.
+// Grading waits for the last turn, so a slow judge takes no time from the agent.
 func (r *Runner) runTrial(ctx context.Context, s Suite, task Task, trial int) TrialReport {
 	out := TrialReport{TaskID: task.ID, Trial: trial, TerminatedBy: "done"}
-	trialCtx := ctx
-	if to := effectiveTimeout(task, s); to > 0 {
-		var cancel context.CancelFunc
-		trialCtx, cancel = context.WithTimeout(ctx, to)
-		defer cancel()
-	}
-	target, err := r.NewTarget(trialCtx, task.ID, trial)
+	timeout := effectiveTimeout(task, s)
+	transcripts, err := r.runTurns(ctx, s, task, trial, timeout)
 	if err != nil {
-		out.Error = fmt.Sprintf("factory: %v", err)
-		out.settle()
-		return out
+		out.Error = err.Error()
 	}
-	sessionKey := fmt.Sprintf("eval/%s/%s/trial-%d", s.Name, task.ID, trial)
-	for i, turn := range task.Turns {
-		tr := Capture(trialCtx, target, sessionKey, turn.message(), r.Capture)
-		tr.TaskID, tr.Trial, tr.TurnIndex = task.ID, trial, i
-		if r.OnTranscript != nil {
-			r.OnTranscript(tr)
-		}
+	for i, tr := range transcripts {
 		out.addTurn(tr)
-		out.Turns[i].grade(trialCtx, tr, turn.Graders, task.Policy)
+		out.Turns[i].grade(ctx, tr, task.Turns[i].Graders, task.Policy, timeout)
 	}
 	out.settle()
 	return out
 }
 
-// grade runs a turn's graders (panic-safe) and applies the pass policy.
-func (r *TurnReport) grade(ctx context.Context, tr *Transcript, graders []Grader, policy PassPolicy) {
+// runTurns runs a trial's turns within timeout. The transcripts it returns
+// with an error are those of the turns that did run.
+func (r *Runner) runTurns(ctx context.Context, s Suite, task Task, trial int, timeout time.Duration) ([]*Transcript, error) {
+	ctx, cancel := withTimeout(ctx, timeout)
+	defer cancel()
+	target, err := r.NewTarget(ctx, task.ID, trial)
+	if err != nil {
+		return nil, fmt.Errorf("factory: %w", err)
+	}
+	sessionKey := fmt.Sprintf("eval/%s/%s/trial-%d", s.Name, task.ID, trial)
+	out := make([]*Transcript, 0, len(task.Turns))
+	for i, turn := range task.Turns {
+		if err := ctx.Err(); err != nil {
+			return out, fmt.Errorf("stopped before turn %d of %d: %w", i, len(task.Turns), err)
+		}
+		tr := Capture(ctx, target, sessionKey, turn.message(), r.Capture)
+		tr.TaskID, tr.Trial, tr.TurnIndex = task.ID, trial, i
+		if r.OnTranscript != nil {
+			r.OnTranscript(tr)
+		}
+		out = append(out, tr)
+	}
+	return out, nil
+}
+
+// grade runs a turn's graders (panic-safe), which together get timeout, and
+// applies the pass policy.
+func (r *TurnReport) grade(ctx context.Context, tr *Transcript, graders []Grader, policy PassPolicy, timeout time.Duration) {
+	ctx, cancel := withTimeout(ctx, timeout)
+	defer cancel()
 	for _, g := range graders {
 		r.Grades = append(r.Grades, safeGrade(ctx, g, tr))
 	}
 	r.Outcome = turnOutcome(r.Grades, tr, policy)
 	r.Pass = r.Outcome == OutcomePassed
+}
+
+// withTimeout is context.WithTimeout, where a timeout of 0 means none.
+func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
 }
 
 // safeGrade calls a grader, converting a panic into a Grade carrying Err, and

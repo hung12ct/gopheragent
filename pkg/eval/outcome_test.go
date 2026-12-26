@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"iter"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/llm/llmfake"
 )
@@ -189,6 +193,61 @@ func TestRunSuiteBrokenJudgeIsAnError(t *testing.T) {
 	if !strings.Contains(buf.String(), "401 judge key") {
 		t.Fatalf("JSON report lacks the grader's error:\n%s", buf.String())
 	}
+}
+
+// sleeper is a Target whose every turn takes d, or ends with its context.
+type sleeper struct{ d time.Duration }
+
+func (s sleeper) Run(ctx context.Context, _ string, _ history.Message) iter.Seq[agent.StreamEvent] {
+	return func(yield func(agent.StreamEvent) bool) {
+		select {
+		case <-time.After(s.d):
+			yield(agent.Event(agent.ContentEvent{Text: "ok"}))
+		case <-ctx.Done():
+			yield(agent.Event(agent.ErrorEvent{Err: ctx.Err()}))
+		}
+	}
+}
+
+func TestRunSuiteTimeoutIsTheAgentsAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slowJudge := GraderFunc("slow", func(ctx context.Context, _ *Transcript) Grade {
+			select {
+			case <-time.After(20 * time.Second):
+				return Grade{Pass: true, Score: 1}
+			case <-ctx.Done():
+				return Grade{Err: ctx.Err()}
+			}
+		})
+		turn := Turn{Input: history.Message{Content: "q"}, Graders: []Grader{slowJudge}}
+		run := func(d time.Duration, g Grader) TaskReport {
+			turn.Graders = []Grader{g}
+			r := &Runner{NewTarget: func(context.Context, string, int) (Target, error) { return sleeper{d}, nil }}
+			rep, err := r.RunSuite(t.Context(), Suite{Name: "s", Timeout: 30 * time.Second,
+				Tasks: []Task{{ID: "t", Turns: []Turn{turn, turn}}}})
+			if err != nil {
+				t.Fatalf("RunSuite: %v", err)
+			}
+			return rep.Tasks[0]
+		}
+		// 28 s of agent and 40 s of judge under a 30 s timeout.
+		if got := run(14*time.Second, slowJudge); got.Outcome != OutcomePassed {
+			t.Fatalf("outcome = %q: %v", got.Outcome, problems(got))
+		}
+		// The agent runs out in turn 0: turn 1 is not run on a dead context.
+		got := run(time.Minute, slowJudge)
+		if got.Outcome != OutcomeError || len(got.Trials[0].Turns) != 1 || !strings.Contains(got.Trials[0].Error, "before turn 1") {
+			t.Fatalf("outcome = %q, trial = %+v", got.Outcome, got.Trials[0])
+		}
+		// A judge that hangs is cut off.
+		hang := GraderFunc("hang", func(ctx context.Context, _ *Transcript) Grade {
+			<-ctx.Done()
+			return Grade{Err: ctx.Err()}
+		})
+		if got := run(time.Second, hang); got.Outcome != OutcomeError {
+			t.Fatalf("outcome = %q", got.Outcome)
+		}
+	})
 }
 
 func TestSummarizeAllInconclusiveIsBelowThreshold(t *testing.T) {

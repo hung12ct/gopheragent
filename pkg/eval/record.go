@@ -73,7 +73,7 @@ func GradeRecorded(ctx context.Context, s Suite, ts []*Transcript) (*SuiteReport
 	byTask := indexTranscripts(ts)
 	rep := &SuiteReport{Suite: s.Name, StartedAt: start, Tasks: make([]TaskReport, len(s.Tasks))}
 	for ti, task := range s.Tasks {
-		rep.Tasks[ti] = regradeTask(ctx, task, effectiveTrials(task, s), byTask[task.ID])
+		rep.Tasks[ti] = regradeTask(ctx, s, task, byTask[task.ID])
 	}
 	rep.Summary = summarize(rep.Tasks, s.PassRateThreshold, time.Since(start))
 	return rep, nil
@@ -94,11 +94,11 @@ func indexTranscripts(ts []*Transcript) map[string]map[int][]*Transcript {
 }
 
 // regradeTask rebuilds a TaskReport from stored transcripts, in ascending
-// trial order for deterministic output. Trials 1..want are always reported,
-// recorded or not.
-func regradeTask(ctx context.Context, task Task, want int, byTrial map[int][]*Transcript) TaskReport {
+// trial order for deterministic output. The suite's trials are always
+// reported, recorded or not.
+func regradeTask(ctx context.Context, s Suite, task Task, byTrial map[int][]*Transcript) TaskReport {
 	nums := slices.Collect(maps.Keys(byTrial))
-	for n := 1; n <= want; n++ {
+	for n := 1; n <= effectiveTrials(task, s); n++ {
 		if _, ok := byTrial[n]; !ok {
 			nums = append(nums, n)
 		}
@@ -106,13 +106,13 @@ func regradeTask(ctx context.Context, task Task, want int, byTrial map[int][]*Tr
 	slices.Sort(nums)
 	trials := make([]TrialReport, 0, len(nums))
 	for _, n := range nums {
-		trials = append(trials, regradeTrial(ctx, task, n, byTrial[n]))
+		trials = append(trials, regradeTrial(ctx, task, n, byTrial[n], effectiveTimeout(task, s)))
 	}
 	return aggregateTask(task, trials)
 }
 
 // regradeTrial re-grades one trial's turns from stored transcripts.
-func regradeTrial(ctx context.Context, task Task, trialNum int, turns []*Transcript) TrialReport {
+func regradeTrial(ctx context.Context, task Task, trialNum int, turns []*Transcript, timeout time.Duration) TrialReport {
 	slices.SortStableFunc(turns, func(a, b *Transcript) int { return cmp.Compare(a.TurnIndex, b.TurnIndex) })
 	out := TrialReport{TaskID: task.ID, Trial: trialNum, TerminatedBy: "done", Error: checkRecording(task, turns)}
 	for i, tr := range turns {
@@ -121,7 +121,7 @@ func regradeTrial(ctx context.Context, task Task, trialNum int, turns []*Transcr
 			graders = task.Turns[tr.TurnIndex].Graders
 		}
 		out.addTurn(tr)
-		out.Turns[i].grade(ctx, tr, graders, task.Policy)
+		out.Turns[i].grade(ctx, tr, graders, task.Policy, timeout)
 	}
 	out.settle()
 	return out
