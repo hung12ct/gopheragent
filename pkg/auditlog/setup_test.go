@@ -17,7 +17,9 @@ import (
 )
 
 func TestConfigFromEnv(t *testing.T) {
-	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	env := func(m map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
+	}
 
 	if _, ok, err := configFromEnv(env(nil)); ok || err != nil {
 		t.Fatalf("no endpoint must mean disabled, no error: ok=%v err=%v", ok, err)
@@ -192,5 +194,18 @@ func TestInstrument_WarnsAboutToolsRegisteredAfterIt(t *testing.T) {
 	_, _ = loop.RunIteration(context.Background(), "s", "q")
 	if !strings.Contains(buf.String(), "auditlog: [tool refund] attached after Instrument") {
 		t.Fatalf("no late-registration warning: %q", buf.String())
+	}
+}
+
+// A secret that failed to mount leaves its variable set and empty: starting
+// without signatures must not look like a choice.
+func TestFromEnv_RefusesAnEmptyHMACKey(t *testing.T) {
+	t.Setenv(EnvEndpoint, "c:4317")
+	t.Setenv(EnvInsecure, "true")
+	t.Setenv(EnvHMACKey, "")
+	c, err := FromEnv(context.Background())
+	if err == nil || !strings.Contains(err.Error(), EnvHMACKey) {
+		_ = c.Close(context.Background())
+		t.Fatalf("err = %v, want one naming %s", err, EnvHMACKey)
 	}
 }

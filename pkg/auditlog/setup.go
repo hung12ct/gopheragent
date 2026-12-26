@@ -47,7 +47,7 @@ const (
 //	defer audit.Close(ctx)
 //	audit.Instrument(loop)
 func FromEnv(ctx context.Context) (*Client, error) {
-	cfg, ok, err := configFromEnv(os.Getenv)
+	cfg, ok, err := configFromEnv(os.LookupEnv)
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -55,7 +55,8 @@ func FromEnv(ctx context.Context) (*Client, error) {
 	return New(ctx, cfg)
 }
 
-func configFromEnv(getenv func(string) string) (Config, bool, error) {
+func configFromEnv(lookup func(string) (string, bool)) (Config, bool, error) {
+	getenv := func(key string) string { v, _ := lookup(key); return v }
 	cfg := Config{Endpoint: strings.TrimSpace(getenv(EnvEndpoint))}
 	if cfg.Endpoint == "" {
 		if v := getenv(EnvRequired); v != "" {
@@ -73,7 +74,12 @@ func configFromEnv(getenv func(string) string) (Config, bool, error) {
 	cfg.ServiceName = firstSet(getenv(EnvServiceName), getenv("OTEL_SERVICE_NAME"), "gopheragent")
 	cfg.DefaultTenantID = firstSet(getenv(EnvTenantID), "default")
 	cfg.CAFile, cfg.CertFile, cfg.KeyFile = getenv(EnvCAFile), getenv(EnvCertFile), getenv(EnvKeyFile)
-	if k := getenv(EnvHMACKey); k != "" {
+	if k, set := lookup(EnvHMACKey); set {
+		// Often a secret that failed to mount. Unset the variable to run
+		// without signatures.
+		if k == "" {
+			return cfg, false, fmt.Errorf("auditlog: %s is set but empty", EnvHMACKey)
+		}
 		cfg.HMACKey = []byte(k)
 	}
 	if v := getenv(EnvInsecure); v != "" {
