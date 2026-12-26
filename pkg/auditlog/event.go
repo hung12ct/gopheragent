@@ -1,9 +1,12 @@
 package auditlog
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"time"
 )
 
@@ -55,6 +58,9 @@ type Event interface {
 	// ErrInvalidEvent.
 	Validate() error
 	common() Common
+	// snapshot returns a copy, timed at if it has no time, that shares nothing
+	// the caller may still change. For a delivery that outlives its Send.
+	snapshot(at time.Time) (Event, error)
 }
 
 // EventName is the OTLP event name for e: "gopheragent.audit.<Kind>.v1".
@@ -189,6 +195,67 @@ func (e DataAccess) common() Common          { return e.Common }
 func (e DataModification) common() Common    { return e.Common }
 func (e ConfigurationChange) common() Common { return e.Common }
 func (e Custom) common() Common              { return e.Common }
+
+func (c Common) snapshot(at time.Time) Common {
+	if c.Time.IsZero() {
+		c.Time = at
+	}
+	c.SourceIPs, c.Context = slices.Clone(c.SourceIPs), maps.Clone(c.Context)
+	return c
+}
+
+func (e ToolInvocation) snapshot(at time.Time) (Event, error) {
+	e.Common = e.Common.snapshot(at)
+	return e, nil
+}
+
+func (e ApprovalDecision) snapshot(at time.Time) (Event, error) {
+	e.Common = e.Common.snapshot(at)
+	return e, nil
+}
+
+func (e PolicyDecision) snapshot(at time.Time) (Event, error) {
+	e.Common = e.Common.snapshot(at)
+	return e, nil
+}
+
+func (e SecurityViolation) snapshot(at time.Time) (Event, error) {
+	e.Common = e.Common.snapshot(at)
+	return e, nil
+}
+
+func (e DataAccess) snapshot(at time.Time) (Event, error) {
+	e.Common, e.Fields = e.Common.snapshot(at), slices.Clone(e.Fields)
+	return e, nil
+}
+
+func (e DataModification) snapshot(at time.Time) (Event, error) {
+	e.Common, e.Changes = e.Common.snapshot(at), slices.Clone(e.Changes)
+	return e, nil
+}
+
+func (e ConfigurationChange) snapshot(at time.Time) (Event, error) {
+	e.Common, e.Changes = e.Common.snapshot(at), slices.Clone(e.Changes)
+	return e, nil
+}
+
+// snapshot encodes the payload's values, which may hold anything.
+func (e Custom) snapshot(at time.Time) (Event, error) {
+	e.Common = e.Common.snapshot(at)
+	if e.Payload == nil {
+		return e, nil
+	}
+	payload := make(map[string]any, len(e.Payload))
+	for k, v := range e.Payload {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, fmt.Errorf("%w: Custom.payload[%s]: %w", ErrInvalidEvent, k, err)
+		}
+		payload[k] = json.RawMessage(raw)
+	}
+	e.Payload = payload
+	return e, nil
+}
 
 func (e ToolInvocation) Validate() error {
 	v := newValidator(e)

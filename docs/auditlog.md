@@ -179,14 +179,22 @@ returns `ErrBufferFull`**, and the drop is counted. Export failures go to
 `Config.OnError`. A crash loses what is queued, so `Flush` at checkpoints and
 always `Close` (which drains). `SendSync` bypasses the queue in either mode.
 
-**Two destinations.** `Multi(a, b)` sends to both in parallel and succeeds when
-at least one does, so one outage doesn't lose the trail; `MultiAll` requires
-both. `NewJSONLWriter(w)` is a local destination writing one JSON line per
-event:
+**Two destinations.** `Multi(a, b)` sends to both in parallel and returns at the
+first one that has the events, so an outage neither loses the trail nor slows
+the agent down; `MultiAll` waits for both and requires both. `NewJSONLWriter(w)`
+is a local destination writing one JSON line per event:
 
 ```go
 audit := auditlog.Multi(collectorClient, auditlog.NewJSONLWriter(file))
+audit.OnError = func(ctx context.Context, err error) { alert(err) } // default: log
+defer collectorClient.Close(ctx)
+defer audit.Close(ctx) // runs first: waits for deliveries still on their way
 ```
+
+`OnError` hears of every copy that was not kept although `Send` succeeded: a
+collector that is down does not look healthy because the local file works. A
+destination with 256 deliveries still running is skipped, and each skip
+reported, until it catches up.
 
 ## Integrity: fingerprints, signatures, verification
 
