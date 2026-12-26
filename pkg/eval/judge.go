@@ -81,10 +81,12 @@ func (j *Judge) Grade(ctx context.Context, tr *Transcript) Grade {
 	}
 	var passes, fails, unknowns, scoreN int
 	var scoreSum float64
+	var usage agent.TokenUsage
 	var lastErr error
 	var passReason, failReason, unknownReason string
 	for i := 0; i < samples; i++ {
-		v, err := j.callOnce(ctx, msgs)
+		v, used, err := j.callOnce(ctx, msgs)
+		addUsage(&usage, used)
 		if err != nil {
 			lastErr = err
 			continue
@@ -112,7 +114,9 @@ func (j *Judge) Grade(ctx context.Context, tr *Transcript) Grade {
 	case passes > fails:
 		reason = passReason
 	}
-	return tallyVerdict(name, passes, fails, unknowns, scoreN, scoreSum, reason, lastErr)
+	grade := tallyVerdict(name, passes, fails, unknowns, scoreN, scoreSum, reason, lastErr)
+	grade.Usage = usage
+	return grade
 }
 
 // tallyVerdict converts sample counts into a Grade; reason is one of the side
@@ -134,8 +138,9 @@ func tallyVerdict(name string, passes, fails, unknowns, scoreN int, scoreSum flo
 	return Grade{Grader: name, Pass: pass, Score: score, Reason: strings.TrimSpace(tally)}
 }
 
-// callOnce issues one schema-constrained judge call.
-func (j *Judge) callOnce(ctx context.Context, msgs []history.Message) (judgeVerdict, error) {
+// callOnce issues one schema-constrained judge call. The usage is what it
+// spent, also when the reply was no verdict.
+func (j *Judge) callOnce(ctx context.Context, msgs []history.Message) (judgeVerdict, agent.TokenUsage, error) {
 	req := agent.GenerateJSONRequest{
 		Messages: msgs,
 		Output: agent.StructuredOutput{
@@ -146,10 +151,11 @@ func (j *Judge) callOnce(ctx context.Context, msgs []history.Message) (judgeVerd
 		},
 	}
 	var v judgeVerdict
-	if _, err := agent.GenerateJSONInto(ctx, j.Provider, req, &v); err != nil {
-		return judgeVerdict{}, err
+	res, err := agent.GenerateJSONInto(ctx, j.Provider, req, &v)
+	if err != nil {
+		return judgeVerdict{}, res.Usage, err
 	}
-	return v, nil
+	return v, res.Usage, nil
 }
 
 // judgeSchema builds the verdict JSON schema fresh each call so no caller can

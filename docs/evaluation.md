@@ -8,7 +8,7 @@
   with an `unknown` escape hatch and N-sample majority vote;
 - whether a **human-in-the-loop approval gate** fired for a dangerous tool (or,
   with `NoHITL`, that a safe request did *not* trip one);
-- and reports **cost, tokens, and latency**.
+- and reports **cost, tokens, and latency**, with the judges' own calls apart.
 
 Tasks can be multi-turn conversations sharing one session, run over N trials
 with pass@k / pass^k reported, and executed with bounded concurrency.

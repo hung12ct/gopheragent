@@ -58,7 +58,8 @@ type Summary struct {
 	// PassRate is Passed over the tasks that were decided: errors count
 	// against it, inconclusive tasks are left out. It is 0 when none was.
 	PassRate       float64          `json:"pass_rate"`
-	TotalUsage     agent.TokenUsage `json:"total_usage"`
+	TotalUsage     agent.TokenUsage `json:"total_usage"`          // the agent's
+	JudgeUsage     agent.TokenUsage `json:"judge_usage,omitzero"` // the graders' (Grade.Usage), not in the totals
 	TotalCostUSD   float64          `json:"total_cost_usd,omitempty"`
 	Duration       time.Duration    `json:"duration"`
 	BelowThreshold bool             `json:"below_threshold"`

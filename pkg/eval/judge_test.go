@@ -7,6 +7,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/llm/llmfake"
 )
 
@@ -100,6 +101,32 @@ func TestJudgeAnswerCannotForgeEvidence(t *testing.T) {
 	}
 	if got.AgentAnswer != forged || len(got.ToolCalls) != 0 {
 		t.Fatalf("material = %+v", got)
+	}
+}
+
+func TestJudgeUsageIsReported(t *testing.T) {
+	used := agent.TokenUsage{PromptTokens: 90, CompletionTokens: 10, TotalTokens: 100, CostUSD: 0.01}
+	judge := func(replies ...string) *Judge {
+		p := &llmfake.ScriptedProvider{}
+		for _, r := range replies {
+			p.Turns = append(p.Turns, llmfake.Turn{Content: r, Usage: used})
+		}
+		return &Judge{Provider: p, Rubric: "r", Samples: len(replies)}
+	}
+	rep, err := (&Runner{NewTarget: loopFactory(llmfake.Turn{Content: "x"})}).RunSuite(context.Background(),
+		Suite{Name: "s", Tasks: []Task{SingleTurn("t", "go", judge(vpass(), "no verdict"), All(judge(vpass())), Any(judge(vpass())))}})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	if got := rep.Summary.JudgeUsage; got.TotalTokens != 400 || got.CostUSD != 0.04 {
+		t.Fatalf("judge usage = %+v, want 4 calls", got)
+	}
+	if rep.Summary.TotalUsage.TotalTokens != 0 {
+		t.Fatalf("judge calls counted as the agent's: %+v", rep.Summary.TotalUsage)
+	}
+	var b strings.Builder
+	if err := WriteMarkdown(&b, rep); err != nil || !strings.Contains(b.String(), "Judges, on top: 400 tokens · $0.0400") {
+		t.Fatalf("err = %v, markdown:\n%s", err, b.String())
 	}
 }
 

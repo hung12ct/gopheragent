@@ -179,6 +179,11 @@ func summarize(tasks []TaskReport, threshold float64, dur time.Duration) Summary
 		for _, tr := range t.Trials {
 			addUsage(&sum.TotalUsage, tr.Usage)
 			sum.TotalCostUSD += tr.CostUSD
+			for _, turn := range tr.Turns {
+				for _, g := range turn.Grades {
+					addUsage(&sum.JudgeUsage, g.Usage)
+				}
+			}
 		}
 	}
 	if decided := sum.Tasks - sum.Inconclusive; decided > 0 {

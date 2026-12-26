@@ -24,6 +24,13 @@ func WriteMarkdown(w io.Writer, rep *SuiteReport) error {
 	writeProblemSections(&b, rep)
 	fmt.Fprintf(&b, "\nTotals: %d tokens · $%.4f · %s\n",
 		s.TotalUsage.TotalTokens, s.TotalCostUSD, s.Duration.Round(time.Millisecond))
+	if s.JudgeUsage.TotalTokens > 0 {
+		fmt.Fprintf(&b, "\nJudges, on top: %d tokens", s.JudgeUsage.TotalTokens)
+		if s.JudgeUsage.CostUSD > 0 {
+			fmt.Fprintf(&b, " · $%.4f", s.JudgeUsage.CostUSD)
+		}
+		b.WriteByte('\n')
+	}
 	if s.BelowThreshold {
 		b.WriteString("\n⚠️ Pass rate below threshold.\n")
 	}

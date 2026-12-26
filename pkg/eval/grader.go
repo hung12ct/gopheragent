@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/hung12ct/gopheragent/pkg/agent"
 )
 
 // Grade is one grader's verdict on one Transcript.
@@ -28,6 +30,9 @@ type Grade struct {
 	Err error `json:"-"`
 	// ErrMessage is Err.Error(), for serialization. The runner fills it in.
 	ErrMessage string `json:"error,omitempty"`
+	// Usage is what the grader's own model calls spent; CostUSD is set only
+	// when the provider bills per call.
+	Usage agent.TokenUsage `json:"usage,omitzero"`
 }
 
 // Grader scores one Transcript. Implementations must be safe for concurrent
@@ -175,6 +180,7 @@ func All(gs ...Grader) Grader {
 		out := Grade{Grader: name, Unknown: true, Score: 1}
 		for _, g := range gs {
 			sub := g.Grade(ctx, tr)
+			addUsage(&out.Usage, sub.Usage)
 			switch {
 			case sub.Err != nil:
 				if out.Err == nil {
@@ -182,7 +188,7 @@ func All(gs ...Grader) Grader {
 				}
 			case sub.Unknown:
 			case !sub.Pass:
-				return Grade{Grader: name, Score: min(out.Score, sub.Score), Reason: g.Name() + ": " + sub.Reason}
+				return Grade{Grader: name, Score: min(out.Score, sub.Score), Usage: out.Usage, Reason: g.Name() + ": " + sub.Reason}
 			default:
 				out.Pass, out.Unknown = true, false
 				out.Score = min(out.Score, sub.Score)
@@ -202,6 +208,7 @@ func Any(gs ...Grader) Grader {
 		var reasons []string
 		for _, g := range gs {
 			sub := g.Grade(ctx, tr)
+			addUsage(&out.Usage, sub.Usage)
 			switch {
 			case sub.Err != nil:
 				if out.Err == nil {
@@ -209,7 +216,7 @@ func Any(gs ...Grader) Grader {
 				}
 			case sub.Unknown:
 			case sub.Pass:
-				return Grade{Grader: name, Pass: true, Score: max(out.Score, sub.Score), AcceptsError: sub.AcceptsError}
+				return Grade{Grader: name, Pass: true, Score: max(out.Score, sub.Score), AcceptsError: sub.AcceptsError, Usage: out.Usage}
 			default:
 				out.Unknown = false
 				out.Score = max(out.Score, sub.Score)
@@ -229,10 +236,10 @@ func Any(gs ...Grader) Grader {
 // no sub-grader decided.
 func undecided(g Grade, reason string) Grade {
 	if g.Err != nil {
-		return Grade{Grader: g.Grader, Err: g.Err}
+		return Grade{Grader: g.Grader, Err: g.Err, Usage: g.Usage}
 	}
 	if g.Unknown {
-		return Grade{Grader: g.Grader, Unknown: true, Reason: reason}
+		return Grade{Grader: g.Grader, Unknown: true, Reason: reason, Usage: g.Usage}
 	}
 	return g
 }
