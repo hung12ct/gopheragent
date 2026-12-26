@@ -58,7 +58,8 @@ const scopeName = gasemconv.ScopeName
 // environment variables.
 type Config struct {
 	// ServiceName sets service.name on emitted telemetry. Empty falls back to
-	// "gopheragent" (OTEL_SERVICE_NAME still overrides via the SDK if set).
+	// "gopheragent". OTEL_SERVICE_NAME, or service.name in
+	// OTEL_RESOURCE_ATTRIBUTES, overrides either.
 	ServiceName string
 	// Endpoint overrides OTEL_EXPORTER_OTLP_ENDPOINT as a host:port, e.g.
 	// "localhost:4317" (gRPC) or "localhost:4318" (HTTP). Empty defers to the
@@ -193,10 +194,11 @@ func buildResource(ctx context.Context, cfg Config) (*resource.Resource, error) 
 	if name == "" {
 		name = "gopheragent"
 	}
+	// The last detector wins, so the environment goes last.
 	res, err := resource.New(ctx,
-		resource.WithFromEnv(),
 		resource.WithTelemetrySDK(),
 		resource.WithAttributes(semconv.ServiceName(name)),
+		resource.WithFromEnv(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("otelsetup: build resource: %w", err)

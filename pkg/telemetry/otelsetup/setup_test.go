@@ -140,3 +140,27 @@ func TestSetup_TracingInstallsW3CPropagators(t *testing.T) {
 		t.Fatalf("propagator fields = %v, want traceparent and baggage", fields)
 	}
 }
+
+func TestBuildResource_EnvironmentNamesTheService(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, attrs, cfg, want string
+	}{
+		{name: "variable over config", env: "from-env", cfg: "configured", want: "from-env"},
+		{name: "variable over fallback", env: "from-env", want: "from-env"},
+		{name: "resource attributes over config", attrs: "service.name=from-attrs", cfg: "configured", want: "from-attrs"},
+		{name: "config", cfg: "configured", want: "configured"},
+		{name: "fallback", want: "gopheragent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OTEL_SERVICE_NAME", tc.env)
+			t.Setenv("OTEL_RESOURCE_ATTRIBUTES", tc.attrs)
+			res, err := buildResource(context.Background(), Config{ServiceName: tc.cfg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v, _ := res.Set().Value("service.name"); v.AsString() != tc.want {
+				t.Fatalf("service.name = %q, want %q", v.AsString(), tc.want)
+			}
+		})
+	}
+}
