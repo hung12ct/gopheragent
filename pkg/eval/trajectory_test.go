@@ -2,6 +2,7 @@ package eval
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -69,6 +70,29 @@ func TestTrajectoryPartialCredit(t *testing.T) {
 	}
 	if grade.Score != 0.5 {
 		t.Fatalf("partial credit = %v, want 0.5", grade.Score)
+	}
+}
+
+func TestTrajectoryInOrderPartialCredit(t *testing.T) {
+	cases := []struct {
+		name      string
+		actual    []ToolCallRecord
+		wantScore float64
+		wantFirst string
+	}{
+		{"first missing", calls("x", "b", "c"), 2.0 / 3, "unmatched: a"},
+		{"middle missing", calls("a", "c"), 2.0 / 3, "unmatched: b"},
+		{"last missing", calls("a", "b"), 2.0 / 3, "unmatched: c"},
+		{"late first call", calls("b", "c", "a"), 2.0 / 3, "unmatched: a"},
+		{"no calls", nil, 0, "unmatched: a"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := Trajectory(MatchInOrder, exp("a", "b", "c")).Grade(context.Background(), &Transcript{ToolCalls: tc.actual})
+			if g.Pass || g.Score != tc.wantScore || !strings.Contains(g.Reason, tc.wantFirst) {
+				t.Fatalf("grade = %+v, want score %v and %q", g, tc.wantScore, tc.wantFirst)
+			}
+		})
 	}
 }
 

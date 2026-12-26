@@ -225,15 +225,43 @@ func matchStrict(actual []ToolCallRecord, expected []ExpectedCall) (bool, float6
 }
 
 func matchInOrder(actual []ToolCallRecord, expected []ExpectedCall) (bool, float64, string) {
-	j := 0
-	for _, a := range actual {
-		if j < len(expected) && expected[j].matches(a) {
-			j++
+	matched, missing := longestInOrder(actual, expected)
+	return credit(matched, len(expected), func() string {
+		return fmt.Sprintf("matched %d of %d expected in order; first unmatched: %s", matched, len(expected), expected[missing].Name)
+	})
+}
+
+// longestInOrder returns how many expected calls can be matched in order (the
+// longest common subsequence) and the index of the first one left out, or
+// len(expected) when none is.
+func longestInOrder(actual []ToolCallRecord, expected []ExpectedCall) (matched, missing int) {
+	// best[i][j] is the answer for actual[i:] against expected[j:].
+	best := make([][]int, len(actual)+1)
+	cells := make([]int, (len(actual)+1)*(len(expected)+1))
+	for i := range best {
+		best[i], cells = cells[:len(expected)+1], cells[len(expected)+1:]
+	}
+	for i := len(actual) - 1; i >= 0; i-- {
+		for j := len(expected) - 1; j >= 0; j-- {
+			if expected[j].matches(actual[i]) {
+				best[i][j] = 1 + best[i+1][j+1]
+			} else {
+				best[i][j] = max(best[i+1][j], best[i][j+1])
+			}
 		}
 	}
-	return credit(j, len(expected), func() string {
-		return fmt.Sprintf("matched %d of %d expected in order; first unmatched: %s", j, len(expected), expected[j].Name)
-	})
+	i, j := 0, 0
+	for i < len(actual) && j < len(expected) {
+		switch {
+		case expected[j].matches(actual[i]):
+			i, j = i+1, j+1
+		case best[i+1][j] == best[i][j]:
+			i++
+		default:
+			return best[0][0], j
+		}
+	}
+	return best[0][0], j
 }
 
 func matchUnordered(actual []ToolCallRecord, expected []ExpectedCall) (bool, float64, string) {
