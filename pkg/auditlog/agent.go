@@ -92,7 +92,7 @@ func WithLevel(l Level) Option {
 // action. The outcome record follows execution as usual.
 func WithFailClosed() Option { return func(o *options) { o.failClosed = true } }
 
-// WithAllowDecisions makes AuditPermissions record allow verdicts too, not
+// WithAllowDecisions makes AuditVerdicts record the policy's allow rulings too, not
 // only deny and confirm.
 func WithAllowDecisions() Option { return func(o *options) { o.recordAllow = true } }
 
@@ -269,40 +269,34 @@ func AuditConfirm(inner agent.ConfirmFunc, e Emitter, opts ...Option) agent.Conf
 	}
 }
 
-// AuditPermissions decorates a PermissionChecker so deny and confirm verdicts
-// (and allow, with WithAllowDecisions) are recorded as PolicyDecisions. The
-// verdict itself is never changed.
-func AuditPermissions(inner agent.PermissionChecker, e Emitter, opts ...Option) agent.PermissionChecker {
-	return &auditedPermissions{inner: inner, e: e, o: newOptions(opts)}
-}
-
-type auditedPermissions struct {
-	inner agent.PermissionChecker
-	e     Emitter
-	o     *options
-}
-
-func (p *auditedPermissions) Check(ctx context.Context, toolName, argsJSON string) agent.PermissionDecision {
-	verdict := p.inner.Check(ctx, toolName, argsJSON)
-	var d Decision
-	switch verdict {
-	case agent.PermissionDeny:
-		d = DecisionDeny
-	case agent.PermissionConfirm:
-		d = DecisionConfirm
-	case agent.PermissionAllow:
-		if !p.o.recordAllow {
-			return verdict
+// AuditVerdicts records what was decided about each tool call: the permission
+// policy's deny and confirm rulings (and allow, with WithAllowDecisions) as
+// PolicyDecisions, and approvals given to AgentLoop.Resume as
+// ApprovalDecisions. Those asked through ConfirmHITL are AuditConfirm's, which
+// also covers a tool or sub-agent that asks on its own. A call's records carry
+// its ToolInvocation's call ID. Register it with
+//
+//	loop.VerdictHooks = append(loop.VerdictHooks, auditlog.AuditVerdicts(client))
+func AuditVerdicts(e Emitter, opts ...Option) agent.VerdictHook {
+	o := newOptions(opts)
+	return func(ctx context.Context, v agent.Verdict) {
+		var ev Event
+		tool, callID := shorten(v.Tool, maxToolLen), shorten(v.CallID, maxIDLen)
+		switch {
+		case v.Ruling.Human():
+			if !v.Resumed {
+				return
+			}
+			ev = ApprovalDecision{Common: o.common(ctx), Tool: tool, CallID: callID, Decision: Decision(v.Ruling)}
+		case v.Ruling == agent.RulingAllow && !o.recordAllow:
+			return
+		default:
+			ev = PolicyDecision{Common: o.common(ctx), Tool: tool, CallID: callID, Decision: Decision(v.Ruling)}
 		}
-		d = DecisionAllow
-	default:
-		return verdict // no opinion: nothing decided, nothing to record
+		if err := send(ctx, e, ev); err != nil {
+			o.onError(ctx, fmt.Errorf("auditlog: %s %s record: %w", tool, v.Ruling, err))
+		}
 	}
-	ev := PolicyDecision{Common: p.o.common(ctx), Tool: shorten(toolName, maxToolLen), Decision: d}
-	if err := send(ctx, p.e, ev); err != nil {
-		p.o.onError(ctx, fmt.Errorf("auditlog: %s policy record: %w", toolName, err))
-	}
-	return verdict
 }
 
 // EventHandler records security-relevant loop events: a request rejected by a

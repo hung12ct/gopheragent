@@ -200,35 +200,6 @@ func (p fixedPolicy) Check(context.Context, string, string) agent.PermissionDeci
 	return agent.PermissionDecision(p)
 }
 
-func TestAuditPermissions(t *testing.T) {
-	for _, tc := range []struct {
-		verdict agent.PermissionDecision
-		opts    []Option
-		want    Decision // "" = no record
-	}{
-		{agent.PermissionDeny, nil, DecisionDeny},
-		{agent.PermissionConfirm, nil, DecisionConfirm},
-		{agent.PermissionAllow, nil, ""},
-		{agent.PermissionAllow, []Option{WithAllowDecisions()}, DecisionAllow},
-		{agent.PermissionPrompt, nil, ""},
-	} {
-		f := &fakeEmitter{}
-		p := AuditPermissions(fixedPolicy(tc.verdict), f, tc.opts...)
-		if got := p.Check(actorCtx(), "drop_table", "{}"); got != tc.verdict {
-			t.Fatal("AuditPermissions must not change the verdict")
-		}
-		if tc.want == "" {
-			if len(f.events) != 0 {
-				t.Fatalf("verdict %v recorded unexpectedly", tc.verdict)
-			}
-			continue
-		}
-		if d := f.events[0].(PolicyDecision).Decision; d != tc.want {
-			t.Fatalf("verdict %v recorded as %q, want %q", tc.verdict, d, tc.want)
-		}
-	}
-}
-
 // scriptLLM plays the given turns, then answers.
 type scriptLLM struct {
 	turns []agent.LLMResult
@@ -261,7 +232,8 @@ func TestE2E_AgentLoopAuditTrail(t *testing.T) {
 	}}}}
 	loop := agent.New(history.NewInMemSessionManager("sys"), reg, llm)
 	loop.ConfirmHITL = AuditConfirm(func(context.Context, string, string) bool { return true }, c)
-	loop.Permissions = AuditPermissions(denyTool("drop_table"), c)
+	loop.Permissions = denyTool("drop_table")
+	loop.VerdictHooks = append(loop.VerdictHooks, AuditVerdicts(c))
 	loop.OnEvent(EventHandler(c))
 	loop.BeforeHooks = append(loop.BeforeHooks, func(_ context.Context, _ string, in string) error {
 		if strings.Contains(in, "ignore previous") {

@@ -123,6 +123,7 @@ type ApprovalDecision struct {
 type PolicyDecision struct {
 	Common
 	Tool     string   `json:"tool"`
+	CallID   string   `json:"call_id,omitempty"`
 	Decision Decision `json:"decision"` // allow | deny | confirm
 	Policy   string   `json:"policy,omitempty"`
 }
@@ -280,6 +281,7 @@ func (e ApprovalDecision) Validate() error {
 func (e PolicyDecision) Validate() error {
 	v := newValidator(e)
 	v.required("tool", e.Tool, maxToolLen)
+	v.max("call_id", e.CallID, maxIDLen)
 	v.oneOf("decision", string(e.Decision), DecisionAllow, DecisionDeny, DecisionConfirm)
 	v.max("policy", e.Policy, maxTypeLen)
 	return v.err()

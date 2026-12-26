@@ -14,12 +14,11 @@ import (
 
 // Watch snapshots what Instrument covered and, on the loop's first event —
 // once, so it costs nothing afterwards — logs a warning naming anything
-// attached later: tools, and with hooks, the HITL callback and permission
-// policy. Compared by name, so wrapping a tool in more middleware is not a
+// attached later: tools, and with hooks, the HITL callback. Compared by name, so wrapping a tool in more middleware is not a
 // false alarm.
 func Watch(loop *agent.AgentLoop, component string, hooks bool) {
 	known := names(loop.Tools)
-	hadHITL, hadPerms := loop.ConfirmHITL != nil, loop.Permissions != nil
+	hadHITL := loop.ConfirmHITL != nil
 	var once sync.Once
 	loop.OnEvent(func(context.Context, string, agent.StreamEvent) {
 		once.Do(func() {
@@ -31,9 +30,6 @@ func Watch(loop *agent.AgentLoop, component string, hooks bool) {
 			}
 			if hooks && !hadHITL && loop.ConfirmHITL != nil {
 				late = append(late, "ConfirmHITL")
-			}
-			if hooks && !hadPerms && loop.Permissions != nil {
-				late = append(late, "Permissions")
 			}
 			if len(late) > 0 {
 				log.Printf("[gopheragent] %s: %v attached after Instrument and not covered — call Instrument last", component, late)

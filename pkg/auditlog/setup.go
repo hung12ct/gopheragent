@@ -136,15 +136,16 @@ func firstSet(vals ...string) string {
 }
 
 // Instrument audits an already-built loop in one call: every tool in
-// loop.Tools (ToolMiddleware), the HITL callback (AuditConfirm), the
-// permission policy (AuditPermissions), and hook rejections (EventHandler).
+// loop.Tools (ToolMiddleware), the HITL callback (AuditConfirm),
+// permission rulings and approvals given to Resume (AuditVerdicts), and hook
+// rejections (EventHandler).
 // opts are passed to each, e.g. WithFailClosed or WithPolicy. Records fall
 // back to Config.DefaultTenantID when the ctx carries no Actor.
 //
-// Call it last — after ConfirmHITL, Permissions, and the tools are set; ones
+// Call it last — after ConfirmHITL and the tools are set; ones
 // set afterwards are not audited (a warning names them on the loop's first
 // event). Tools are never double-wrapped, but the
-// callback, policy, and event handler are, so call it once per loop. A nil
+// callback, verdict hook, and event handler are, so call it once per loop. A nil
 // client changes nothing. Returns loop for chaining.
 func (c *Client) Instrument(loop *agent.AgentLoop, opts ...Option) *agent.AgentLoop {
 	if c == nil || loop == nil {
@@ -160,8 +161,6 @@ func (c *Client) Instrument(loop *agent.AgentLoop, opts ...Option) *agent.AgentL
 	if loop.ConfirmHITL != nil {
 		loop.ConfirmHITL = AuditConfirm(loop.ConfirmHITL, c, opts...)
 	}
-	if loop.Permissions != nil {
-		loop.Permissions = AuditPermissions(loop.Permissions, c, opts...)
-	}
+	loop.VerdictHooks = append(loop.VerdictHooks, AuditVerdicts(c, opts...))
 	return loop.OnEvent(EventHandler(c, opts...))
 }

@@ -34,7 +34,7 @@ export GOPHERAGENT_AUDIT_HMAC_KEY=...            # optional: signed records, key
 
 A nil `*Client` is a valid, disabled client — every method is a no-op — so
 the same code runs with auditing on or off. Call `Instrument` last, after
-`ConfirmHITL`, `Permissions`, and the tools are set, and once per loop;
+`ConfirmHITL` and the tools are set, and once per loop;
 anything attached later is named in a log warning on the loop's first event.
 The client's health metrics (`gopheragent.audit.records{result=failed|dropped}`)
 go to the global OTel meter, so with telemetry enabled they need no wiring.
@@ -92,7 +92,7 @@ ctx = auditlog.WithActor(ctx, auditlog.Actor{TenantID: tenant, UserID: user, Sou
 
 reg.Register(tools.Chain(refundTool, auditlog.ToolMiddleware(c)))           // ToolInvocation
 loop.ConfirmHITL = auditlog.AuditConfirm(askHuman, c)                       // ApprovalDecision
-loop.Permissions = auditlog.AuditPermissions(rules, c)                      // PolicyDecision
+loop.VerdictHooks = append(loop.VerdictHooks, auditlog.AuditVerdicts(c))    // PolicyDecision, approvals given to Resume
 loop.OnEvent(auditlog.EventHandler(c))                                      // SecurityViolation (hook rejections)
 ```
 
@@ -106,7 +106,7 @@ the trace of the run that produced it.
 | `WithPolicy(fn)` / `WithLevel(l)` | Per-tool audit level, chosen once at registration (below) |
 | `WithFailClosed()` | Write a `started` record **before** the tool runs — synchronously, even in `ModeBatch` — and refuse to run it if that write fails: no audit record, no action |
 | `WithDefaultTenant(t)` | Tenant for single-tenant deployments with no `Actor` on ctx |
-| `WithAllowDecisions()` | `AuditPermissions` also records allow verdicts |
+| `WithAllowDecisions()` | `AuditVerdicts` also records the policy's allow rulings |
 | `WithErrorHandler(fn)` | Receives write failures the integration cannot return (default: log) |
 
 **Levels** decide how much of a call is recorded — raise them only where the
@@ -125,6 +125,11 @@ auditlog.ToolMiddleware(c, auditlog.WithPolicy(func(d tools.ToolDescriptor) audi
     return auditlog.LevelMetadata
 }))
 ```
+
+The policy ruling, the approval and the run of one call carry the same
+`call_id`, which is also `ToolCallEvent.ID`. A call deferred for approval runs
+under a new one once `Resume` picks it up; the approval given there is recorded
+with the actor on `Resume`'s ctx.
 
 Records of an action's outcome are written on a ctx detached from
 cancellation, so a timed-out approval or a cancelled run is still recorded.
