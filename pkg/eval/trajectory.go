@@ -53,6 +53,11 @@ func (m MatchMode) String() string {
 	}
 }
 
+// acceptsAll reports whether the mode passes any run given n expected calls.
+func (m MatchMode) acceptsAll(n int) bool {
+	return n == 0 && (m == MatchInOrder || m == MatchSubset)
+}
+
 // ArgMatcher validates one tool call's argument JSON. It returns whether the
 // args are acceptable plus a short reason used in failure diffs.
 type ArgMatcher interface {
@@ -218,7 +223,8 @@ type TrajectoryOptions struct {
 
 // Trajectory returns a code-based grader over Transcript.ToolCalls using the
 // given match mode. Score carries partial credit for subsequence/subset modes;
-// Reason carries a positional or set diff on failure.
+// Reason carries a positional or set diff on failure. In-order and subset with
+// no expected calls would pass any run, so they grade with an error.
 func Trajectory(mode MatchMode, calls []ExpectedCall, opts ...TrajectoryOptions) Grader {
 	name := "trajectory:" + mode.String()
 	var o TrajectoryOptions
@@ -226,6 +232,9 @@ func Trajectory(mode MatchMode, calls []ExpectedCall, opts ...TrajectoryOptions)
 		o = opts[0]
 	}
 	return GraderFunc(name, func(_ context.Context, tr *Transcript) Grade {
+		if mode.acceptsAll(len(calls)) {
+			return checksNothing(name)
+		}
 		actual := filterCalls(tr.ToolCalls, o)
 		pass, score, reason := matchTrajectory(mode, actual, calls)
 		return Grade{Grader: name, Pass: pass, Score: score, Reason: reason}

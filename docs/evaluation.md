@@ -30,6 +30,10 @@ A failed run is an error even when its graders pass, since "no tool was called"
 also holds for a run that never started. When a task expects the failure, say so
 with `eval.FailsWith("budget")`, or `fails_with: budget` in YAML.
 
+A suite file is checked when it loads: an unknown field, a task without
+expectations, or a check that any answer would meet (`contains: [""]`,
+`mode: subset` without calls) is refused. In Go such a grader reports an error.
+
 ## Run it two ways
 
 ```go

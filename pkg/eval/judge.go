@@ -66,6 +66,9 @@ func (j *Judge) Grade(ctx context.Context, tr *Transcript) Grade {
 	if j.Provider == nil {
 		return Grade{Grader: name, Err: fmt.Errorf("eval: judge %s: provider is nil", name)}
 	}
+	if strings.TrimSpace(j.Rubric) == "" && blank(j.Rubrics) {
+		return checksNothing(name)
+	}
 	msgs := j.buildMessages(tr)
 	samples := j.Samples
 	if samples < 1 {

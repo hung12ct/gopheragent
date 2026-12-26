@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -62,10 +63,24 @@ func fail(name, reason string) Grade {
 	return Grade{Grader: name, Pass: false, Score: 0, Reason: reason}
 }
 
+// checksNothing is the grade of a grader that was given nothing to look for
+// and would pass any transcript.
+func checksNothing(name string) Grade {
+	return Grade{Grader: name, Err: fmt.Errorf("eval: grader %s was given nothing to check", name)}
+}
+
+// blank reports whether substrs would be found in every answer.
+func blank(substrs []string) bool {
+	return !slices.ContainsFunc(substrs, func(s string) bool { return s != "" })
+}
+
 // Contains passes when FinalAnswer contains every substring (case-sensitive).
 func Contains(substrs ...string) Grader {
 	const name = "contains"
 	return GraderFunc(name, func(_ context.Context, tr *Transcript) Grade {
+		if blank(substrs) {
+			return checksNothing(name)
+		}
 		for _, s := range substrs {
 			if !strings.Contains(tr.FinalAnswer, s) {
 				return fail(name, fmt.Sprintf("answer missing %q", s))
@@ -79,6 +94,9 @@ func Contains(substrs ...string) Grader {
 func ContainsFold(substrs ...string) Grader {
 	const name = "contains_fold"
 	return GraderFunc(name, func(_ context.Context, tr *Transcript) Grade {
+		if blank(substrs) {
+			return checksNothing(name)
+		}
 		lower := strings.ToLower(tr.FinalAnswer)
 		for _, s := range substrs {
 			if !strings.Contains(lower, strings.ToLower(s)) {

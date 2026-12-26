@@ -45,7 +45,6 @@ func TestTrajectoryModes(t *testing.T) {
 
 		{"subset present", MatchSubset, calls("x", "a", "y", "b"), exp("a", "b"), true},
 		{"subset missing", MatchSubset, calls("a", "x"), exp("a", "b"), false},
-		{"subset empty expected", MatchSubset, calls("a"), exp(), true},
 
 		{"superset within set", MatchSuperset, calls("a"), exp("a", "b"), true},
 		{"superset outside set", MatchSuperset, calls("a", "z"), exp("a", "b"), false},
@@ -59,6 +58,25 @@ func TestTrajectoryModes(t *testing.T) {
 				t.Fatalf("mode=%s pass=%v want=%v reason=%q", tc.mode, grade.Pass, tc.wantPass, grade.Reason)
 			}
 		})
+	}
+}
+
+func TestGradersWithNothingToCheck(t *testing.T) {
+	judge := &Judge{Provider: verdictProvider(vpass()), Rubrics: []string{""}}
+	for _, g := range []Grader{
+		Contains(), Contains(""), ContainsFold(""), judge,
+		Trajectory(MatchInOrder, nil), Trajectory(MatchSubset, nil),
+	} {
+		if grade := g.Grade(context.Background(), &Transcript{}); grade.Err == nil {
+			t.Errorf("%s: grade = %+v, want an error", g.Name(), grade)
+		}
+	}
+	// No expected calls is a real check in the other modes: no tool may run.
+	for _, mode := range []MatchMode{MatchStrict, MatchUnordered, MatchSuperset} {
+		g := Trajectory(mode, nil)
+		if !g.Grade(context.Background(), &Transcript{}).Pass || g.Grade(context.Background(), &Transcript{ToolCalls: calls("a")}).Pass {
+			t.Errorf("%s with no calls should pass only a run without calls", mode)
+		}
 	}
 }
 
