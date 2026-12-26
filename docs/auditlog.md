@@ -126,7 +126,10 @@ auditlog.ToolMiddleware(c, auditlog.WithPolicy(func(d tools.ToolDescriptor) audi
 
 Records of an action's outcome are written on a ctx detached from
 cancellation, so a timed-out approval or a cancelled run is still recorded.
-The wrappers never change a verdict or a tool result.
+The wrappers never change a verdict or a tool result. Identifiers they fill in
+(tool, call, session, actor, tenant) that are over a field's limit are cut to
+fit and end in `~` plus part of their hash, so an odd request never costs the
+record.
 
 ## Events
 

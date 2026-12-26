@@ -19,6 +19,7 @@ var ErrInvalidEvent = errors.New("auditlog: invalid event")
 const (
 	maxIDLen        = 256
 	maxTypeLen      = 64
+	maxToolLen      = 128 // the longest name a model API takes
 	maxTextLen      = 4096
 	maxContextPairs = 32
 	maxListLen      = 64
@@ -186,7 +187,7 @@ func (e Custom) common() Common              { return e.Common }
 
 func (e ToolInvocation) Validate() error {
 	v := newValidator(e)
-	v.required("tool", e.Tool, maxTypeLen)
+	v.required("tool", e.Tool, maxToolLen)
 	v.max("call_id", e.CallID, maxIDLen)
 	v.oneOf("outcome", string(e.Outcome), OutcomeStarted, OutcomeSuccess, OutcomeFailure)
 	v.max("error", e.Error, maxTextLen)
@@ -197,7 +198,7 @@ func (e ToolInvocation) Validate() error {
 
 func (e ApprovalDecision) Validate() error {
 	v := newValidator(e)
-	v.required("tool", e.Tool, maxTypeLen)
+	v.required("tool", e.Tool, maxToolLen)
 	v.max("call_id", e.CallID, maxIDLen)
 	v.oneOf("decision", string(e.Decision), DecisionApproved, DecisionDenied, DecisionTimedOut, DecisionCanceled)
 	return v.err()
@@ -205,7 +206,7 @@ func (e ApprovalDecision) Validate() error {
 
 func (e PolicyDecision) Validate() error {
 	v := newValidator(e)
-	v.required("tool", e.Tool, maxTypeLen)
+	v.required("tool", e.Tool, maxToolLen)
 	v.oneOf("decision", string(e.Decision), DecisionAllow, DecisionDeny, DecisionConfirm)
 	v.max("policy", e.Policy, maxTypeLen)
 	return v.err()

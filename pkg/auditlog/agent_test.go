@@ -391,3 +391,37 @@ func TestAuditConfirm_RecordMatchesTheTimedOutGate(t *testing.T) {
 		check(t, f, run(t, f, func(ctx context.Context, _, _ string) bool { <-ctx.Done(); return true }))
 	})
 }
+
+// What the integrations fill in comes from models, MCP servers and request
+// headers: an oversized value must not cost the record, or with fail-closed
+// stop the tool for good.
+func TestToolMiddleware_OversizedIdentifiersKeepTheRecord(t *testing.T) {
+	long := strings.Repeat("x", 300)
+	ips := []string{"", strings.Repeat("1", 100)}
+	for range 100 {
+		ips = append(ips, "10.0.0.1")
+	}
+	ctx := WithActor(context.Background(), Actor{TenantID: long + "a", UserID: long, ImpersonatorID: long, AppID: long, SourceIPs: ips})
+	ctx = tools.WithToolCallID(agent.WithSessionKey(ctx, long), long)
+	for _, name := range []string{strings.Repeat("n", 65), strings.Repeat("n", 128), long} {
+		f := &fakeEmitter{}
+		tool := &stubTool{name: name}
+		if _, err := tools.Chain(tool, ToolMiddleware(f, WithFailClosed())).Execute(ctx, "{}"); err != nil {
+			t.Fatalf("%d-byte name: %v", len(name), err)
+		}
+		if tool.ran != 1 || len(f.events) != 2 {
+			t.Fatalf("%d-byte name: ran=%d records=%d", len(name), tool.ran, len(f.events))
+		}
+		if got := f.events[0].(ToolInvocation).Tool; len(name) <= 128 && got != name {
+			t.Fatalf("a %d-byte name was shortened to %q", len(name), got)
+		}
+	}
+	other := WithActor(context.Background(), Actor{TenantID: long + "b"})
+	f := &fakeEmitter{}
+	for _, c := range []context.Context{ctx, other} {
+		_, _ = tools.Chain(&stubTool{name: "t"}, ToolMiddleware(f)).Execute(c, "{}")
+	}
+	if a, b := f.events[0].common().TenantID, f.events[1].common().TenantID; a == b {
+		t.Fatal("two shortened tenants became one")
+	}
+}

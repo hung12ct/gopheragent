@@ -16,7 +16,7 @@ func TestValidate(t *testing.T) {
 		{"valid tool invocation", ToolInvocation{Common: ok, Tool: "refund", Outcome: OutcomeSuccess}, ""},
 		{"tenant required", ToolInvocation{Tool: "refund", Outcome: OutcomeSuccess}, "tenant_id is required"},
 		{"bad outcome", ToolInvocation{Common: ok, Tool: "refund", Outcome: "maybe"}, "outcome"},
-		{"tool too long", ToolInvocation{Common: ok, Tool: strings.Repeat("x", 65), Outcome: OutcomeSuccess}, "tool is 65 bytes"},
+		{"tool too long", ToolInvocation{Common: ok, Tool: strings.Repeat("x", 129), Outcome: OutcomeSuccess}, "tool is 129 bytes"},
 		{"approval decision enum", ApprovalDecision{Common: ok, Tool: "t", Decision: DecisionAllow}, "decision"},
 		{"policy decision", PolicyDecision{Common: ok, Tool: "t", Decision: DecisionDeny}, ""},
 		{"config change needs changes", ConfigurationChange{Common: ok, ObjectType: "flag", ObjectID: "f1", Outcome: OutcomeSuccess}, "changes is required"},
