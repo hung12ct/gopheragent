@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -178,17 +179,17 @@ func (fm frontmatter) validate() error {
 	if fm.Description == "" {
 		return fmt.Errorf("skills: %s: description is empty", fm.Name)
 	}
-	if len(fm.Description) > MaxDescriptionLen {
+	if utf8.RuneCountInString(fm.Description) > MaxDescriptionLen {
 		return fmt.Errorf("skills: %s: description exceeds %d characters", fm.Name, MaxDescriptionLen)
 	}
-	if len(fm.Compatibility) > MaxCompatibilityLen {
+	if utf8.RuneCountInString(fm.Compatibility) > MaxCompatibilityLen {
 		return fmt.Errorf("skills: %s: compatibility exceeds %d characters", fm.Name, MaxCompatibilityLen)
 	}
 	if len(fm.Metadata) > MaxMetadataKeys {
 		return fmt.Errorf("skills: %s: metadata has %d keys, limit %d", fm.Name, len(fm.Metadata), MaxMetadataKeys)
 	}
 	for k, v := range fm.Metadata {
-		if len(v) > MaxMetadataValueLen {
+		if utf8.RuneCountInString(v) > MaxMetadataValueLen {
 			return fmt.Errorf("skills: %s: metadata %q exceeds %d characters", fm.Name, k, MaxMetadataValueLen)
 		}
 	}

@@ -2,6 +2,7 @@ package skills
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -288,5 +289,21 @@ func TestParseSkillDoc_LenientRefusesBlockScalar(t *testing.T) {
 		if fm, _, _, err := parseSkillDoc(doc, true); err == nil {
 			t.Errorf("%q recovered as description %q", ind, fm.Description)
 		}
+	}
+}
+
+func TestFrontmatterValidate_CountsCharacters(t *testing.T) {
+	fm := frontmatter{
+		Name:          "ok",
+		Description:   strings.Repeat("ệ", MaxDescriptionLen),
+		Compatibility: strings.Repeat("ệ", MaxCompatibilityLen),
+		Metadata:      map[string]string{"k": strings.Repeat("ệ", MaxMetadataValueLen)},
+	}
+	if err := fm.validate(); err != nil {
+		t.Fatalf("limits are in characters: %v", err)
+	}
+	fm.Description += "ệ"
+	if err := fm.validate(); err == nil {
+		t.Fatal("over-length description accepted")
 	}
 }

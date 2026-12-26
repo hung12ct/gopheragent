@@ -272,3 +272,20 @@ func TestSet_ConcurrentReadsAreRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFile_TruncatesAtCharacterBoundary(t *testing.T) {
+	set := mustLoad(t, fstest.MapFS{
+		"alpha/SKILL.md": {Data: []byte(skillDoc("alpha", "A."))},
+		"alpha/vi.txt":   {Data: []byte("abệcd")},
+		"alpha/bin":      {Data: []byte{'a', 0xff, 0xff, 0xff, 0xff}},
+	}, TrustedSource(), MaxResourceBytes(4))
+
+	content, truncated, err := set.File(context.Background(), "alpha", "vi.txt")
+	if err != nil || !truncated || content != "ab" {
+		t.Fatalf("got %q truncated=%v err=%v, want \"ab\"", content, truncated, err)
+	}
+	// Bytes that are not UTF-8 anyway are cut at the limit.
+	if content, _, _ = set.File(context.Background(), "alpha", "bin"); len(content) != 4 {
+		t.Fatalf("binary content cut to %d bytes, want 4", len(content))
+	}
+}
