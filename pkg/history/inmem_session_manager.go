@@ -110,11 +110,7 @@ func (m *InMemSessionManager) evictExpired() {
 	for key := range m.sessions {
 		if t, ok := m.lastUse.Load(key); ok {
 			if now.Sub(t.(time.Time)) > m.TTL {
-				delete(m.sessions, key)
-				delete(m.asyncTasks, key)
-				delete(m.behaviors, key)
-				delete(m.lastSumLen, key)
-				m.lastUse.Delete(key)
+				m.purgeKeyLocked(key)
 			}
 		}
 	}

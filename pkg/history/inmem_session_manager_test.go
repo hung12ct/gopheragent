@@ -235,3 +235,16 @@ func TestInMemSessionManager_FinishAsyncTaskUpdateOnly(t *testing.T) {
 		t.Fatalf("deleted session resurrected: %+v", tasks)
 	}
 }
+
+func TestInMemSessionManager_EvictionDropsEveryMap(t *testing.T) {
+	ctx := context.Background()
+	sm := NewInMemSessionManager("sys").WithTTL(time.Nanosecond)
+	_ = sm.SaveHistory(ctx, "k", []Message{{Role: "user", Content: "hi"}})
+	_ = sm.SetTitle(ctx, "k", "title")
+	_ = sm.SoftDelete(ctx, "k")
+	time.Sleep(time.Millisecond)
+	sm.evictExpired()
+	if n := len(sm.sessions) + len(sm.titles) + len(sm.updatedAt) + len(sm.deletedAt); n != 0 {
+		t.Fatalf("eviction left %d entries behind", n)
+	}
+}
