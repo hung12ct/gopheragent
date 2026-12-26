@@ -130,9 +130,11 @@ type SessionTitler interface {
 // reversible deletion via a tombstone. Backends that only do hard deletes
 // (e.g. ephemeral in-process caches) do not need to implement this.
 type SoftDeletable interface {
-	// SoftDelete marks sessionKey as deleted without removing data; reads
-	// (GetHistory / Query default) treat it as missing, but the row stays
-	// behind so Restore can undo the action. No-op if already deleted.
+	// SoftDelete marks sessionKey as deleted without removing data, so
+	// Restore can undo the action. Query leaves the session out by default,
+	// but History still returns it: a caller that must keep a soft-deleted
+	// conversation out of a run has to check for itself (Query with
+	// IncludeDeleted reports DeletedAt). No-op if already deleted.
 	SoftDelete(ctx context.Context, sessionKey string) error
 	// Restore clears the deletion timestamp set by SoftDelete. No-op if
 	// the session is not soft-deleted.
