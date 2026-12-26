@@ -17,6 +17,9 @@ import (
 type clientConfig struct {
 	baseURL string
 	headers map[string]string
+	// detectCut makes a stream without its terminator fail (see streamDoer).
+	// Only Provider sets it: its reader accepts a finish reason instead.
+	detectCut bool
 }
 
 // Option configures a chat Provider. Both the sampling options
@@ -160,6 +163,9 @@ func (c clientConfig) newClient(apiKey string) (*openai.Client, error) {
 	}
 	if len(c.headers) > 0 {
 		config.HTTPClient = headerDoer{base: config.HTTPClient, headers: c.headers}
+	}
+	if c.detectCut {
+		config.HTTPClient = streamDoer{base: config.HTTPClient}
 	}
 	// go-openai drops response headers from its errors; the doer records
 	// Retry-After for calls that ask for it (see retryafter.WithSlot).
