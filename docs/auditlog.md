@@ -75,7 +75,9 @@ defer c.Close(ctx)
 `Protocol: auditlog.ProtocolHTTP` posts to `/v1/logs` instead of gRPC;
 `Gzip` compresses. Transient failures (gRPC `Unavailable`/`ResourceExhausted`,
 HTTP 429/502/503/504, network errors) are retried with backoff up to
-`MaxAttempts` (default 3), each attempt bounded by `Timeout` (default 10s).
+`MaxAttempts` (default 3), each attempt bounded by `Timeout` (default 10s). A
+collector's `Retry-After` (or gRPC `RetryInfo`) is honored up to `Timeout`.
+Redirects are not followed: they fail the export.
 A collector's **partial rejection is an error** (`ErrRejected`).
 
 Config is validated up front: service identity values are restricted to

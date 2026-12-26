@@ -57,12 +57,21 @@ type Fingerprinter interface {
 	Fingerprint(value string) string
 }
 
-// exporter is one transport. retryable reports whether a failure is
-// transient (worth another attempt).
+// exporter is one transport. A failure worth another attempt is a
+// *transientError.
 type exporter interface {
-	export(ctx context.Context, req *collogspb.ExportLogsServiceRequest) (resp *collogspb.ExportLogsServiceResponse, retryable bool, err error)
+	export(ctx context.Context, req *collogspb.ExportLogsServiceRequest) (*collogspb.ExportLogsServiceResponse, error)
 	close() error
 }
+
+// transientError marks an export failure that may pass on a retry.
+type transientError struct {
+	err   error
+	after time.Duration // the wait the collector asked for; 0: none
+}
+
+func (e *transientError) Error() string { return e.err.Error() }
+func (e *transientError) Unwrap() error { return e.err }
 
 // Client ships audit events to an OTLP collector. It is safe for concurrent
 // use. A nil *Client is a valid, disabled client: every method is a no-op, so
@@ -235,30 +244,29 @@ func (c *Client) sendRequest(ctx context.Context, items []item) error {
 	return err
 }
 
-// exportWithRetry retries transient failures with exponential backoff
-// (100ms, 200ms, ...) up to MaxAttempts, always bounded by ctx.
+// exportWithRetry retries transient failures up to MaxAttempts, always bounded
+// by ctx. It waits 100ms, 200ms, ... or as long as the collector asked, but
+// never more than Timeout: a tool call may be waiting on the record.
 func (c *Client) exportWithRetry(ctx context.Context, req *collogspb.ExportLogsServiceRequest) error {
 	backoff := 100 * time.Millisecond
-	var lastErr error
-	for attempt := 1; attempt <= c.cfg.MaxAttempts; attempt++ {
+	for attempt := 1; ; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
-		resp, retryable, err := c.exp.export(attemptCtx, req)
+		resp, err := c.exp.export(attemptCtx, req)
 		cancel()
 		if err == nil {
 			return checkPartial(resp)
 		}
-		lastErr = err
-		if !retryable || attempt == c.cfg.MaxAttempts {
-			break
+		var transient *transientError
+		if !errors.As(err, &transient) || attempt >= c.cfg.MaxAttempts {
+			return fmt.Errorf("auditlog: export: %w", err)
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("auditlog: export: %w (last error: %v)", ctx.Err(), lastErr)
-		case <-time.After(backoff):
+			return fmt.Errorf("auditlog: export: %w (last error: %v)", ctx.Err(), err)
+		case <-time.After(min(max(backoff, transient.after), c.cfg.Timeout)):
 		}
 		backoff *= 2
 	}
-	return fmt.Errorf("auditlog: export: %w", lastErr)
 }
 
 // Self-metric results.
