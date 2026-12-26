@@ -376,6 +376,20 @@ func registryNames(reg *tools.Registry) []string {
 	return out
 }
 
+// A cache key is a tool's name and arguments. Two agents that share a cache
+// but not a skill set would be handed each other's skill of the same name.
+func TestSkillTools_NotCacheable(t *testing.T) {
+	reg := tools.NewRegistry()
+	if err := RegisterSkillTools(reg, mixedTrustSet(t)); err != nil {
+		t.Fatalf("RegisterSkillTools: %v", err)
+	}
+	for _, tool := range reg.All() {
+		if d := tool.Descriptor(); d.Cacheable {
+			t.Errorf("%s is cacheable", d.Name)
+		}
+	}
+}
+
 // mixedTrustSet holds one trusted and one untrusted skill, each with a file.
 func mixedTrustSet(t *testing.T) *skills.Set {
 	t.Helper()

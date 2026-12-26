@@ -85,6 +85,10 @@ func SkillToolNames() []string {
 // but not escalate one into the gate. The two enums are disjoint, so the
 // model cannot reach an untrusted skill through the ungated tool.
 //
+// None of them is Cacheable. A result cache keys on the tool's name and
+// arguments, so two agents sharing one cache but not one skill set would be
+// served each other's skills, and the content is in memory or on disk anyway.
+//
 // It stops at the first Register error; tools registered before the
 // failure remain.
 func RegisterSkillTools(reg tools.Registerer, set *skills.Set) error {
@@ -99,9 +103,8 @@ func RegisterSkillTools(reg tools.Registerer, set *skills.Set) error {
 				return readSkill(set, args.Name, skills.Trusted)
 			},
 			tools.FuncToolOpts{
-				ReadOnly:  true,
-				Cacheable: true,
-				Schema:    skillNameSchema("name", "Name of the skill to load, exactly as it appears in <available_skills>.", trusted),
+				ReadOnly: true,
+				Schema:   skillNameSchema("name", "Name of the skill to load, exactly as it appears in <available_skills>.", trusted),
 			})
 		if err != nil {
 			return err
@@ -115,7 +118,6 @@ func RegisterSkillTools(reg tools.Registerer, set *skills.Set) error {
 			},
 			tools.FuncToolOpts{
 				ReadOnly:             true,
-				Cacheable:            true,
 				RequiresConfirmation: true,
 				Schema:               skillNameSchema("name", "Name of the untrusted skill to load, exactly as it appears in <available_skills>.", untrusted),
 			})
@@ -152,7 +154,6 @@ func registerSkillFileTool(reg tools.Registerer, set *skills.Set, names []string
 		},
 		tools.FuncToolOpts{
 			ReadOnly:             true,
-			Cacheable:            true,
 			RequiresConfirmation: trust != skills.Trusted,
 			Schema:               skillFileSchema(withFiles),
 		})
