@@ -71,9 +71,13 @@ const (
 // ToolInvocation records one tool execution by an agent.
 type ToolInvocation struct {
 	Common
-	Tool     string        `json:"tool"`
-	CallID   string        `json:"call_id,omitempty"`
-	Outcome  Outcome       `json:"outcome"`
+	Tool    string  `json:"tool"`
+	CallID  string  `json:"call_id,omitempty"`
+	Outcome Outcome `json:"outcome"`
+	// ErrorType is the failure's class (agent.ErrorType), free of its text.
+	ErrorType string `json:"error_type,omitempty"`
+	// Error is the failure's text (LevelRequestResponse): it may quote the
+	// arguments or a backend's answer.
 	Error    string        `json:"error,omitempty"`
 	Duration time.Duration `json:"duration_ns,omitempty"`
 	// ArgsHMAC is a keyed fingerprint of the arguments ("hmac-sha256:<hex>",
@@ -190,6 +194,7 @@ func (e ToolInvocation) Validate() error {
 	v.required("tool", e.Tool, maxToolLen)
 	v.max("call_id", e.CallID, maxIDLen)
 	v.oneOf("outcome", string(e.Outcome), OutcomeStarted, OutcomeSuccess, OutcomeFailure)
+	v.max("error_type", e.ErrorType, maxIDLen)
 	v.max("error", e.Error, maxTextLen)
 	v.max("args", e.Args, maxTextLen)
 	v.max("result", e.Result, maxTextLen)

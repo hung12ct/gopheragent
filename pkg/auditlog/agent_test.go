@@ -94,7 +94,7 @@ func TestToolMiddleware_RecordsOutcome(t *testing.T) {
 	if a.ArgsHMAC != Hash(f.key, `{"order":"o-7"}`) {
 		t.Fatalf("ArgsHMAC = %q, want the keyed fingerprint", a.ArgsHMAC)
 	}
-	if b.Outcome != OutcomeFailure || b.Error != "bank down" || b.Args != `{"order":"o-8"}` || b.Result != "" {
+	if b.Outcome != OutcomeFailure || b.ErrorType == "" || b.Args != `{"order":"o-8"}` || b.Result != "" {
 		t.Fatalf("request-level record = %+v", b)
 	}
 }
@@ -423,5 +423,19 @@ func TestToolMiddleware_OversizedIdentifiersKeepTheRecord(t *testing.T) {
 	}
 	if a, b := f.events[0].common().TenantID, f.events[1].common().TenantID; a == b {
 		t.Fatal("two shortened tenants became one")
+	}
+}
+
+func TestToolMiddleware_ErrorTextNeedsRequestResponse(t *testing.T) {
+	cause := errors.New("no user alice@example.com")
+	for _, tc := range []struct {
+		level Level
+		text  string
+	}{{LevelMetadata, ""}, {LevelRequest, ""}, {LevelRequestResponse, cause.Error()}} {
+		f := &fakeEmitter{}
+		_, _ = tools.Chain(&stubTool{name: "t", err: cause}, ToolMiddleware(f, WithLevel(tc.level))).Execute(actorCtx(), "{}")
+		if inv := f.events[0].(ToolInvocation); inv.Error != tc.text || inv.ErrorType != "*errors.errorString" {
+			t.Errorf("level %d: error=%q type=%q, want text %q", tc.level, inv.Error, inv.ErrorType, tc.text)
+		}
 	}
 }

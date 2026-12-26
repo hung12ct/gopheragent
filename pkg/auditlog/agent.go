@@ -47,11 +47,13 @@ type Level int
 const (
 	// LevelNone: don't audit the tool (it is left unwrapped).
 	LevelNone Level = iota
-	// LevelMetadata (default): outcome, duration, error, keyed args fingerprint.
+	// LevelMetadata (default): outcome, duration, error class, keyed args
+	// fingerprint.
 	LevelMetadata
 	// LevelRequest: Metadata plus the raw arguments.
 	LevelRequest
-	// LevelRequestResponse: Request plus the tool's model-facing result text.
+	// LevelRequestResponse: Request plus the tool's model-facing result
+	// text, or its error text.
 	LevelRequestResponse
 )
 
@@ -211,9 +213,12 @@ func (t *auditedTool) Execute(ctx context.Context, argsJSON string) (tools.Resul
 	inv.Duration = time.Since(start)
 	inv.Outcome = OutcomeSuccess
 	if err != nil {
-		inv.Outcome, inv.Error = OutcomeFailure, truncate(err.Error(), maxTextLen)
+		inv.Outcome, inv.ErrorType = OutcomeFailure, truncate(agent.ErrorType(err), maxIDLen)
 	}
 	if t.level >= LevelRequestResponse {
+		if err != nil {
+			inv.Error = truncate(err.Error(), maxTextLen)
+		}
 		inv.Result = truncate(res.Text, maxTextLen)
 	}
 	if sendErr := send(ctx, t.e, inv); sendErr != nil {

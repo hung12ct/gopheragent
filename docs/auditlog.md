@@ -113,9 +113,9 @@ record needs the payload, since arguments and results often hold PII:
 | Level | Records |
 |---|---|
 | `LevelNone` | Nothing — the tool is left unwrapped |
-| `LevelMetadata` (default) | Outcome, duration, error, keyed args fingerprint |
+| `LevelMetadata` (default) | Outcome, duration, error class (`error_type`), keyed args fingerprint |
 | `LevelRequest` | + raw arguments |
-| `LevelRequestResponse` | + the tool's result text |
+| `LevelRequestResponse` | + the tool's result or error text |
 
 ```go
 auditlog.ToolMiddleware(c, auditlog.WithPolicy(func(d tools.ToolDescriptor) auditlog.Level {
@@ -141,7 +141,7 @@ invalid event fails at your boundary with `ErrInvalidEvent`; if any event in a
 
 | Event | Records |
 |---|---|
-| `ToolInvocation` | A tool run: outcome (`started`/`success`/`failure`), error, duration, args fingerprint |
+| `ToolInvocation` | A tool run: outcome (`started`/`success`/`failure`), error class, duration, args fingerprint |
 | `ApprovalDecision` | A human verdict: `approved`, `denied`, `timed_out`, `cancelled` |
 | `PolicyDecision` | A permission verdict: `allow`, `deny`, `confirm` |
 | `SecurityViolation` | A blocked request (e.g. `hook_rejected`) |
