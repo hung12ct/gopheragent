@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -18,7 +19,24 @@ type frontmatter struct {
 	License       string            `yaml:"license"`
 	Compatibility string            `yaml:"compatibility"`
 	Metadata      map[string]string `yaml:"metadata"`
-	AllowedTools  string            `yaml:"allowed-tools"`
+	AllowedTools  toolList          `yaml:"allowed-tools"`
+}
+
+// toolList reads allowed-tools in either form found in published skills: the
+// spec's space-separated string, or a YAML list.
+type toolList []string
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (l *toolList) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.SequenceNode {
+		return n.Decode((*[]string)(l))
+	}
+	var s string
+	if err := n.Decode(&s); err != nil {
+		return err
+	}
+	*l = strings.Fields(s)
+	return nil
 }
 
 // parseSkillDoc splits a SKILL.md into validated frontmatter and body.
@@ -46,12 +64,20 @@ func parseSkillDoc(content string, strict bool) (fm frontmatter, body string, le
 
 	dec := yaml.NewDecoder(strings.NewReader(block))
 	dec.KnownFields(strict)
-	if decErr := dec.Decode(&fm); decErr == nil {
+	decErr := dec.Decode(&fm)
+	if decErr == nil {
 		return fm, body, false, nil
-	} else if strict && isUnknownFieldErr(decErr) {
-		// An unrecognized key is a typo in a key meant to do something,
-		// not a parse failure the fallback should paper over.
-		return frontmatter{}, "", false, fmt.Errorf("skills: frontmatter: %w", decErr)
+	}
+	// A TypeError means the YAML itself parsed: an unknown key or a value of
+	// the wrong type is a mistake to report, not a parse failure for the
+	// fallback to paper over by dropping every optional field. Without
+	// strict, the values that do fit are kept.
+	var typeErr *yaml.TypeError
+	if errors.As(decErr, &typeErr) {
+		if strict {
+			return frontmatter{}, "", false, fmt.Errorf("skills: frontmatter: %w", decErr)
+		}
+		return fm, body, false, nil
 	}
 
 	// The spec's own idiom "description: Use when: the user asks about X"
@@ -86,13 +112,6 @@ func splitFence(content string) (block, body string, err error) {
 	return "", "", fmt.Errorf("skills: frontmatter: missing closing --- fence")
 }
 
-// isUnknownFieldErr reports whether err is yaml.v3's KnownFields rejection.
-// The library reports it as a plain *yaml.TypeError with no sentinel, so
-// matching on the message is the only option available.
-func isUnknownFieldErr(err error) bool {
-	return strings.Contains(err.Error(), "field ") && strings.Contains(err.Error(), "not found in type")
-}
-
 // scanLenient recovers name and description from frontmatter that failed
 // strict YAML parsing.
 //
@@ -119,10 +138,22 @@ func scanLenient(block string) (fm frontmatter, ok bool) {
 		case "name":
 			fm.Name = unquote(strings.TrimSpace(value))
 		case "description":
-			fm.Description = unquote(strings.TrimSpace(value))
+			value = strings.TrimSpace(value)
+			if isBlockScalarHeader(value) {
+				// The text is on the lines below, which this scanner
+				// does not read; ">" is not a description.
+				return frontmatter{}, false
+			}
+			fm.Description = unquote(value)
 		}
 	}
 	return fm, fm.Name != "" && fm.Description != ""
+}
+
+// isBlockScalarHeader reports whether s opens a YAML block scalar: ">" or
+// "|", optionally with an indentation and a chomping indicator.
+func isBlockScalarHeader(s string) bool {
+	return s != "" && (s[0] == '>' || s[0] == '|') && strings.Trim(s[1:], "+-0123456789") == ""
 }
 
 // unquote strips one matched pair of surrounding quotes.

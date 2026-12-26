@@ -234,7 +234,7 @@ func (l *loader) admit(fsys fs.FS, dir string, entries []fs.DirEntry) {
 		License:       fm.License,
 		Compatibility: fm.Compatibility,
 		Metadata:      fm.Metadata,
-		AllowedTools:  strings.Fields(fm.AllowedTools),
+		AllowedTools:  fm.AllowedTools,
 		Lenient:       lenient,
 		fsys:          fsys,
 	})

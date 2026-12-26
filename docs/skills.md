@@ -51,7 +51,9 @@ and when to reach for it*, not just a title.
 
 Unknown frontmatter keys are rejected by default — an unexpected key is almost
 always a typo in a key meant to do something. Optional fields: `license`,
-`compatibility`, `metadata`, `allowed-tools`.
+`compatibility`, `metadata` (string values only), `allowed-tools` (a
+space-separated string or a list). A value of the wrong type is rejected like an
+unknown key. `skills.Strict(false)` ignores both kinds of mistake instead.
 
 ## From YAML
 
@@ -217,7 +219,7 @@ The YAML builder logs these for you at startup.
 
 One deliberate leniency: `description: Use when: the user asks about X` is not
 valid YAML, but it is the format's own idiom and appears throughout published
-skills. When strict parsing fails, a fallback scanner recovers `name` and
+skills. When the YAML does not parse, a fallback scanner recovers `name` and
 `description` — and nothing else. A file whose YAML does not parse is precisely
 where a privilege grant must not be read out of half-understood text.
 `Skill.Lenient` reports when that happened.
