@@ -28,6 +28,7 @@ type streamChunk struct {
 
 type streamDelta struct {
 	Content   string            `json:"content"`
+	Refusal   string            `json:"refusal"`
 	ToolCalls []openai.ToolCall `json:"tool_calls"`
 }
 
@@ -37,6 +38,7 @@ type streamAcc struct {
 	content strings.Builder
 	calls   []*toolCallAccum // in order of arrival
 	usage   agent.TokenUsage
+	refused bool
 	finish  openai.FinishReason
 }
 
@@ -87,13 +89,22 @@ func (a *streamAcc) add(chunk *streamChunk) {
 	if r := choice.FinishReason; r != "" && r != openai.FinishReasonNull {
 		a.finish = r
 	}
-	if text := choice.Delta.Content; text != "" {
-		a.content.WriteString(text)
-		a.out <- agent.Event(agent.ContentEvent{Text: text})
+	a.addContent(choice.Delta.Content)
+	if text := choice.Delta.Refusal; text != "" {
+		a.refused = true
+		a.addContent(text)
 	}
 	for i := range choice.Delta.ToolCalls {
 		a.addToolCall(&choice.Delta.ToolCalls[i])
 	}
+}
+
+func (a *streamAcc) addContent(text string) {
+	if text == "" {
+		return
+	}
+	a.content.WriteString(text)
+	a.out <- agent.Event(agent.ContentEvent{Text: text})
 }
 
 // addToolCall merges one fragment into the latest call at its index, or opens

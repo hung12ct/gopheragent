@@ -238,6 +238,10 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		ToolCalls: pendingToolCalls(acc.calls),
 		Usage:     acc.usage,
 	}
+	if acc.refused {
+		// The API ends a refusal with a plain "stop".
+		return result, &agent.IncompleteResponseError{Provider: "openai", Reason: "refusal", Kind: agent.IncompleteBlocked}
+	}
 	// A response cut by the token cap or stopped by a content filter is a
 	// prefix, not an answer. Returning it as a success is what turns a
 	// truncation into a decode error several layers up, naming the
