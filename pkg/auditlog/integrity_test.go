@@ -106,3 +106,26 @@ func TestSign_FieldBoundariesMatter(t *testing.T) {
 		t.Fatal("shifting bytes between fields must change the signature")
 	}
 }
+
+// Arguments are model-written, so a fingerprint must never be usable as the
+// signature of a record made up inside them.
+func TestHash_CannotForgeASignature(t *testing.T) {
+	forged := Record{Stream: "s", Sequence: 7, EventID: "id", EventName: "n", Body: "{}"}
+	if Hash(testKey, "s\x007\x00id\x00n\x00{}\x00") == sign(testKey, forged) {
+		t.Fatal("an arguments fingerprint is a valid record signature")
+	}
+	if Hash(testKey, "a\x00") == Hash(testKey, "\xffa\x00") {
+		t.Fatal("two values share a fingerprint")
+	}
+}
+
+// Stored fingerprints and signatures must keep verifying across releases.
+func TestHashAndSign_Golden(t *testing.T) {
+	if got, want := Hash(testKey, `{"order":"o-7"}`), "hmac-sha256:2dba229600b1e414e7b50c86a00e206ecc4357b6cd61b6bd190adbff5f6ffe1f"; got != want {
+		t.Errorf("Hash = %q, want %q", got, want)
+	}
+	r := Record{Stream: "s", Sequence: 7, EventID: "id", EventName: "n", Body: "{}"}
+	if got, want := sign(testKey, r), "hmac-sha256:5274965e44ed33438a5d2e218c2111536ed2010c7dbb7f623caa92e1bb96d53d"; got != want {
+		t.Errorf("sign = %q, want %q", got, want)
+	}
+}

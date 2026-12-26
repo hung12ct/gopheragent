@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"slices"
 	"strconv"
+	"strings"
 
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 )
@@ -32,6 +33,14 @@ const (
 // nothing, even for low-entropy values a plain hash would leak.
 func Hash(key []byte, value string) string {
 	m := hmac.New(sha256.New, key)
+	// sign uses the same key over NUL-separated fields, so a value holding
+	// NULs could be shaped into a record and its fingerprint pass for that
+	// record's signature. The prefix byte, which no signed record starts
+	// with, keeps the two apart. JSON arguments hold no raw NUL, so their
+	// fingerprints do not change.
+	if strings.IndexByte(value, 0) >= 0 {
+		m.Write([]byte{0xff})
+	}
 	m.Write([]byte(value))
 	return hmacPrefix + hex.EncodeToString(m.Sum(nil))
 }
