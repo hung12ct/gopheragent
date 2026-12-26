@@ -107,3 +107,28 @@ func TestHistory_OverwritesPlainSystemHead(t *testing.T) {
 		t.Fatalf("want system head overwritten in place, got %+v", got)
 	}
 }
+
+func TestHistory_EmptyStoredSessionReadsAsPrompt(t *testing.T) {
+	ctx := context.Background()
+	file, err := NewFileSessionManager(t.TempDir(), "PROMPT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sm := range []interface {
+		SaveHistory(context.Context, string, []Message) error
+		History(context.Context, string) ([]Message, error)
+		Fork(context.Context, string, int) (string, error)
+	}{NewInMemSessionManager("PROMPT"), file} {
+		_ = sm.SaveHistory(ctx, "s", nil)
+		fork, err := sm.Fork(ctx, "s", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"s", fork} {
+			got, err := sm.History(ctx, key)
+			if err != nil || len(got) != 1 || got[0].Role != "system" || got[0].Content != "PROMPT" {
+				t.Fatalf("%T %q: got %+v, %v; want the prompt alone", sm, key, got, err)
+			}
+		}
+	}
+}

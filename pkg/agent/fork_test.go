@@ -79,3 +79,31 @@ func TestForkAtLastUser_StoreWithoutFork(t *testing.T) {
 		t.Fatalf("fork changed its source: %d messages", len(src))
 	}
 }
+
+// History puts the prompt in front of a leading compaction record, so the
+// index it yields is one past the stored one.
+func TestForkAtLastUser_CompactionHead(t *testing.T) {
+	ctx := context.Background()
+	file, err := history.NewFileSessionManager(t.TempDir(), "sys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sm := range []SessionManager{history.NewInMemSessionManager("sys"), file} {
+		if err := sm.SaveHistory(ctx, "s", []history.Message{
+			{Role: "system", Content: "summary", Compaction: &history.Compaction{Summarized: 4}},
+			{Role: "user", Content: "a"},
+			{Role: "assistant", Content: "b"},
+			{Role: "user", Content: "c"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fork, err := ForkAtLastUser(ctx, sm, "s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := sm.History(ctx, fork)
+		if len(got) != 4 || got[1].Compaction == nil || got[3].Content != "b" {
+			t.Fatalf("%T: fork = %+v, want prompt, record, a, b", sm, got)
+		}
+	}
+}

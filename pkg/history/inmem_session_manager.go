@@ -247,16 +247,14 @@ func (m *InMemSessionManager) Fork(_ context.Context, sessionKey string, atIndex
 		return "", fmt.Errorf("history: fork source session %q not found", sessionKey)
 	}
 
-	end := snapToSafeBoundary(src, atIndex)
+	msgs := forkMessages(src, m.SystemPrompt, m.PromptVersion, m.behaviors[sessionKey], atIndex)
 
 	newKey, err := newForkKey(sessionKey)
 	if err != nil {
 		return "", err
 	}
 
-	cp := make([]Message, end)
-	copy(cp, src[:end])
-	m.sessions[newKey] = cp
+	m.sessions[newKey] = msgs
 
 	if behavior, ok := m.behaviors[sessionKey]; ok && behavior != "" {
 		m.behaviors[newKey] = behavior

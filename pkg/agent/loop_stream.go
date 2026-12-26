@@ -85,8 +85,8 @@ type SessionManager interface {
 // falls back to a load and a save.
 type SessionForker interface {
 	// Fork creates a new session whose message history is a copy of the first
-	// atIndex messages from sessionKey. atIndex is clamped to the source length
-	// and snapped backward to a "safe" boundary — the resulting prefix never
+	// atIndex messages from sessionKey, counted as History returns them.
+	// atIndex is clamped to the source length and snapped backward to a "safe" boundary — the resulting prefix never
 	// ends mid tool-call / tool-result group, so the forked session is always
 	// valid input to the agent loop. The behavior summary is copied; async
 	// tasks are not (they belong to the original session runtime).

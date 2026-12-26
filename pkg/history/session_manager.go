@@ -297,7 +297,7 @@ func (sm *FileSessionManager) Fork(ctx context.Context, sessionKey string, atInd
 		return "", fmt.Errorf("history: fork source session %q not found", sessionKey)
 	}
 
-	end := snapToSafeBoundary(src.Messages, atIndex)
+	msgs := forkMessages(src.Messages, sm.SystemPrompt, sm.PromptVersion, sm.behaviors[sessionKey], atIndex)
 
 	newKey, err := newForkKey(sessionKey)
 	if err != nil {
@@ -305,9 +305,7 @@ func (sm *FileSessionManager) Fork(ctx context.Context, sessionKey string, atInd
 		return "", err
 	}
 
-	cp := make([]Message, end)
-	copy(cp, src.Messages[:end])
-	sm.sessions[newKey] = &Session{Key: newKey, Messages: cp}
+	sm.sessions[newKey] = &Session{Key: newKey, Messages: msgs}
 
 	if behavior, ok := sm.behaviors[sessionKey]; ok && behavior != "" {
 		sm.behaviors[newKey] = behavior
