@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 )
@@ -75,12 +76,43 @@ func promptOf(t *testing.T, sm summarizingStore, key string) string {
 	return msgs[0].Content
 }
 
+// waitIdle waits until no summary is running or being written.
+func waitIdle(t *testing.T, sm summarizingStore) {
+	t.Helper()
+	running := func() int {
+		switch sm := sm.(type) {
+		case *InMemSessionManager:
+			sm.mu.Lock()
+			defer sm.mu.Unlock()
+			return len(sm.summaries)
+		case *FileSessionManager:
+			sm.mu.Lock()
+			defer sm.mu.Unlock()
+			return len(sm.summaries)
+		case *MySQLSessionManager:
+			sm.mu.Lock()
+			defer sm.mu.Unlock()
+			return len(sm.summaries)
+		}
+		return 0
+	}
+	for range 1000 {
+		if running() == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Error("a summary never ended")
+}
+
+// waitPrompt waits for profile in the prompt, and for its summary to end.
 func waitPrompt(t *testing.T, sm summarizingStore, key, profile string) {
 	t.Helper()
 	want := composeSystemPrompt("sys", "", profile)
 	var got string
 	for range 500 {
 		if got = promptOf(t, sm, key); got == want {
+			waitIdle(t, sm)
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -102,6 +134,20 @@ func eachSummarizingStore(t *testing.T, f func(t *testing.T, g gatedSummarizer, 
 		dir := t.TempDir()
 		open := func() summarizingStore {
 			sm := newFileManager(t, dir)
+			sm.SummaryProvider = g
+			t.Cleanup(func() { waitIdle(t, sm) }) // before TempDir's: a summary may still be writing
+			return sm
+		}
+		f(t, g, open(), open)
+	})
+	if os.Getenv(mysqlTestDSNEnv) == "" {
+		return
+	}
+	t.Run("mysql", func(t *testing.T) {
+		g := make(gatedSummarizer)
+		db, table := mysqlTestDB(t)
+		open := func() summarizingStore {
+			sm := newTestMySQLManager(t, db, table)
 			sm.SummaryProvider = g
 			return sm
 		}
@@ -143,13 +189,7 @@ func TestSummary_OneAtATimeAndPersisted(t *testing.T) {
 		if reopen == nil {
 			return
 		}
-		var fresh summarizingStore
-		for range 500 { // the write follows the in-memory update
-			if fresh = reopen(); promptOf(t, fresh, "s") == composeSystemPrompt("sys", "", "two") {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		fresh := reopen()
 		waitPrompt(t, fresh, "s", "two")
 		save(fresh, 175) // 4 new messages: the count survived the restart
 		g.none(t)
@@ -167,7 +207,7 @@ func TestSummary_FailureKeepsProfile(t *testing.T) {
 			n := 20 * (i + 1)
 			_ = sm.SaveHistory(ctx, "s", withPrompt(nMessages(n)))
 			g.next(t).reply <- r
-			time.Sleep(20 * time.Millisecond)
+			waitIdle(t, sm)
 			_ = sm.SaveHistory(ctx, "s", withPrompt(nMessages(n+1)))
 			g.none(t) // not again on the next save
 			waitPrompt(t, sm, "s", "old")

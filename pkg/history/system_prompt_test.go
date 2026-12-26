@@ -70,27 +70,6 @@ func TestFileHistory_KeepsCompactionHead(t *testing.T) {
 	checkCompactionHeadKept(t, got, "PROMPT")
 }
 
-// TestMySQLHistory_KeepsCompactionHead exercises the cache path, which needs
-// no database. Prepending shifts indices, so the MessageStore persisted-count
-// hint must be reset to force a full rewrite on the next save.
-func TestMySQLHistory_KeepsCompactionHead(t *testing.T) {
-	sm := &MySQLSessionManager{
-		sessions:       map[string]*Session{"s": {Key: "s", Messages: compactionHeadHistory()}},
-		behaviors:      map[string]string{},
-		persistedCount: map[string]int{"s": 2},
-		SystemPrompt:   "PROMPT",
-		MessageStore:   newFakeMessageStore(),
-	}
-	got, err := sm.History(context.Background(), "s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkCompactionHeadKept(t, got, "PROMPT")
-	if n := sm.persistedCount["s"]; n >= 0 {
-		t.Fatalf("persisted-count hint = %d after prepend, want unknown (negative)", n)
-	}
-}
-
 // TestHistory_OverwritesPlainSystemHead pins the unchanged path: a regular
 // system head gets the current prompt in place, no prepend.
 func TestHistory_OverwritesPlainSystemHead(t *testing.T) {

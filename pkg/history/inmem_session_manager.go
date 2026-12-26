@@ -136,7 +136,7 @@ func (m *InMemSessionManager) History(_ context.Context, sessionKey string) ([]M
 
 	if history, ok := m.sessions[sessionKey]; ok {
 		// withSystemPrompt copies first — never write to the shared backing array under RLock
-		result, _ := withSystemPrompt(history, systemPrompt)
+		result := withSystemPrompt(history, systemPrompt)
 		return result, nil
 	}
 

@@ -26,23 +26,22 @@ func stampPromptVersion(version, body string) string {
 // compaction record is kept intact and the prompt is prepended as a new
 // system message, since overwriting it would destroy the summary. An empty
 // history (a fork at 0, tasks saved before the first turn) reads as the
-// prompt alone, like an unseen session. prepended reports that indices
-// shifted, so index-based stores can drop their persisted-count hints.
-func withSystemPrompt(msgs []Message, prompt string) (out []Message, prepended bool) {
+// prompt alone, like an unseen session.
+func withSystemPrompt(msgs []Message, prompt string) []Message {
 	if len(msgs) == 0 {
-		return []Message{{Role: "system", Content: prompt}}, false
+		return []Message{{Role: "system", Content: prompt}}
 	}
 	if msgs[0].Compaction != nil {
-		out = make([]Message, 0, len(msgs)+1)
+		out := make([]Message, 0, len(msgs)+1)
 		out = append(out, Message{Role: "system", Content: prompt})
-		return append(out, msgs...), true
+		return append(out, msgs...)
 	}
-	out = make([]Message, len(msgs))
+	out := make([]Message, len(msgs))
 	copy(out, msgs)
 	if out[0].Role == "system" {
 		out[0].Content = prompt
 	}
-	return out, false
+	return out
 }
 
 // extractPromptVersion peels off any prompt-version marker at the start

@@ -84,7 +84,7 @@ func snapToSafeBoundary(msgs []Message, atIndex int) int {
 // atIndex from History, which may put the system prompt in front of the
 // stored messages; cutting the stored slice would land one message late.
 func forkMessages(stored []Message, prompt, version, behavior string, atIndex int) []Message {
-	view, _ := withSystemPrompt(stored, composeSystemPrompt(prompt, version, behavior))
+	view := withSystemPrompt(stored, composeSystemPrompt(prompt, version, behavior))
 	end := snapToSafeBoundary(view, atIndex)
 	return view[:end:end]
 }

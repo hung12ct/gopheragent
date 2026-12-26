@@ -119,7 +119,7 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 	systemPrompt := composeSystemPrompt(sm.SystemPrompt, sm.PromptVersion, behavior)
 
 	if ok {
-		result, _ := withSystemPrompt(cachedMsgs, systemPrompt)
+		result := withSystemPrompt(cachedMsgs, systemPrompt)
 		return result, nil
 	}
 
@@ -166,7 +166,7 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 		}
 	}
 	systemPrompt = composeSystemPrompt(sm.SystemPrompt, sm.PromptVersion, sm.behaviors[sessionKey])
-	result, _ := withSystemPrompt(cached.Messages, systemPrompt)
+	result := withSystemPrompt(cached.Messages, systemPrompt)
 	sm.mu.Unlock()
 
 	return result, nil
@@ -209,7 +209,7 @@ func (sm *FileSessionManager) SaveHistory(ctx context.Context, sessionKey string
 func (sm *FileSessionManager) summarize(sessionKey string, run *summaryRun) {
 	updated, err := summarize(sm.SummaryProvider, run.msgs, run.previous)
 	sm.mu.Lock()
-	if !sm.summaries.end(sessionKey, run) {
+	if sm.summaries[sessionKey] != run {
 		sm.mu.Unlock()
 		return
 	}
@@ -221,9 +221,10 @@ func (sm *FileSessionManager) summarize(sessionKey string, run *summaryRun) {
 	}
 	sm.mu.Unlock()
 	// A Delete landing here leaves persist nothing to write.
-	if werr := sm.persist(context.Background(), sessionKey); err == nil {
-		err = werr
-	}
+	err = errors.Join(err, sm.persist(context.Background(), sessionKey))
+	sm.mu.Lock()
+	sm.summaries.end(sessionKey, run)
+	sm.mu.Unlock()
 	logSummary(sessionKey, err)
 }
 
