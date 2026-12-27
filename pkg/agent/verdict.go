@@ -40,9 +40,9 @@ type Verdict struct {
 	// tools.ToolCallIDFromContext in the tool and in ConfirmHITL. A call
 	// deferred for approval gets a new one when Resume picks it up.
 	CallID string
-	// PendingID is the model's ID for the call, the key for Resume
-	// and ResumeWithResults. It stays the same across a deferral, but some
-	// providers repeat it between turns.
+	// PendingID is the key for Resume and ResumeWithResults, the same before
+	// and after a deferral. For a turn made without DeferApprovals it is
+	// the model's ID for the call, which some providers repeat between turns.
 	PendingID string
 	Tool      string
 	ArgsJSON  string
@@ -79,7 +79,7 @@ func (al *AgentLoop) observeVerdict(ctx context.Context, tc PendingToolCall, r R
 		return
 	}
 	v := Verdict{
-		CallID: tools.ToolCallIDFromContext(ctx), PendingID: tc.ID,
+		CallID: tools.ToolCallIDFromContext(ctx), PendingID: tc.approvalKey(),
 		Tool: tc.Name, ArgsJSON: tc.ArgsJSON, Ruling: r, Resumed: resumed,
 	}
 	for _, h := range al.VerdictHooks {

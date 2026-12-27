@@ -156,6 +156,17 @@ type PendingToolCall struct {
 	// example Gemini's thought signature). The loop only carries it; it is
 	// nil for providers that have nothing to round-trip.
 	ProviderMeta []byte
+
+	approvalID string // history.ToolCall.ApprovalID
+}
+
+// approvalKey is what names the call to Resume. Sessions saved before
+// ApprovalID existed have only the model's ID.
+func (tc PendingToolCall) approvalKey() string {
+	if tc.approvalID != "" {
+		return tc.approvalID
+	}
+	return tc.ID
 }
 
 // TokenUsage carries per-call token accounting returned by an LLM provider.
@@ -306,7 +317,7 @@ type AgentLoop struct {
 
 	// DeferApprovals makes the HITL gate durable. A call that needs approval
 	// no longer blocks on ConfirmHITL: the loop emits ActionRequiredEvent
-	// with the call's ID, finishes the other calls in that wave, saves the
+	// with an ID for the call, finishes the other calls in that wave, saves the
 	// turn with the call left without a result, and ends the run with
 	// ErrApprovalPending. Answer later, from any process sharing the
 	// SessionManager, with Resume, or with ResumeWithResults to give the

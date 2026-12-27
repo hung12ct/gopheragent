@@ -46,39 +46,31 @@ type iterationState struct {
 	reqMsgs  []history.Message
 	reqTools *tools.Registry
 
-	// decisions holds approvals answered through Resume, keyed by tool
-	// call ID. Read-only once the waves start; nil outside Resume.
+	// decisions holds approvals answered through Resume, keyed by
+	// PendingToolCall.approvalKey. Read-only once the waves start; nil
+	// outside Resume.
 	decisions map[string]bool
 	// answers holds results given through ResumeWithResults, keyed alike.
 	answers map[string]string
 }
 
 // answeredIn returns the calls of wave that ResumeWithResults answered, and
-// the other calls that repeat one of them and so share its answer. Repeats
-// are matched with references resolved, as PendingApprovals folds them; a
-// call that refers to one still without a result is left alone.
+// the later calls that repeat one of them and so share its answer.
 func (st *iterationState) answeredIn(ws *waveState, wave []PendingToolCall) (calls []PendingToolCall, dups []gatedDuplicate) {
 	leaders := make(map[string]string, len(st.answers))
 	for _, tc := range wave {
-		if _, ok := st.answers[tc.ID]; ok {
+		_, answered := st.answers[tc.approvalKey()]
+		if answered {
 			calls = append(calls, tc)
-			if args, err := ws.resolveArgs(tc.ArgsJSON); err == nil {
-				leaders[toolCacheKey(tc.Name, args)] = tc.ID
-			}
-		}
-	}
-	if len(calls) == 0 {
-		return nil, nil
-	}
-	for _, tc := range wave {
-		if _, ok := st.answers[tc.ID]; ok {
-			continue
 		}
 		args, err := ws.resolveArgs(tc.ArgsJSON)
 		if err != nil {
-			continue
+			continue // refers to a call still without a result
 		}
-		if id, ok := leaders[toolCacheKey(tc.Name, args)]; ok {
+		key := toolCacheKey(tc.Name, args)
+		if answered {
+			leaders[key] = tc.ID
+		} else if id, ok := leaders[key]; ok {
 			dups = append(dups, gatedDuplicate{call: tc, leaderID: id})
 		}
 	}
@@ -244,6 +236,7 @@ func appendAssistantToolCallMsg(msgs []history.Message, content string, calls []
 			Name:         tc.Name,
 			Arguments:    tc.ArgsJSON,
 			ProviderMeta: tc.ProviderMeta,
+			ApprovalID:   tc.approvalID,
 		})
 	}
 	return append(msgs, m)

@@ -74,15 +74,17 @@ such a tool in a permission policy, or it runs without asking.
 ```go
 // ask_user has RequiresConfirmation, so the call waits for an answer.
 seq, err := loop.ResumeWithResults(ctx, sessionKey, map[string]string{
-    callID: "12 Le Loi, District 1",
+    approvalID: "12 Le Loi, District 1",
 })
 ```
 
 - `agent.WithVerdictHook` observes every ruling, by the policy or a person,
   once per call, including those handed to `Resume`.
-- Drop repeated deliveries of one answer (webhook retries) yourself. Some
-  providers reuse a call ID in a later turn, so a late repeat can answer the
-  next question or approve the next action.
+- An approval ID names one call and is never reused, so a repeated or late
+  answer (a webhook retry) ends in `ErrUnknownApproval` or
+  `ErrNothingToResume` and runs nothing. Turns saved without
+  `DeferApprovals`, or before v0.53.0, go by the model's call ID, which some
+  providers repeat.
 - A new `Run` on the session seals pending calls as cancelled, which is
   how a user moving on reads to the model.
 - Runs on one session are serialized within one `AgentLoop`. With several

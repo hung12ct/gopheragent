@@ -29,7 +29,7 @@ const (
 // default asks ConfirmHITL and blocks until it answers. VerdictHooks see the
 // answer after the gate's lock is released.
 func (al *AgentLoop) resolveApproval(ctx context.Context, st *iterationState, ws *waveState, tc PendingToolCall) hitlOutcome {
-	_, resumed := st.decisions[tc.ID]
+	_, resumed := st.decisions[tc.approvalKey()]
 	outcome := al.askApproval(ctx, st, ws, tc)
 	if r, ok := humanRulings[outcome]; ok {
 		al.observeVerdict(ctx, tc, r, resumed)
@@ -38,7 +38,7 @@ func (al *AgentLoop) resolveApproval(ctx context.Context, st *iterationState, ws
 }
 
 func (al *AgentLoop) askApproval(ctx context.Context, st *iterationState, ws *waveState, tc PendingToolCall) hitlOutcome {
-	if approved, ok := st.decisions[tc.ID]; ok {
+	if approved, ok := st.decisions[tc.approvalKey()]; ok {
 		if approved {
 			return hitlApproved
 		}
@@ -47,7 +47,7 @@ func (al *AgentLoop) askApproval(ctx context.Context, st *iterationState, ws *wa
 	}
 	if al.DeferApprovals {
 		ws.markPending(tc)
-		al.emit(ctx, st.sessionKey, st.streamChan, Event(ActionRequiredEvent{ID: tc.ID, Tool: tc.Name, Args: tc.ArgsJSON}))
+		al.emit(ctx, st.sessionKey, st.streamChan, Event(ActionRequiredEvent{ID: tc.approvalKey(), Tool: tc.Name, Args: tc.ArgsJSON}))
 		return hitlDeferred
 	}
 	return al.runHITLGate(ctx, st.sessionKey, st.streamChan, ws, tc)
@@ -78,7 +78,7 @@ func (al *AgentLoop) runHITLGate(ctx context.Context, sessionKey string, streamC
 
 	if al.ConfirmHITL == nil {
 		al.warnMissingConfirmHITLOnce()
-		al.emit(ctx, sessionKey, streamChan, Event(ActionRequiredEvent{ID: tc.ID, Tool: tc.Name, Args: tc.ArgsJSON}))
+		al.emit(ctx, sessionKey, streamChan, Event(ActionRequiredEvent{ID: tc.approvalKey(), Tool: tc.Name, Args: tc.ArgsJSON}))
 		return hitlUnconfigured
 	}
 

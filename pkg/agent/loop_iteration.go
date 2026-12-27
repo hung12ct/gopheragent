@@ -89,6 +89,7 @@ func (al *AgentLoop) runIteration(ctx context.Context, sessionKey string, stream
 		return 0, true
 	}
 
+	result.ToolCalls = al.assignCallIDs(ctx, st, result.ToolCalls)
 	scheduled, droppedCalls := al.applyToolCallBudget(ctx, st, result.ToolCalls)
 
 	if len(result.ToolCalls) == 0 {

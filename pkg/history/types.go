@@ -70,9 +70,8 @@ type Message struct {
 
 	// Answered is set on a role:"tool" message whose content was given to
 	// AgentLoop.ResumeWithResults instead of coming from the tool. The
-	// anti-loop detector does not take equal answers to different calls (a
-	// person saying "yes" each time), or different answers to the same
-	// call ("anything else?"), for a stuck agent.
+	// anti-loop detector allows equal answers to different calls, and
+	// different answers to the same call.
 	Answered bool `json:"answered,omitempty"`
 
 	// CacheHint requests that LLM adapters mark this message as a prompt-cache
@@ -185,6 +184,10 @@ type ToolCall struct {
 	// back unchanged with it (for example Gemini's thought signature).
 	// Bounded by the provider (a few hundred bytes per call); nil otherwise.
 	ProviderMeta []byte `json:"provider_meta,omitempty"`
+	// ApprovalID is the key AgentLoop.Resume takes for this call, set by a
+	// loop with DeferApprovals. Unlike ID, which some providers repeat in
+	// later turns, it is never reused. It is not sent to the provider.
+	ApprovalID string `json:"approval_id,omitempty"`
 }
 
 // Session represents a chat session with its full message history.
