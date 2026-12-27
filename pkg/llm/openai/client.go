@@ -141,23 +141,38 @@ func isOpenAIEndpoint(baseURL string) bool {
 	return host == "api.openai.com" || strings.HasSuffix(host, ".api.openai.com")
 }
 
-// newClient builds a go-openai client for apiKey (see resolveAPIKey) under
-// these transport settings. Every constructor in the package routes through
-// here so that baseURL validation and header injection cannot drift between
-// them.
+// newClient builds a go-openai client for apiKey.
 func (c clientConfig) newClient(apiKey string) (*openai.Client, error) {
-	baseURL := c.baseURL
-	if baseURL != "" {
-		var err error
-		if baseURL, err = validateBaseURL(baseURL); err != nil {
-			return nil, err
-		}
-	}
-	apiKey, err := resolveAPIKey(apiKey, baseURL)
+	config, _, err := c.sdkConfig(apiKey)
 	if err != nil {
 		return nil, err
 	}
-	config := openai.DefaultConfig(apiKey)
+	return openai.NewClientWithConfig(config), nil
+}
+
+// newResponsesClient builds a Responses API client for apiKey.
+func (c clientConfig) newResponsesClient(apiKey string) (*responsesClient, error) {
+	config, key, err := c.sdkConfig(apiKey)
+	if err != nil {
+		return nil, err
+	}
+	return &responsesClient{doer: config.HTTPClient, url: config.BaseURL + "/responses", key: key}, nil
+}
+
+// sdkConfig resolves apiKey (see resolveAPIKey) and these transport settings.
+// Every constructor in the package routes through here so that baseURL
+// validation and header injection cannot drift between them.
+func (c clientConfig) sdkConfig(apiKey string) (config openai.ClientConfig, key string, err error) {
+	baseURL := c.baseURL
+	if baseURL != "" {
+		if baseURL, err = validateBaseURL(baseURL); err != nil {
+			return config, "", err
+		}
+	}
+	if key, err = resolveAPIKey(apiKey, baseURL); err != nil {
+		return config, "", err
+	}
+	config = openai.DefaultConfig(key)
 	if baseURL != "" {
 		config.BaseURL = baseURL
 	}
@@ -170,7 +185,7 @@ func (c clientConfig) newClient(apiKey string) (*openai.Client, error) {
 	// go-openai drops response headers from its errors; the doer records
 	// Retry-After for calls that ask for it (see retryafter.WithSlot).
 	config.HTTPClient = retryafter.Doer{Base: config.HTTPClient}
-	return openai.NewClientWithConfig(config), nil
+	return config, key, nil
 }
 
 // newClientFor applies opts and builds the client. Shared by the non-chat

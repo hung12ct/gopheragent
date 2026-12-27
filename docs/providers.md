@@ -5,7 +5,7 @@ not statically link the other vendors' SDKs:
 
 | Provider | Import | Constructor | Models |
 |---|---|---|---|
-| OpenAI | `pkg/llm/openai` | `openai.New(key, model)` | gpt-4o, gpt-4o-mini, o1, ... |
+| OpenAI | `pkg/llm/openai` | `openai.New(key, model)` | gpt-4o, gpt-5.4, gpt-6.3-astra, ... |
 | Anthropic | `pkg/llm/anthropic` | `anthropic.New(key, model)` | claude-sonnet, claude-opus, ... |
 | Google Gemini | `pkg/llm/gemini` | `gemini.New(key, model)` | gemini-3.8-flash (default), gemini-2.5-pro, ... |
 | Vertex AI (Gemini) | `pkg/llm/gemini` | `gemini.NewVertex(project, location, model)` | Vertex-hosted Gemini via ADC |
@@ -132,10 +132,33 @@ the Anthropic API has no seed parameter, so temperature 0 there is best-effort,
 not bit-exact). Unset options keep each provider's defaults, so the feature is
 zero-cost when unused.
 
-The OpenAI provider also takes `WithReasoningEffort(effort)`, sent verbatim as
-`reasoning_effort`. Models that reason by default reject function tools on Chat
-Completions; `WithReasoningEffort("none")` switches reasoning off so tools work.
-Models that also reject `"none"` cannot use tools through this provider.
+The OpenAI provider also takes `WithReasoningEffort(effort)`, sent verbatim.
+`WithReasoningSummary("auto")` streams a summary of the model's reasoning as
+`ThoughtEvent` (Responses API only; OpenAI may ask you to verify your
+organization first).
+
+## Responses API
+
+`openai.New` generates through OpenAI's Responses API for GPT-6 and later and
+for the `-pro` and `-codex` models, and through Chat Completions for the older
+ones. The larger GPT-6 models accept tools only on Responses.
+Compatible endpoints use Chat Completions. `WithAPI(openai.APIResponses)` or
+`WithAPI(openai.APIChatCompletions)` overrides the choice.
+
+- On Chat Completions, a model that reasons by default rejects tools unless you
+  pass `WithReasoningEffort("none")`.
+- Nothing is stored at OpenAI (`store: false`). The model's reasoning comes back
+  encrypted, is kept in the message's `ProviderMeta`, and is sent again with the
+  turn, as long as the model and endpoint stay the same. It counts towards
+  `MaxTokenBudget`, and pruning does not remove it; `HistoryWindow` and
+  compaction do. From GPT-6.2 on, OpenAI ignores the reasoning that follows a part of the
+  history that changed, as when old tool results are pruned.
+- The API has no seed. `WithSeed` keeps the automatic choice on Chat Completions
+  and is an error with `WithAPI(openai.APIResponses)` or a `-pro` or `-codex`
+  model.
+- Models that reason reject `WithTemperature` and `WithTopP`.
+
+## Reasoning
 
 Reasoning that a compatible endpoint streams (`reasoning_content` or
 `reasoning`) arrives as `ThoughtEvent`, apart from the answer.

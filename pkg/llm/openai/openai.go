@@ -1,5 +1,5 @@
-// Package openai implements agent.LLMProvider for the OpenAI Chat
-// Completions API and any OpenAI-compatible endpoint (Ollama, Groq,
+// Package openai implements agent.LLMProvider for OpenAI's Responses and Chat
+// Completions APIs and any OpenAI-compatible endpoint (Ollama, Groq,
 // Together AI, vLLM, ...), plus the OpenAI-backed embedder, vision
 // analyzer, and history summary provider.
 package openai
@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -31,9 +32,13 @@ func (m jsonSchemaMarshaler) MarshalJSON() ([]byte, error) {
 	return json.Marshal(map[string]any(m))
 }
 
-// Provider implements agent.LLMProvider using the OpenAI Chat Completions API.
+// Provider implements agent.LLMProvider using the OpenAI Responses or Chat
+// Completions API (see WithAPI).
 type Provider struct {
 	client      *openai.Client
+	responses   *responsesClient // set when generating through the Responses API
+	api         API
+	summary     string
 	model       string
 	temperature *float64
 	topP        *float64
@@ -62,7 +67,9 @@ func WithTopP(v float64) Option {
 
 // WithSeed requests best-effort deterministic sampling. Determinism is not
 // guaranteed across model versions or backend changes — pair with a pinned
-// temperature for the strongest reproducibility OpenAI offers.
+// temperature for the strongest reproducibility OpenAI offers. The Responses
+// API has no seed: New refuses this option together with WithAPI(APIResponses),
+// and for the models that only that API serves.
 func WithSeed(n int64) Option {
 	return providerOptionFunc(func(p *Provider) { p.seed = &n })
 }
@@ -73,9 +80,8 @@ func WithSeed(n int64) Option {
 // "minimal", "low", "medium", "high", "xhigh", "max") differs per model, and
 // the API rejects what a model does not support.
 //
-// The main use is "none": models that reason by default reject function tools
-// on Chat Completions unless reasoning is switched off. Models that also
-// reject "none" cannot use tools through this provider at all.
+// On Chat Completions, models that reason by default reject function tools
+// unless this is "none". APIResponses takes tools at every effort.
 func WithReasoningEffort(effort string) Option {
 	return providerOptionFunc(func(p *Provider) { p.effort = effort })
 }
@@ -112,6 +118,17 @@ func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 	for _, opt := range opts {
 		opt.applyProvider(p)
 	}
+	if p.usesResponses() {
+		if p.seed != nil {
+			return nil, errors.New("openai: New: the Responses API has no seed: drop WithSeed, or use WithAPI(APIChatCompletions) if the model allows it")
+		}
+		responses, err := p.cfg.newResponsesClient(apiKey)
+		if err != nil {
+			return nil, fmt.Errorf("openai: New: %w", err)
+		}
+		p.responses = responses
+		return p, nil
+	}
 	p.cfg.detectCut = true
 	client, err := p.cfg.newClient(apiKey)
 	if err != nil {
@@ -123,6 +140,9 @@ func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 
 // GenerateStream maps GopherAgent history to OpenAI API format and triggers streaming generation.
 func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message, availableTools *tools.Registry, streamChan chan<- agent.StreamEvent) (agent.LLMResult, error) {
+	if p.responses != nil {
+		return p.generateResponses(ctx, memory, availableTools, streamChan)
+	}
 	reqMessages := make([]openai.ChatCompletionMessage, 0, len(memory))
 
 	for _, m := range memory {
@@ -140,8 +160,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		// media the model never received.
 		if len(m.Parts) > 0 {
 			if m.Role != "user" {
-				return agent.LLMResult{}, fmt.Errorf("openai: %w: %s message carries %d media parts, which this API accepts only on user messages",
-					agent.ErrUnrenderablePart, m.Role, len(m.Parts))
+				return agent.LLMResult{}, errPartsOffUser(&m)
 			}
 			multi, err := partsFromMediaParts(m.Content, m.Parts)
 			if err != nil {
@@ -260,6 +279,12 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	return result, nil
 }
 
+// errPartsOffUser reports media on a message that cannot carry it.
+func errPartsOffUser(m *history.Message) error {
+	return fmt.Errorf("openai: %w: %s message carries %d media parts, which this API accepts only on user messages",
+		agent.ErrUnrenderablePart, m.Role, len(m.Parts))
+}
+
 // toolCallAccum gathers one streamed tool call; OpenAI splits a call's
 // fields across chunks.
 type toolCallAccum struct {
@@ -292,12 +317,15 @@ func pendingToolCalls(acc []*toolCallAccum) []agent.PendingToolCall {
 		}
 		id := tc.id
 		if id == "" || slices.ContainsFunc(calls, func(c agent.PendingToolCall) bool { return c.ID == id }) {
-			id = "call_" + strconv.FormatUint(rand.Uint64(), 36)
+			id = newCallID()
 		}
 		calls = append(calls, agent.PendingToolCall{ID: id, Name: tc.name, ArgsJSON: args})
 	}
 	return calls
 }
+
+// newCallID makes up an ID for a call the server sent without a usable one.
+func newCallID() string { return "call_" + strconv.FormatUint(rand.Uint64(), 36) }
 
 // applySampling stamps the configured temperature/top_p/seed onto req.
 func (p *Provider) applySampling(req *openai.ChatCompletionRequest) {
@@ -358,7 +386,14 @@ func reasoningEffortFor(model string, budget int) string {
 	if !reasoning {
 		return ""
 	}
+	return effortForBudget(budget)
+}
+
+// effortForBudget maps a thinking budget to an effort level, "" for none.
+func effortForBudget(budget int) string {
 	switch {
+	case budget <= 0:
+		return ""
 	case budget <= 2048:
 		return "low"
 	case budget <= 8192:
@@ -435,9 +470,14 @@ func functionParameters(s tools.ToolSchema) any {
 	if required == nil {
 		required = []string{}
 	}
+	// The same goes for "properties", an object even for a tool without any.
+	properties := s.Properties
+	if properties == nil {
+		properties = map[string]any{}
+	}
 	return map[string]any{
 		"type":       s.Type,
-		"properties": s.Properties,
+		"properties": properties,
 		"required":   required,
 	}
 }
