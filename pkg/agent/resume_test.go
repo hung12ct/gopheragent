@@ -870,3 +870,20 @@ func TestResume_TurnWithoutApprovalIDs(t *testing.T) {
 		t.Fatalf("err = %v, runs = %d", err, wipe.runs.Load())
 	}
 }
+
+// A loop with nobody to ask still names the call by its approval ID.
+func TestResume_LoopWithoutCallbackReportsTheApprovalID(t *testing.T) {
+	ctx := context.Background()
+	sm := history.NewInMemSessionManager("sys")
+	wipe := &sideEffectTool{name: "wipe", confirm: true}
+	first, _ := drain(deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{askTurn("c1", `{}`)}}, &sideEffectTool{name: "ask_user", confirm: true}, wipe).RunText(ctx, "s1", "go"))
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{{Content: "done"}}}, &sideEffectTool{name: "ask_user", confirm: true}, wipe)
+	loop.DeferApprovals, loop.ConfirmHITL = false, nil
+	seq, err := loop.Resume(ctx, "s1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := drain(seq); len(first) != 1 || len(ids) != 1 || ids[0] != first[0] {
+		t.Fatalf("ids = %v, want %v", ids, first)
+	}
+}

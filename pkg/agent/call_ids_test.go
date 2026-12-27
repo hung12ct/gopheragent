@@ -23,7 +23,7 @@ func TestWithUniqueCallIDs(t *testing.T) {
 		}
 		seen[c.ID] = true
 	}
-	if !changed || out[0].ID != "a" || out[4].ID != "b" || in[2].ID != "a" {
+	if !changed || out[0].ID == "a" || out[4].ID != "b" || in[0].ID != "a" || in[2].ID != "a" {
 		t.Fatalf("out = %+v, in = %+v", out, in)
 	}
 }
@@ -86,5 +86,26 @@ func TestSameIDInOneTurn_SpeculationIsNotMixedUp(t *testing.T) {
 	}
 	if got := toolReplies(t, sm); send.runs.Load() != 1 || len(got) != 2 || got[0].Content != "ran:{}" || got[1].Content == got[0].Content {
 		t.Fatalf("send ran %d times, results = %+v", send.runs.Load(), got)
+	}
+}
+
+// Which of the two calls the reference means is unknown, so the call that
+// makes it must not run on a guess.
+func TestSameIDInOneTurn_ReferenceToItIsRefused(t *testing.T) {
+	read, send := &sideEffectTool{name: "read"}, &sideEffectTool{name: "send"}
+	loop, sm := setup(&scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{
+			{ID: "x", Name: "read", ArgsJSON: `{"k":1}`},
+			{ID: "x", Name: "read", ArgsJSON: `{"k":2}`},
+			{ID: "y", Name: "send", ArgsJSON: `{"to":"<output_of:x>"}`},
+		}},
+		{Content: "done"},
+	}}, read, send)
+	if _, err := loop.RunIteration(context.Background(), "s1", "go"); err != nil {
+		t.Fatal(err)
+	}
+	got := toolReplies(t, sm)
+	if send.runs.Load() != 0 || read.runs.Load() != 2 || len(got) != 3 || !got[2].IsError {
+		t.Fatalf("send ran %d times, read %d; results = %+v", send.runs.Load(), read.runs.Load(), got)
 	}
 }

@@ -20,20 +20,22 @@ func (al *AgentLoop) assignCallIDs(ctx context.Context, st *iterationState, call
 }
 
 // withUniqueCallIDs returns calls with a fresh ID on each one whose ID is
-// empty or already taken by an earlier call. Results are matched to calls by
-// ID, so two calls sharing one would share a result and one of them would
-// never run. The input is not modified; changed reports whether any ID was
-// replaced.
+// empty or shared. Results are matched to calls by ID, so two calls sharing
+// one would share a result and one of them would never run. The first is
+// renamed, too: an <output_of:...> reference to the shared ID is ambiguous and
+// must fail to resolve rather than pick a call. The input is not modified;
+// changed reports whether any ID was replaced.
 func withUniqueCallIDs(calls []PendingToolCall) (out []PendingToolCall, changed bool) {
+	out = calls
 	for i := range calls {
-		id := calls[i].ID
-		if id != "" && !slices.ContainsFunc(calls[:i], func(c PendingToolCall) bool { return c.ID == id }) {
+		same := func(c PendingToolCall) bool { return c.ID == calls[i].ID }
+		if calls[i].ID != "" && !slices.ContainsFunc(calls[:i], same) && !slices.ContainsFunc(calls[i+1:], same) {
 			continue
 		}
 		if !changed {
-			calls, changed = slices.Clone(calls), true
+			out, changed = slices.Clone(calls), true
 		}
-		calls[i].ID = "call_" + newToolCallID()
+		out[i].ID = "call_" + newToolCallID()
 	}
-	return calls, changed
+	return out, changed
 }
