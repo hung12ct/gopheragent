@@ -25,6 +25,7 @@ type Provider struct {
 	temperature *float64
 	topP        *float64
 	seed        *int64
+	maxTokens   int32
 }
 
 var _ agent.CapabilityProvider = (*Provider)(nil)
@@ -55,6 +56,13 @@ func WithTopP(v float64) Option {
 // for the strongest reproducibility Gemini offers.
 func WithSeed(n int64) Option {
 	return func(p *Provider) { p.seed = &n }
+}
+
+// WithMaxTokens caps the tokens of one reply, thinking included, so leave a
+// model that thinks enough room for both. A reply that reaches the cap comes
+// back with agent.ErrLLMTruncated. Unset (or 0) keeps the model's default.
+func WithMaxTokens(n int32) Option {
+	return func(p *Provider) { p.maxTokens = n }
 }
 
 // defaultModel is the model every constructor in this package uses when
@@ -103,6 +111,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		SystemInstruction: systemInstruction,
 	}
 	p.applySampling(config)
+	config.MaxOutputTokens = p.maxTokens
 	p.applyThinking(ctx, config)
 
 	applyStructuredOutput(config, agent.StructuredOutputFromContext(ctx))
@@ -144,7 +153,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	}
 	if err := acc.err(); err != nil {
 		if acc.finish == genai.FinishReasonMaxTokens {
-			streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, 0, acc.usage.CompletionTokens)
+			streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, int(p.maxTokens), acc.usage.CompletionTokens)
 		}
 		return result, err
 	}

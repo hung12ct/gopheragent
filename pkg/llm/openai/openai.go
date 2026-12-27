@@ -43,6 +43,7 @@ type Provider struct {
 	temperature *float64
 	topP        *float64
 	seed        *int64
+	maxTokens   int
 	effort      string
 	jsonMode    JSONMode
 	imageInput  bool
@@ -72,6 +73,13 @@ func WithTopP(v float64) Option {
 // and for the models that only that API serves.
 func WithSeed(n int64) Option {
 	return providerOptionFunc(func(p *Provider) { p.seed = &n })
+}
+
+// WithMaxTokens caps the tokens of one reply, reasoning included, so leave a
+// model that reasons enough room for both. A reply that reaches the cap comes
+// back with agent.ErrLLMTruncated. Unset (or 0) keeps the endpoint's default.
+func WithMaxTokens(n int) Option {
+	return providerOptionFunc(func(p *Provider) { p.maxTokens = n })
 }
 
 // WithReasoningEffort sends reasoning_effort verbatim on every request and
@@ -237,6 +245,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		req.ToolChoice = "none" // tools stay declared so the cached prefix holds
 	}
 	p.applySampling(&req)
+	setMaxTokens(&req, p.endpoint(), p.maxTokens)
 	req.ReasoningEffort = p.reasoningEffort(ctx)
 	// A failed status response's Retry-After lands in slot and is exposed
 	// through the error's RetryAfter() time.Duration method.
@@ -272,7 +281,7 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	// result so a host can still show what arrived.
 	if err := finishReasonErr(acc.finish); err != nil {
 		if acc.finish == openai.FinishReasonLength {
-			streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, req.MaxTokens, acc.usage.CompletionTokens)
+			streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, p.maxTokens, acc.usage.CompletionTokens)
 		}
 		return result, err
 	}
@@ -339,6 +348,21 @@ func (p *Provider) applySampling(req *openai.ChatCompletionRequest) {
 		seed := int(*p.seed)
 		req.Seed = &seed
 	}
+}
+
+// setMaxTokens caps the reply in the field endpoint reads. OpenAI's newer
+// models refuse max_tokens; most compatible servers know nothing else. The
+// SDK refuses it for the reasoning models too, on any endpoint, by the names
+// listed here.
+func setMaxTokens(req *openai.ChatCompletionRequest, endpoint string, n int) {
+	reasons := slices.ContainsFunc([]string{"o1", "o3", "o4", "gpt-5"}, func(prefix string) bool {
+		return strings.HasPrefix(req.Model, prefix)
+	})
+	if reasons || isOpenAIEndpoint(endpoint) {
+		req.MaxCompletionTokens = n
+		return
+	}
+	req.MaxTokens = n
 }
 
 // nonZeroFloat32 maps an explicit 0 to the smallest positive float32. The

@@ -127,6 +127,7 @@ type responsesRequest struct {
 	Reasoning   *responsesReasoning `json:"reasoning,omitempty"`
 	Temperature *float64            `json:"temperature,omitempty"`
 	TopP        *float64            `json:"top_p,omitempty"`
+	MaxTokens   int                 `json:"max_output_tokens,omitempty"`
 	Stream      bool                `json:"stream"`
 	Store       bool                `json:"store"` // always false, and always sent: the default is true
 }
@@ -230,6 +231,7 @@ func (p *Provider) responsesRequest(ctx context.Context, memory []history.Messag
 		Input:       make([]any, 0, len(memory)),
 		Temperature: p.temperature,
 		TopP:        p.topP,
+		MaxTokens:   p.maxTokens,
 		Stream:      true,
 	}
 	for i := range memory {

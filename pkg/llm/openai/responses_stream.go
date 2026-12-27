@@ -282,7 +282,7 @@ func (a *responsesAcc) finish(p *Provider) (agent.LLMResult, error) {
 		kind = agent.IncompleteBlocked
 	case "max_output_tokens":
 		kind = agent.IncompleteTruncated
-		ev := agent.LimitExhaustedEvent{Kind: agent.LimitKindProviderMaxTokens, Used: a.usage.CompletionTokens}
+		ev := agent.LimitExhaustedEvent{Kind: agent.LimitKindProviderMaxTokens, Limit: p.maxTokens, Used: a.usage.CompletionTokens}
 		// Arguments that do not parse are what the cap left of them.
 		if n := len(res.ToolCalls); n > 0 && !json.Valid([]byte(res.ToolCalls[n-1].ArgsJSON)) {
 			res.ToolCalls, a.openCall = res.ToolCalls[:n-1], true
