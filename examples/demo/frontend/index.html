@@ -1742,19 +1742,18 @@ function createAssistantBlock() {
     return { wrapper: div, content: bubble, rawContent: '' };
 }
 
-function renderActionBox(block, cursor, data) {
-    let rawArgs;
-    try { rawArgs = JSON.parse(data.content); } catch { rawArgs = { raw: data.content }; }
-
-    const approvalId = rawArgs.approval_id || '';
-    const toolName   = rawArgs.tool || 'unknown';
+// p is an ActionRequiredEvent payload; its id is what /api/approve takes.
+function renderActionBox(block, cursor, p) {
+    const approvalId = p.id || '';
+    const toolName   = p.tool || 'unknown';
 
     if (toolName === 'exit_plan_mode') {
-        renderPlanCard(block, cursor, approvalId, rawArgs.plan || '');
+        renderPlanCard(block, cursor, approvalId, p.args || '');
         return;
     }
 
-    const argsObj = rawArgs.args || {};
+    let argsObj;
+    try { argsObj = JSON.parse(p.args); } catch { argsObj = { raw: p.args }; }
     addTimelineItem({
         kind: 'thought',
         icon: '⚠️',
@@ -1867,13 +1866,14 @@ async function sendMessage() {
 
 function handleStreamEvent(data, block, cursor) {
     const sourceTag = data.source ? ` [${data.source}]` : '';
+    const p = data.payload || {};
     switch (data.type) {
         case 'thought': {
             FlowGraph.activateLLM(); // re-activate for subsequent analysis rounds
             addTimelineItem({
                 kind: 'thought',
                 icon: '💭',
-                label: truncate(data.content, 140) + sourceTag,
+                label: truncate(p.message, 140) + sourceTag,
             });
             break;
         }
@@ -1890,7 +1890,7 @@ function handleStreamEvent(data, block, cursor) {
             }
             lastToolCallAt = now;
 
-            const toolName = data.name || extractToolName(data.content);
+            const toolName = p.name || 'tool';
             stats.calls += 1;
             statCalls.textContent = stats.calls;
             graphCount.textContent = `${stats.calls} call${stats.calls === 1 ? '' : 's'}`;
@@ -1912,28 +1912,25 @@ function handleStreamEvent(data, block, cursor) {
             addTimelineItem({
                 kind: 'thought',
                 icon: '·',
-                label: truncate(data.content, 140),
+                label: truncate(p.message, 140),
             });
             break;
         }
         case 'content': {
             finalizeToolDurations();
-            block.rawContent += data.content;
+            block.rawContent += p.text || '';
             block.content.innerHTML = `${renderMarkdown(block.rawContent)}<span class="cursor"></span>`;
             attachImageHandlers(block.content);
             break;
         }
         case 'usage': {
-            try {
-                const u = JSON.parse(data.content);
-                stats.tokens += (u.total_tokens || 0);
-                statTokens.textContent = stats.tokens.toLocaleString();
-            } catch {}
+            stats.tokens += p.usage?.total_tokens || 0;
+            statTokens.textContent = stats.tokens.toLocaleString();
             break;
         }
         case 'action_required': {
             finalizeToolDurations();
-            renderActionBox(block, cursor, data);
+            renderActionBox(block, cursor, p);
             break;
         }
         case 'reflected': {
@@ -1941,12 +1938,12 @@ function handleStreamEvent(data, block, cursor) {
             break;
         }
         case 'task_list': {
-            try { renderTaskList(JSON.parse(data.content)); } catch (err) { console.warn('task_list parse', err); }
+            renderTaskList(p.tasks);
             break;
         }
         case 'error': {
-            addTimelineItem({ kind: 'error', icon: '✖', label: data.content });
-            block.rawContent += `\n\n❌ ${data.content}`;
+            addTimelineItem({ kind: 'error', icon: '✖', label: p.message || 'error' });
+            block.rawContent += `\n\n❌ ${p.message || 'error'}`;
             block.content.innerHTML = renderMarkdown(block.rawContent);
             currentEventSource?.close();
             finishTurn(block, cursor);
@@ -1961,10 +1958,6 @@ function handleStreamEvent(data, block, cursor) {
     }
 }
 
-function extractToolName(desc) {
-    const m = /Executing:\s*(\S+)/.exec(desc || '');
-    return m ? m[1] : (desc || 'tool').trim();
-}
 function truncate(s, n) {
     s = (s || '').replace(/\s+/g, ' ').trim();
     return s.length > n ? s.slice(0, n - 1) + '…' : s;

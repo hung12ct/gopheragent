@@ -181,8 +181,9 @@ func buildConfirmPlan() agent.ConfirmPlanFunc {
 
 		if sseStream := getStream(sessionKey); sseStream != nil {
 			sseStream <- agent.Event(agent.ActionRequiredEvent{
-				Tool: "exit_plan_mode",
-				Args: fmt.Sprintf(`{"approval_id":%q,"plan":%q}`, approvalID, plan),
+				ID:   approvalID,
+				Tool: agent.ExitPlanModeToolName,
+				Args: plan,
 			})
 		}
 
@@ -316,8 +317,9 @@ func buildHITL() agent.ConfirmFunc {
 
 		if sseStream := getStream(sessionKey); sseStream != nil {
 			sseStream <- agent.Event(agent.ActionRequiredEvent{
+				ID:   approvalID,
 				Tool: toolName,
-				Args: fmt.Sprintf(`{"approval_id":%q,"args":%s}`, approvalID, argsJSON),
+				Args: argsJSON,
 			})
 		}
 

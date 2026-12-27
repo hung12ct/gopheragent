@@ -600,24 +600,25 @@ async function sendMessage() {
     currentEventSource.onmessage = e => {
         try {
             const data = JSON.parse(e.data);
+            const p = data.payload || {};
 
             if (data.type === 'thought') {
                 block.thoughts.classList.add('active');
                 const line = document.createElement('div');
                 line.className = 'thought-line';
-                line.innerHTML = `<span class="spinner"></span><span>${esc(data.content)}</span>`;
+                line.innerHTML = `<span class="spinner"></span><span>${esc(p.message)}</span>`;
                 block.thoughts.appendChild(line);
             }
             else if (data.type === 'tool_call') {
                 block.thoughts.classList.add('active');
                 const line = document.createElement('div');
                 line.className = 'thought-line';
-                line.innerHTML = `<span class="tool-badge">TOOL</span><span>${esc(data.content)}</span>`;
+                line.innerHTML = `<span class="tool-badge">TOOL</span><span>${esc(p.name)}</span>`;
                 block.thoughts.appendChild(line);
             }
             else if (data.type === 'content') {
                 block.thoughts.querySelectorAll('.spinner').forEach(s => s.remove());
-                block.rawContent += data.content;
+                block.rawContent += p.text || '';
                 block.content.innerHTML = `${renderMd(block.rawContent)}<span class="cursor"></span>`;
                 attachImgHandlers(block.content);
             }
@@ -625,7 +626,7 @@ async function sendMessage() {
                 currentEventSource.close();
                 sendBtn.disabled = false;
                 cursor.remove();
-                if (data.type === 'error') block.rawContent += `\n\n❌ ${esc(data.content)}`;
+                if (data.type === 'error') block.rawContent += `\n\n❌ ${esc(p.message || 'error')}`;
                 block.content.innerHTML = renderMd(block.rawContent);
                 attachImgHandlers(block.content);
             }
