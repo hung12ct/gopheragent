@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/sashabaranov/go-openai"
@@ -13,7 +14,9 @@ import (
 // agent.ErrLLMAuth, a rate limit (429) with agent.ErrLLMRateLimited and an
 // overloaded backend (503) with agent.ErrLLMOverloaded, leaving every other
 // error untouched. A 429 for an exhausted quota (insufficient_quota) is a
-// billing state no retry fixes, so it is tagged ErrLLMAuth instead.
+// billing state no retry fixes, so it is tagged ErrLLMAuth instead. A prompt
+// refused for policy gets agent.ErrLLMContentBlocked and one too long for the
+// model agent.ErrLLMContextWindow, both terminal too.
 //
 // An invalid key fails identically on every attempt, so without the tag a
 // retry loop burns a call budget against a deterministic config error and
@@ -39,8 +42,20 @@ func classifyErr(err error) error {
 		// misclassifying a genuine auth failure as transient.
 		if code, ok := apiErr.Code.(string); ok {
 			switch code {
-			case "invalid_api_key", "account_deactivated", "insufficient_quota":
+			case "invalid_api_key", "account_deactivated", "insufficient_quota",
+				"credit_balance_exhausted", "project_spend_limit_exceeded", "organization_spend_limit_exceeded":
 				return fmt.Errorf("openai: %w: %w", agent.ErrLLMAuth, err)
+			case "rate_limit_exceeded", "slow_down":
+				return fmt.Errorf("openai: %w: %w", agent.ErrLLMRateLimited, err)
+			case "server_is_overloaded":
+				return fmt.Errorf("openai: %w: %w", agent.ErrLLMOverloaded, err)
+			case "context_length_exceeded":
+				return fmt.Errorf("openai: %w: %w", agent.ErrLLMContextWindow, err)
+			case "invalid_prompt":
+				return fmt.Errorf("openai: %w: %w", agent.ErrLLMContentBlocked, err)
+			}
+			if strings.HasSuffix(code, "_policy") || strings.HasSuffix(code, "_policy_violation") {
+				return fmt.Errorf("openai: %w: %w", agent.ErrLLMContentBlocked, err)
 			}
 		}
 		status := apiErr.HTTPStatusCode

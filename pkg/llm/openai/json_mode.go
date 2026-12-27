@@ -120,10 +120,13 @@ func (p *Provider) structuredOutputFor(
 				Content: instruction,
 			}), nil
 	default:
-		return nil, nil, fmt.Errorf(
-			"openai: structured output requested but this endpoint declares %s: pass WithJSONMode(JSONModeSchema) or WithJSONMode(JSONModeObject) to the constructor",
-			p.jsonMode)
+		return nil, nil, errNoJSONMode(p.jsonMode)
 	}
+}
+
+func errNoJSONMode(m JSONMode) error {
+	return fmt.Errorf(
+		"openai: structured output requested but this endpoint declares %s: pass WithJSONMode(JSONModeSchema) or WithJSONMode(JSONModeObject) to the constructor", m)
 }
 
 // jsonObjectInstruction renders the schema as a prompt fragment, which is
