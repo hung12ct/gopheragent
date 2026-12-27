@@ -30,6 +30,19 @@ jobs:
   test:
     name: Vet & Test
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: gopheragent
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ptest"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
     steps:
       - uses: actions/checkout@v4
 
@@ -49,4 +62,6 @@ jobs:
         run: go build ./...
 
       - name: Test (race detector)
+        env:
+          GOPHERAGENT_TEST_MYSQL_DSN: root:test@tcp(127.0.0.1:3306)/gopheragent?parseTime=true
         run: go test -race -timeout 3m ./...
