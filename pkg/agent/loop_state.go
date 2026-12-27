@@ -49,6 +49,32 @@ type iterationState struct {
 	// decisions holds approvals answered through Resume, keyed by tool
 	// call ID. Read-only once the waves start; nil outside Resume.
 	decisions map[string]bool
+	// answers holds results given through ResumeWithResults, keyed alike.
+	answers map[string]string
+}
+
+// answeredIn returns the calls of wave that ResumeWithResults answered, and
+// the other calls that repeat one of them and so share its answer.
+func (st *iterationState) answeredIn(wave []PendingToolCall) (calls []PendingToolCall, dups []gatedDuplicate) {
+	leaders := make(map[string]string, len(st.answers))
+	for _, tc := range wave {
+		if _, ok := st.answers[tc.ID]; ok {
+			calls = append(calls, tc)
+			leaders[toolCacheKey(tc.Name, tc.ArgsJSON)] = tc.ID
+		}
+	}
+	if len(calls) == 0 {
+		return nil, nil
+	}
+	for _, tc := range wave {
+		if _, ok := st.answers[tc.ID]; ok {
+			continue
+		}
+		if id, ok := leaders[toolCacheKey(tc.Name, tc.ArgsJSON)]; ok {
+			dups = append(dups, gatedDuplicate{call: tc, leaderID: id})
+		}
+	}
+	return calls, dups
 }
 
 // permVerdict is a cached PermissionChecker result for one call. name

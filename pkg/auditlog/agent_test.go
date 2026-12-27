@@ -411,3 +411,14 @@ func TestToolMiddleware_ErrorTextNeedsRequestResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditVerdicts_RecordsAnAnsweredCall(t *testing.T) {
+	f := &fakeEmitter{}
+	AuditVerdicts(f, WithDefaultTenant("acme"))(context.Background(), agent.Verdict{Tool: "ask_user", Ruling: agent.RulingAnswered, Resumed: true})
+	if len(f.events) != 1 { // Send refuses an invalid record
+		t.Fatalf("events = %+v, want one", f.events)
+	}
+	if d, ok := f.events[0].(ApprovalDecision); !ok || d.Decision != DecisionAnswered {
+		t.Fatalf("event = %+v, want an answered ApprovalDecision", f.events[0])
+	}
+}

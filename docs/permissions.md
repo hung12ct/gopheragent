@@ -67,6 +67,17 @@ left without a decision stay pending. `PendingApprovals(ctx, sessionKey)`
 lists what is open, for asking again after a restart or for routing a reply
 to `Resume` instead of `Run`.
 
+When the answer is text rather than yes or no, use `ResumeWithResults`. The
+tool does not run; the model reads the text as its result. Do not auto-allow
+such a tool in a permission policy, or it runs without asking.
+
+```go
+// ask_user has RequiresConfirmation, so the call waits for an answer.
+seq, err := loop.ResumeWithResults(ctx, sessionKey, map[string]string{
+    callID: "12 Le Loi, District 1",
+})
+```
+
 - `agent.WithVerdictHook` observes every ruling, by the policy or a person,
   once per call, including those handed to `Resume`.
 - A new `Run` on the session seals pending calls as cancelled, which is

@@ -13,7 +13,7 @@ import (
 // message) and returns the verdict.
 func turnDetect(ld *loopDetector, name, args, result string) (string, error) {
 	ld.BeginTurn()
-	return ld.AddAndDetect(name, args, result)
+	return ld.AddAndDetect(name, args, result, false)
 }
 
 // addTurn is turnDetect for callers that check the verdict later via Detect.
@@ -32,13 +32,13 @@ func TestLoopDetector_FanOutIsOneDecision(t *testing.T) {
 	ld := newLoopDetector()
 	ld.BeginTurn()
 	for i := range 6 {
-		warn, err := ld.AddAndDetect("save", fmt.Sprintf(`{"item":%d}`, i), "ok")
+		warn, err := ld.AddAndDetect("save", fmt.Sprintf(`{"item":%d}`, i), "ok", false)
 		if err != nil || warn != "" {
 			t.Fatalf("call %d of one fan-out flagged: warn=%q err=%v", i, warn, err)
 		}
 	}
 	for range 6 {
-		if warn, err := ld.AddAndDetect("save", `{"item":0}`, "ok"); err != nil || warn != "" {
+		if warn, err := ld.AddAndDetect("save", `{"item":0}`, "ok", false); err != nil || warn != "" {
 			t.Fatalf("identical siblings flagged: warn=%q err=%v", warn, err)
 		}
 	}

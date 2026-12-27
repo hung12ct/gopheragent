@@ -68,6 +68,12 @@ type Message struct {
 	// job is never mistaken for a loop.
 	Pending bool `json:"pending,omitempty"`
 
+	// Answered is set on a role:"tool" message whose content was given to
+	// AgentLoop.ResumeWithResults instead of coming from the tool. The
+	// anti-loop detector does not take equal answers to different calls (a
+	// person saying "yes" each time) for a stuck agent.
+	Answered bool `json:"answered,omitempty"`
+
 	// CacheHint requests that LLM adapters mark this message as a prompt-cache
 	// breakpoint when the underlying provider supports it. The Anthropic
 	// adapter translates CacheHint=true into `cache_control:{type:"ephemeral"}`

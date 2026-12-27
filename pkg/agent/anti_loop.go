@@ -67,6 +67,9 @@ type callEntry struct {
 	// counts toward the warning but never toward the kill: a user asking
 	// the same question again is not the model being stuck.
 	Prior bool
+	// Answered marks a result a person or the host gave (ResumeWithResults).
+	// Equal answers to different calls are not a streak.
+	Answered bool
 }
 
 func hashStr(s string) uint64 {
@@ -159,7 +162,9 @@ func (ld *loopDetector) seedTurn(calls []history.ToolCall, block []history.Messa
 		if !ok || res.CorrelationID == "" || res.Pending {
 			continue
 		}
-		ld.record(newCallEntry(tc.Name, tc.Arguments, stripLoopWarning(res.Content)), prior)
+		e := newCallEntry(tc.Name, tc.Arguments, stripLoopWarning(res.Content))
+		e.Answered = res.Answered
+		ld.record(e, prior)
 	}
 }
 
@@ -207,9 +212,11 @@ func (ld *loopDetector) recordLocked(e callEntry, prior bool) {
 
 // AddAndDetect records an executed call of the current turn and reports, in
 // the same critical section, a warning to inject or an error that should
-// kill the run. argsJSON is the model's own (unsubstituted) arguments.
-func (ld *loopDetector) AddAndDetect(toolName, argsJSON, result string) (warning string, killErr error) {
+// kill the run. argsJSON is the model's own (unsubstituted) arguments;
+// answered is history.Message.Answered.
+func (ld *loopDetector) AddAndDetect(toolName, argsJSON, result string, answered bool) (warning string, killErr error) {
 	e := newCallEntry(toolName, argsJSON, result)
+	e.Answered = answered
 	ld.mu.Lock()
 	defer ld.mu.Unlock()
 	ld.recordLocked(e, false)
@@ -294,7 +301,7 @@ func (ld *loopDetector) detectLocked() (warning string, killErr error) {
 		}
 		// Different args but an identically-unhelpful result: flailing with
 		// varied inputs against the same brick wall.
-		if prev.ResultHash == last.ResultHash {
+		if prev.ResultHash == last.ResultHash && !last.Answered && !prev.Answered {
 			sameResult.credit(prev)
 		}
 	}
