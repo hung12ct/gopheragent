@@ -138,24 +138,46 @@ func TestFileReadTool_ErrorsOnMissingPath(t *testing.T) {
 	}
 }
 
-func TestFileReadTool_CacheableFlagSet(t *testing.T) {
-	// Cacheable=true must propagate via FuncToolOpts so the agent
-	// loop's tool-result cache picks up identical (path, offset,
-	// length) tuples.
-	tool := fileReadTool(t, FileReadConfig{Root: t.TempDir()})
-	if !tool.Descriptor().Cacheable {
-		t.Fatal("expected Cacheable=true on file_read descriptor")
+// Another file_read with a different root takes the same arguments, so a
+// shared result cache would answer for the wrong root.
+func TestFileReadTool_NotCacheable(t *testing.T) {
+	if fileReadTool(t, FileReadConfig{Root: t.TempDir()}).Descriptor().Cacheable {
+		t.Fatal("file_read must not be cached by its arguments alone")
 	}
 }
 
-func TestPathWithin_HandlesEquality(t *testing.T) {
-	if !pathWithin("/tmp/a", "/tmp/a") {
-		t.Fatal("equal paths should be within")
+func TestFileReadTool_AbsolutePathInsideRoot(t *testing.T) {
+	dir := t.TempDir()
+	p := writeTempFile(t, dir, "a.txt", "inside")
+	out, err := fileReadTool(t, FileReadConfig{Root: dir}).Execute(context.Background(), fmt.Sprintf(`{"path":%q}`, p))
+	if err != nil || !strings.Contains(out.Text, "inside") {
+		t.Fatalf("out = %q, err = %v", out.Text, err)
 	}
-	if pathWithin("/tmp/abc", "/tmp/a") {
-		t.Fatal("prefix-but-not-separator must not be within")
+}
+
+func TestFileReadTool_Symlinks(t *testing.T) {
+	outside := t.TempDir()
+	writeTempFile(t, outside, "secret.txt", "top secret")
+	root := t.TempDir()
+	writeTempFile(t, root, "real.txt", "inside")
+	for link, target := range map[string]string{
+		"file":  filepath.Join(outside, "secret.txt"),
+		"dir":   outside,
+		"local": "real.txt",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
 	}
-	if !pathWithin("/tmp/a/b", "/tmp/a") {
-		t.Fatal("subdir must be within")
+	tool := fileReadTool(t, FileReadConfig{Root: root})
+
+	for _, p := range []string{"file", "dir/secret.txt"} {
+		if out, err := tool.Execute(context.Background(), fmt.Sprintf(`{"path":%q}`, p)); err == nil {
+			t.Errorf("%s: read outside the root: %s", p, out.Text)
+		}
+	}
+	out, err := tool.Execute(context.Background(), `{"path":"local"}`)
+	if err != nil || !strings.Contains(out.Text, "inside") {
+		t.Fatalf("link inside the root: out = %q, err = %v", out.Text, err)
 	}
 }

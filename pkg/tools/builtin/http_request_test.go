@@ -174,3 +174,72 @@ func TestHTTPRequestTool_AllowedHostBypassesSSRF(t *testing.T) {
 		t.Fatalf("status: %d", env.Status)
 	}
 }
+
+// redirectPair starts a server that redirects to a second one reached under
+// another hostname, and reports the last request the second one received.
+func redirectPair(t *testing.T, status int) (from *httptest.Server, target func() *http.Request) {
+	t.Helper()
+	var got *http.Request
+	to := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Clone(context.Background())
+	}))
+	t.Cleanup(to.Close)
+	url := strings.Replace(to.URL, "127.0.0.1", "localhost", 1)
+	from = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, url, status)
+	}))
+	t.Cleanup(from.Close)
+	return from, func() *http.Request { return got }
+}
+
+func TestHTTPRequestTool_RedirectStaysInAllowlist(t *testing.T) {
+	from, target := redirectPair(t, http.StatusFound)
+	tool := NewHTTPRequestTool().WithAllowedHosts("127.0.0.1")
+	// The dialer would stop a loopback target by itself; a public host is
+	// what the allowlist must stop, so let this one through to the check.
+	tool.transport = newSSRFSafeTransport(map[string]bool{"127.0.0.1": true, "localhost": true})
+
+	_, err := tool.Execute(context.Background(), `{"url":"`+from.URL+`"}`)
+	if err == nil || !strings.Contains(err.Error(), "allowlist") {
+		t.Fatalf("redirect out of the allowlist: err = %v, want an allowlist error", err)
+	}
+	if target() != nil {
+		t.Fatal("the host outside the allowlist was called")
+	}
+}
+
+func TestHTTPRequestTool_RedirectToAnotherHostDropsCustomHeaders(t *testing.T) {
+	from, target := redirectPair(t, http.StatusTemporaryRedirect)
+	tool := NewHTTPRequestTool().WithAllowedHosts("127.0.0.1", "localhost")
+
+	args := `{"url":"` + from.URL + `","method":"POST","body":"{}","headers":{"X-Api-Key":"k","Content-Type":"application/json"}}`
+	if _, err := tool.Execute(context.Background(), args); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	got := target()
+	if got == nil {
+		t.Fatal("redirect between allowlisted hosts was not followed")
+	}
+	if v := got.Header.Get("X-Api-Key"); v != "" {
+		t.Fatalf("X-Api-Key sent to another host: %q", v)
+	}
+	if v := got.Header.Get("Content-Type"); v != "application/json" {
+		t.Fatalf("Content-Type = %q, want it kept for the resent body", v)
+	}
+}
+
+func TestHTTPRequestTool_RedirectLoopStops(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		http.Redirect(w, r, "/", http.StatusFound)
+	}))
+	defer srv.Close()
+	tool := NewHTTPRequestTool().WithAllowedHosts("127.0.0.1")
+	if _, err := tool.Execute(context.Background(), `{"url":"`+srv.URL+`"}`); err == nil {
+		t.Fatal("expected an error for a redirect loop")
+	}
+	if calls != maxHTTPRedirects {
+		t.Fatalf("server saw %d requests, want %d", calls, maxHTTPRedirects)
+	}
+}

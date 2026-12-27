@@ -52,3 +52,29 @@ func TestDialValidated_DialsIPNotHostname(t *testing.T) {
 		t.Fatal("expected error for empty address list")
 	}
 }
+
+func TestIsPrivateIP_ReservedAndEmbeddedRanges(t *testing.T) {
+	for _, s := range []string{
+		"198.18.0.1", "198.19.255.255", "192.0.0.8",
+		"fec0::1", "ff02::1", "2001:db8::1", "100::1",
+		"::127.0.0.1",
+		"64:ff9b::a9fe:a9fe", // NAT64 of 169.254.169.254
+		"64:ff9b::10.0.0.1",
+		"64:ff9b:1::1",
+		"2002:7f00:1::", // 6to4 of 127.0.0.1
+		"2001:0:4136:e378:8000:63bf:3fff:fdd2",
+	} {
+		if !isPrivateIP(net.ParseIP(s)) {
+			t.Errorf("isPrivateIP(%s) = false, want true", s)
+		}
+	}
+	for _, s := range []string{
+		"8.8.8.8", "192.0.1.1", "198.17.255.255", "198.20.0.1",
+		"2606:4700:4700::1111", "2001:4860:4860::8888",
+		"64:ff9b::8.8.8.8", // how a public IPv4 host looks behind NAT64
+	} {
+		if isPrivateIP(net.ParseIP(s)) {
+			t.Errorf("isPrivateIP(%s) = true, want false", s)
+		}
+	}
+}

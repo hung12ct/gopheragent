@@ -314,7 +314,8 @@ type AgentLoop struct {
 	// and the plan-mode gate still block.
 	DeferApprovals bool
 
-	// Cache provides optional tool result caching with trigram similarity matching.
+	// Cache provides optional caching of Cacheable tools' results, matched on
+	// the tool name and its exact arguments (key order and spacing aside).
 	// If nil, caching is disabled. Set via cache.NewSearchCache().
 	Cache *cache.SearchCache
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 
 	"github.com/hung12ct/gopheragent/pkg/skills"
@@ -115,10 +114,7 @@ func resolveSkills(ctx context.Context, cfg *SkillsConfig, baseDir string) (*ski
 			}
 			dir = filepath.Join(baseDir, dir)
 		}
-		if _, err := os.Stat(dir); err != nil {
-			return nil, fmt.Errorf("agent.skills.sources dir %q: %w", src.Dir, err)
-		}
-		set, err := skills.FromFS(ctx, os.DirFS(dir), skillOptions(cfg, src)...)
+		set, err := skills.FromDir(ctx, dir, skillOptions(cfg, src)...)
 		if err != nil {
 			return nil, fmt.Errorf("agent.skills.sources dir %q: %w", src.Dir, err)
 		}

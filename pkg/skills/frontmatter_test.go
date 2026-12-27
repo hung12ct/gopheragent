@@ -1,6 +1,10 @@
 package skills
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+)
 
 func TestParseSkillDoc_HappyPath(t *testing.T) {
 	doc := `---
@@ -32,7 +36,7 @@ Body text.
 	if fm.Metadata["author"] != "hung" {
 		t.Fatalf("metadata lost: %+v", fm.Metadata)
 	}
-	if fm.AllowedTools != "Bash(git:*) Read" {
+	if !slices.Equal(fm.AllowedTools, toolList{"Bash(git:*)", "Read"}) {
 		t.Fatalf("allowed-tools lost: %q", fm.AllowedTools)
 	}
 	if body != "# PDF Reader\n\nBody text.\n" {
@@ -108,7 +112,7 @@ Body.
 	if !lenient {
 		t.Fatal("expected the lenient path")
 	}
-	if fm.AllowedTools != "" {
+	if len(fm.AllowedTools) != 0 {
 		t.Fatalf("lenient fallback must not recover allowed-tools, got %q", fm.AllowedTools)
 	}
 	if fm.License != "" || fm.Compatibility != "" {
@@ -249,5 +253,57 @@ func TestFrontmatterValidate_Bounds(t *testing.T) {
 	fm.Metadata = map[string]string{"k": string(make([]byte, MaxMetadataValueLen+1))}
 	if err := fm.validate(); err == nil {
 		t.Fatal("over-length metadata value must be rejected")
+	}
+}
+
+// A value of the wrong type is a mistake in valid YAML. Dropping to the line
+// scanner would lose the license, tools and metadata without a word.
+func TestParseSkillDoc_TypeErrorIsNotBrokenYAML(t *testing.T) {
+	doc := "---\nname: thing\ndescription: A thing.\nlicense: MIT\nmetadata:\n  tags: [a, b]\n  owner: me\n---\nBody.\n"
+	if _, _, lenient, err := parseSkillDoc(doc, true); err == nil {
+		t.Fatalf("strict mode accepted a list as a metadata value (lenient=%v)", lenient)
+	}
+	fm, _, lenient, err := parseSkillDoc(doc, false)
+	if err != nil || lenient {
+		t.Fatalf("non-strict: err=%v lenient=%v", err, lenient)
+	}
+	if fm.License != "MIT" || fm.Metadata["owner"] != "me" {
+		t.Fatalf("non-strict lost the fields that are valid: %+v", fm)
+	}
+}
+
+func TestParseSkillDoc_AllowedToolsList(t *testing.T) {
+	doc := "---\nname: thing\ndescription: A thing.\nlicense: MIT\nallowed-tools:\n  - Read\n  - Bash(git diff:*)\n---\nBody.\n"
+	fm, _, lenient, err := parseSkillDoc(doc, true)
+	if err != nil || lenient {
+		t.Fatalf("err=%v lenient=%v", err, lenient)
+	}
+	if len(fm.AllowedTools) != 2 || fm.AllowedTools[1] != "Bash(git diff:*)" || fm.License != "MIT" {
+		t.Fatalf("fields lost: %+v", fm)
+	}
+}
+
+func TestParseSkillDoc_LenientRefusesBlockScalar(t *testing.T) {
+	for _, ind := range []string{">", "|", ">-", "|2+"} {
+		doc := "---\nname: thing\ndescription: " + ind + "\n  The real text.\ncompatibility: needs: python\n---\nBody.\n"
+		if fm, _, _, err := parseSkillDoc(doc, true); err == nil {
+			t.Errorf("%q recovered as description %q", ind, fm.Description)
+		}
+	}
+}
+
+func TestFrontmatterValidate_CountsCharacters(t *testing.T) {
+	fm := frontmatter{
+		Name:          "ok",
+		Description:   strings.Repeat("ệ", MaxDescriptionLen),
+		Compatibility: strings.Repeat("ệ", MaxCompatibilityLen),
+		Metadata:      map[string]string{"k": strings.Repeat("ệ", MaxMetadataValueLen)},
+	}
+	if err := fm.validate(); err != nil {
+		t.Fatalf("limits are in characters: %v", err)
+	}
+	fm.Description += "ệ"
+	if err := fm.validate(); err == nil {
+		t.Fatal("over-length description accepted")
 	}
 }

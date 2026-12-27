@@ -34,14 +34,12 @@ type fileReadArgs struct {
 }
 
 // RegisterFileRead registers a read-only file tool sandboxed to
-// cfg.Root. Every read is constrained to that directory — requests
-// whose cleaned absolute path does not live under Root are rejected
-// before the OS is even touched.
+// cfg.Root. Every read is constrained to that directory: a path outside
+// Root is rejected before the OS is touched, and a symbolic link is
+// followed only while it stays inside Root (absolute links never are).
 //
-// Cacheable=true opts identical (path, offset, length) tuples into
-// the agent-loop tool-result cache for the process lifetime; files
-// can change on disk between turns, but the cache is in-memory and
-// short-lived so staleness is bounded.
+// Results are not cached: a cache key holds the arguments but not Root, so
+// two agents sharing a cache would read each other's files.
 //
 // To pair this with a companion writer, gate that tool behind
 // RequiresConfirmation=true rather than extending this registration.
@@ -53,7 +51,7 @@ func RegisterFileRead(reg tools.Registerer, cfg FileReadConfig) error {
 		func(ctx context.Context, args fileReadArgs) (tools.Result, error) {
 			return executeFileRead(ctx, cfg, args)
 		},
-		tools.FuncToolOpts{Cacheable: true, ReadOnly: true})
+		tools.FuncToolOpts{ReadOnly: true})
 }
 
 // executeFileRead is the typed-arg body extracted so the
@@ -81,11 +79,20 @@ func executeFileRead(_ context.Context, cfg FileReadConfig, args fileReadArgs) (
 	if err != nil {
 		return tools.Result{}, fmt.Errorf("tools: invalid path: %w", err)
 	}
-	if !pathWithin(cleaned, absRoot) {
+	rel, err := filepath.Rel(absRoot, cleaned)
+	if err != nil || !filepath.IsLocal(rel) {
 		return tools.Result{}, fmt.Errorf("tools: path %q is outside the configured root", args.Path)
 	}
 
-	info, err := os.Stat(cleaned)
+	// os.Root resolves links itself, so neither a link in the tree nor one
+	// swapped in after the check above can lead outside.
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return tools.Result{}, fmt.Errorf("tools: open root: %w", err)
+	}
+	defer func() { _ = root.Close() }() // read-only; a close error cannot lose data
+
+	info, err := root.Stat(rel)
 	if err != nil {
 		return tools.Result{}, fmt.Errorf("tools: stat %q: %w", args.Path, err)
 	}
@@ -93,7 +100,7 @@ func executeFileRead(_ context.Context, cfg FileReadConfig, args fileReadArgs) (
 		return tools.Result{}, fmt.Errorf("tools: %q is a directory, not a file", args.Path)
 	}
 
-	f, err := os.Open(cleaned)
+	f, err := root.Open(rel)
 	if err != nil {
 		return tools.Result{}, fmt.Errorf("tools: open %q: %w", args.Path, err)
 	}
@@ -127,15 +134,4 @@ func executeFileRead(_ context.Context, cfg FileReadConfig, args fileReadArgs) (
 		return tools.Result{}, fmt.Errorf("tools: marshal: %w", err)
 	}
 	return tools.Text(string(out)), nil
-}
-
-// pathWithin reports whether target lives under root. Both arguments must
-// already be cleaned absolute paths.
-func pathWithin(target, root string) bool {
-	if target == root {
-		return true
-	}
-	sep := string(os.PathSeparator)
-	root = strings.TrimRight(root, sep) + sep
-	return strings.HasPrefix(target, root)
 }

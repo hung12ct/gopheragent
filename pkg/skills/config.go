@@ -158,12 +158,13 @@ func SkipDirs(names ...string) Option {
 	}
 }
 
-// Strict controls whether unrecognized frontmatter keys reject a skill.
+// Strict controls whether unrecognized frontmatter keys, and values of the
+// wrong type, reject a skill.
 //
 // The Agent Skills spec makes unknown keys a validation error, which is the
 // default here: an unexpected key usually means a typo in a key that was
 // supposed to do something. Set false to interoperate with producers that
-// ship extensions.
+// ship extensions; what does not fit is then left out.
 func Strict(on bool) Option { return func(c *config) { c.strict = on } }
 
 // newConfig resolves opts over the documented defaults.

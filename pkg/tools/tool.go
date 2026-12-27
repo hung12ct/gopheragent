@@ -41,7 +41,10 @@ type ToolDescriptor struct {
 	RequiresConfirmation bool
 	// Cacheable is true when the tool's results are deterministic and safe
 	// for the agent loop to cache by (name, argsJSON). Tools that hit live
-	// data (prices, time, remote APIs without idempotency) leave this false.
+	// data (prices, time, remote APIs without idempotency) leave this false,
+	// and so do tools whose result depends on anything else that agents
+	// sharing a cache may differ in: a root directory, a tenant, a user on
+	// the context.
 	Cacheable bool
 	// ReadOnly is true when a call has no side effects (searches, reads,
 	// lookups), so running it before the model's response is complete —

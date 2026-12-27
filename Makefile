@@ -77,8 +77,8 @@ eval-example: ## run the deterministic example eval suite
 bench: ## run all benchmarks
 	go test ./... -run='^$$' -bench=. -benchmem
 
-## bench-cache: benchmark trigram cache only
-bench-cache: ## benchmark trigram cache only
+## bench-cache: benchmark tool-result cache only
+bench-cache: ## benchmark tool-result cache only
 	go test ./pkg/cache/ -run='^$$' -bench=. -benchmem -v
 
 ## bench-agent: benchmark agent hot paths (pruning, anti-loop, middleware)

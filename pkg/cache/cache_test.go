@@ -16,19 +16,6 @@ func TestSearchCache_ExactMatch(t *testing.T) {
 	}
 }
 
-func TestSearchCache_SimilarityMatch(t *testing.T) {
-	c := NewSearchCache(10, 5*time.Minute)
-	c.Put("find top creatives on facebook", "facebook_results")
-
-	val, ok := c.Get("find top creative on facebook")
-	if !ok {
-		t.Fatal("expected similarity match")
-	}
-	if val != "facebook_results" {
-		t.Fatalf("expected 'facebook_results', got %q", val)
-	}
-}
-
 func TestSearchCache_NoMatchForDissimilar(t *testing.T) {
 	c := NewSearchCache(10, 5*time.Minute)
 	c.Put("find top creatives on facebook", "facebook_results")
@@ -124,7 +111,7 @@ func BenchmarkSearchCache_Get_Hit(b *testing.B) {
 	c.Put("find top creatives on facebook", "result")
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		c.Get("find top creative on facebook") // slight variation → similarity match
+		c.Get("find top creatives on facebook")
 	}
 }
 
@@ -154,4 +141,14 @@ func BenchmarkSearchCache_ConcurrentReadWrite(b *testing.B) {
 			i++
 		}
 	})
+}
+
+func TestSearchCache_NearMissesStayApart(t *testing.T) {
+	c := NewSearchCache(10, 5*time.Minute)
+	c.Put(`find_order:{"id":1001}`, "order 1001")
+	for _, key := range []string{`find_order:{"id":1002}`, `find_orders:{"id":1001}`, `FIND_ORDER:{"id":1001}`} {
+		if got, ok := c.Get(key); ok {
+			t.Errorf("Get(%s) = %q, want a miss", key, got)
+		}
+	}
 }

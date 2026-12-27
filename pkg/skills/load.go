@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // skillFileName is matched byte-exactly against directory entries rather
@@ -32,8 +34,8 @@ var errOversize = errors.New("skills: file exceeds size limit")
 // Trust defaults to Untrusted — pass TrustedSource for content you control.
 //
 // Taking an fs.FS rather than a directory path is what keeps this usable
-// from a server: os.DirFS covers the on-disk case in one line, an embed.FS
-// needs no filesystem at all, and a custom FS covers per-tenant skills read
+// from a server: FromDir covers the on-disk case, an embed.FS needs no
+// filesystem at all, and a custom FS covers per-tenant skills read
 // from a database. It also means fs.ValidPath rejects parent-directory and
 // absolute paths at the stdlib boundary, so traversal is impossible rather
 // than merely guarded against.
@@ -41,7 +43,11 @@ var errOversize = errors.New("skills: file exceeds size limit")
 // Per-skill problems never fail the call: one malformed SKILL.md must not
 // break agent startup. They are recorded in Set.Skipped, which callers
 // should log once — silently dropping them makes "my skill isn't loading"
-// undiagnosable. An error is returned only when ctx is cancelled.
+// undiagnosable. An error is returned when ctx is cancelled or the root of
+// fsys cannot be read, which is a wrong path rather than a bad skill.
+//
+// For a directory on disk, prefer FromDir: os.DirFS follows symbolic links
+// out of its root.
 //
 // Cost is O(entries) syscalls, paid once. Call it at construction and share
 // the resulting Set; never call it per request.
@@ -54,6 +60,21 @@ func FromFS(ctx context.Context, fsys fs.FS, opts ...Option) (*Set, error) {
 		return nil, err
 	}
 	return l.finish(), nil
+}
+
+// FromDir loads every skill under dir, as FromFS does.
+//
+// Every read, now or later through Set.File, is confined to dir by os.Root:
+// a file replaced after loading by a symbolic link that leads outside is
+// refused. The Set keeps dir open for as long as it is reachable.
+func FromDir(ctx context.Context, dir string, opts ...Option) (*Set, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("skills: open root: %w", err)
+	}
+	// Not closed here: the Set reads resource files through it on demand,
+	// and the runtime closes it once the Set is collected.
+	return FromFS(ctx, root.FS(), opts...)
 }
 
 // New builds a Set from skills already in memory — rows from a database, a
@@ -150,6 +171,9 @@ type loader struct {
 func (l *loader) walk(ctx context.Context, fsys fs.FS) error {
 	return fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if p == "." {
+				return fmt.Errorf("skills: read root: %w", walkErr)
+			}
 			l.skip(p, "", SkipUnreadable, walkErr)
 			return fs.SkipDir
 		}
@@ -169,6 +193,9 @@ func (l *loader) walk(ctx context.Context, fsys fs.FS) error {
 		}
 		entries, err := fs.ReadDir(fsys, p)
 		if err != nil {
+			if p == "." {
+				return fmt.Errorf("skills: read root: %w", err)
+			}
 			l.skip(p, "", SkipUnreadable, err)
 			return fs.SkipDir
 		}
@@ -234,7 +261,7 @@ func (l *loader) admit(fsys fs.FS, dir string, entries []fs.DirEntry) {
 		License:       fm.License,
 		Compatibility: fm.Compatibility,
 		Metadata:      fm.Metadata,
-		AllowedTools:  strings.Fields(fm.AllowedTools),
+		AllowedTools:  fm.AllowedTools,
 		Lenient:       lenient,
 		fsys:          fsys,
 	})
@@ -337,6 +364,9 @@ func collectFiles(fsys fs.FS, dir string, entries []fs.DirEntry, cfg config) []s
 				return
 			}
 			name := e.Name()
+			if strings.ContainsFunc(name, breaksLine) {
+				continue
+			}
 			full := path.Join(sub, name)
 			if e.IsDir() {
 				if _, skip := cfg.skipDirs[name]; skip || depth >= cfg.maxDepth {
@@ -365,6 +395,12 @@ func collectFiles(fsys fs.FS, dir string, entries []fs.DirEntry, cfg config) []s
 	walk(dir, entries, 0)
 	sort.Strings(files)
 	return files
+}
+
+// breaksLine reports whether r could end the line a file name is listed on,
+// letting the name go on as text of its own in the model's context.
+func breaksLine(r rune) bool {
+	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
 }
 
 // relTo returns full expressed relative to dir, using forward slashes.

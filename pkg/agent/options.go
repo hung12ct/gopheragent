@@ -134,7 +134,8 @@ func WithConfirmPlan(fn ConfirmPlanFunc) Option {
 	return func(al *AgentLoop) { al.ConfirmPlan = fn }
 }
 
-// WithCache enables tool result caching with trigram similarity matching.
+// WithCache enables result caching for Cacheable tools, matched on the tool
+// name and its exact arguments. Agents given the same cache share results.
 // nil disables caching (default). Build a cache with cache.NewSearchCache.
 func WithCache(c *cache.SearchCache) Option {
 	return func(al *AgentLoop) { al.Cache = c }

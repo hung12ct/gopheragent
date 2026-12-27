@@ -68,7 +68,7 @@ type Skill struct {
 	// point of not doing so. Adopters may intersect it with their registry
 	// to RESTRICT what a skill may call; never use it to GRANT.
 	AllowedTools []string
-	// Lenient is true when strict YAML parsing failed and the fallback
+	// Lenient is true when the frontmatter was not valid YAML and the fallback
 	// scanner recovered this skill from Name and Description alone. Every
 	// other optional field is empty in that case — see frontmatter.go.
 	Lenient bool

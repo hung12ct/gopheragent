@@ -272,3 +272,56 @@ func TestSet_ConcurrentReadsAreRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFile_TruncatesAtCharacterBoundary(t *testing.T) {
+	set := mustLoad(t, fstest.MapFS{
+		"alpha/SKILL.md": {Data: []byte(skillDoc("alpha", "A."))},
+		"alpha/vi.txt":   {Data: []byte("abệcd")},
+		"alpha/bin":      {Data: []byte{'a', 0xff, 0xff, 0xff, 0xff}},
+	}, TrustedSource(), MaxResourceBytes(4))
+
+	content, truncated, err := set.File(context.Background(), "alpha", "vi.txt")
+	if err != nil || !truncated || content != "ab" {
+		t.Fatalf("got %q truncated=%v err=%v, want \"ab\"", content, truncated, err)
+	}
+	// Bytes that are not UTF-8 anyway are cut at the limit.
+	if content, _, _ = set.File(context.Background(), "alpha", "bin"); len(content) != 4 {
+		t.Fatalf("binary content cut to %d bytes, want 4", len(content))
+	}
+}
+
+func TestFromDir_FileSwappedForLinkIsRefused(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	ref := filepath.Join(root, "alpha", "ref.md")
+	if err := os.Mkdir(filepath.Dir(ref), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for p, s := range map[string]string{
+		filepath.Join(root, "alpha", "SKILL.md"): skillDoc("alpha", "A."),
+		ref:                                      "reference",
+	} {
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set, err := FromDir(context.Background(), root, TrustedSource())
+	if err != nil {
+		t.Fatalf("FromDir: %v", err)
+	}
+	if content, _, err := set.File(context.Background(), "alpha", "ref.md"); err != nil || content != "reference" {
+		t.Fatalf("before the swap: %q, %v", content, err)
+	}
+	if err := os.Remove(ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, ref); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if content, _, err := set.File(context.Background(), "alpha", "ref.md"); err == nil {
+		t.Fatalf("followed a link out of the root: %q", content)
+	}
+}

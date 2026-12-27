@@ -51,7 +51,9 @@ and when to reach for it*, not just a title.
 
 Unknown frontmatter keys are rejected by default — an unexpected key is almost
 always a typo in a key meant to do something. Optional fields: `license`,
-`compatibility`, `metadata`, `allowed-tools`.
+`compatibility`, `metadata` (string values only), `allowed-tools` (a
+space-separated string or a list). A value of the wrong type is rejected like an
+unknown key. `skills.Strict(false)` ignores both kinds of mistake instead.
 
 ## From YAML
 
@@ -78,11 +80,11 @@ loop, sm, cfg, err := builder.BuildFromYAMLContext(ctx, "agent.yaml", catalog, p
 
 ## From Go
 
-`pkg/skills` loads from any `io/fs.FS`, not from a directory path. That is what
-makes it work outside a CLI:
+`pkg/skills` loads from any `io/fs.FS`, not only from a directory path. That is
+what makes it work outside a CLI:
 
 ```go
-set, err := skills.FromFS(ctx, os.DirFS("./skills"), skills.TrustedSource())  // disk
+set, err := skills.FromDir(ctx, "./skills", skills.TrustedSource())             // disk
 
 //go:embed skills
 var skillFS embed.FS
@@ -96,10 +98,14 @@ work in a distroless image. A custom `fs.FS` covers per-tenant content. And
 because `fs.ValidPath` rejects `..` and absolute paths at the stdlib boundary,
 path traversal is structurally impossible rather than defended against.
 
+`FromDir` confines every read to the directory, so a file swapped for a symbolic
+link that leads outside is refused. `FromFS` with `os.DirFS` would follow it.
+A directory that does not exist is an error, not an empty set.
+
 Wiring by hand:
 
 ```go
-set, err := skills.FromFS(ctx, os.DirFS("./skills"), skills.TrustedSource())
+set, err := skills.FromDir(ctx, "./skills", skills.TrustedSource())
 if err != nil {
     return err
 }
@@ -144,8 +150,9 @@ sources:
 Untrusted skills still load. What changes is the path the model takes to reach
 them: they appear under a separate `read_skill_untrusted` tool carrying
 `RequiresConfirmation`, so your HITL gate fires and a human sees the
-instructions first. The two tools have disjoint name enums, and trust is
-re-checked on execute, so the model cannot route around the gate.
+instructions first. Their bundled files go through `read_skill_file_untrusted`,
+gated the same way. Trusted and untrusted tools have disjoint name enums, and
+trust is re-checked on execute, so the model cannot route around the gate.
 
 Two things GopherAgent will not do, both permanent:
 
@@ -217,7 +224,7 @@ The YAML builder logs these for you at startup.
 
 One deliberate leniency: `description: Use when: the user asks about X` is not
 valid YAML, but it is the format's own idiom and appears throughout published
-skills. When strict parsing fails, a fallback scanner recovers `name` and
+skills. When the YAML does not parse, a fallback scanner recovers `name` and
 `description` — and nothing else. A file whose YAML does not parse is precisely
 where a privilege grant must not be read out of half-understood text.
 `Skill.Lenient` reports when that happened.
