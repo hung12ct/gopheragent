@@ -80,6 +80,9 @@ seq, err := loop.ResumeWithResults(ctx, sessionKey, map[string]string{
 
 - `agent.WithVerdictHook` observes every ruling, by the policy or a person,
   once per call, including those handed to `Resume`.
+- Drop repeated deliveries of one answer (webhook retries) yourself. Some
+  providers reuse a call ID in a later turn, so a late repeat can answer the
+  next question or approve the next action.
 - A new `Run` on the session seals pending calls as cancelled, which is
   how a user moving on reads to the model.
 - Runs on one session are serialized within one `AgentLoop`. With several

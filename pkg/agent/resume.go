@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"maps"
 	"slices"
 	"sync"
 
@@ -32,15 +33,19 @@ import (
 // answers the same call first, or moves the session on to another turn, this
 // run ends with ErrUnknownApproval (ErrNothingToResume once nothing is
 // pending) and applies none of its decisions.
+//
+// Some providers repeat a call ID in a later turn. An answer delivered twice,
+// the second time after the session has moved on, can then name a new call, so
+// drop repeated deliveries before calling Resume or ResumeWithResults.
 func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions map[string]bool) (iter.Seq[StreamEvent], error) {
-	return resumeWith(ctx, al, sessionKey, decisions, func(st *iterationState) { st.decisions = decisions })
+	return resumeWith(ctx, al, sessionKey, decisions, func(st *iterationState, m map[string]bool) { st.decisions = m })
 }
 
 // ResumeWithResults is Resume for calls whose result comes from outside: it
 // maps a pending call's ID to the text the model reads as that call's result.
 // The tool itself does not run. Use it for a question to a person ("which
 // address?") or for work the host did on its own. OnToolResult sees the text
-// as it would the tool's.
+// as it would the tool's, with no structured value.
 //
 // A call can be answered when it waits for approval, so give such a tool
 // RequiresConfirmation and set DeferApprovals. A Permissions policy that
@@ -52,12 +57,13 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 // answer another of the same turn, call one method and then the other: the
 // model is not asked to go on until every call has a result.
 func (al *AgentLoop) ResumeWithResults(ctx context.Context, sessionKey string, results map[string]string) (iter.Seq[StreamEvent], error) {
-	return resumeWith(ctx, al, sessionKey, results, func(st *iterationState) { st.answers = results })
+	return resumeWith(ctx, al, sessionKey, results, func(st *iterationState, m map[string]string) { st.answers = m })
 }
 
 // resumeWith checks that every key of given is an open approval and returns
 // the run that finishes the pending turn. apply hands given to that turn.
-func resumeWith[T any](ctx context.Context, al *AgentLoop, sessionKey string, given map[string]T, apply func(*iterationState)) (iter.Seq[StreamEvent], error) {
+func resumeWith[T any](ctx context.Context, al *AgentLoop, sessionKey string, given map[string]T, apply func(*iterationState, map[string]T)) (iter.Seq[StreamEvent], error) {
+	given = maps.Clone(given) // read later, when the caller may have reused it
 	existing, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
 		return nil, fmt.Errorf("agent: resume: load history: %w", err)
@@ -95,7 +101,7 @@ func resumeWith[T any](ctx context.Context, al *AgentLoop, sessionKey string, gi
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		internalChan := make(chan StreamEvent, runIterationStreamBuffer)
-		go al.resumeLogicLoop(runCtx, sessionKey, stillOpen, apply, internalChan)
+		go al.resumeLogicLoop(runCtx, sessionKey, stillOpen, func(st *iterationState) { apply(st, given) }, internalChan)
 		yieldEvents(internalChan, yield, emitThoughts, cancel)
 	}, nil
 }

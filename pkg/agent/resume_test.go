@@ -631,3 +631,101 @@ func TestResumeWithResults_AnswerSurvivesModeChanges(t *testing.T) {
 type allowAll struct{}
 
 func (allowAll) Check(context.Context, string, string) PermissionDecision { return PermissionAllow }
+
+// Repeats are matched the way PendingApprovals folds them: after references
+// are resolved.
+func TestResumeWithResults_RepeatThroughAnotherReference(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{
+			{ID: "a", Name: "first", ArgsJSON: `{}`},
+			{ID: "b", Name: "second", ArgsJSON: `{}`},
+			{ID: "w", Name: "wipe", ArgsJSON: `{}`},
+			{ID: "c1", Name: "ask_user", ArgsJSON: `{"q":"<output_of:a>"}`},
+			{ID: "c2", Name: "ask_user", ArgsJSON: `{"q":"<output_of:b>"}`},
+			{ID: "c3", Name: "ask_user", ArgsJSON: `{"q":"<output_of:w>"}`},
+		}},
+	}}, &argRecorder{name: "first", out: "x"}, &argRecorder{name: "second", out: "x"},
+		&sideEffectTool{name: "wipe", confirm: true}, &sideEffectTool{name: "ask_user", confirm: true})
+	ctx := context.Background()
+	_, _ = drain(loop.RunText(ctx, "s1", "go"))
+	seq, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "ANS"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := drain(seq); !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "w" {
+		t.Fatalf("ids = %v, err = %v; want only w pending", ids, err)
+	}
+	msgs := toolTail(t, sm)
+	if contentOf(msgs, "c1") != "ANS" || contentOf(msgs, "c2") != "ANS" {
+		t.Fatalf("answers = %q, %q; want both ANS", contentOf(msgs, "c1"), contentOf(msgs, "c2"))
+	}
+	if got := contentOf(msgs, "c3"); got != "" {
+		t.Fatalf("a call behind the open approval was closed with %q", got)
+	}
+}
+
+// The caller may reuse its map as soon as the method returns.
+func TestResume_KeepsItsOwnCopyOfTheMap(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	wipe := &sideEffectTool{name: "wipe", confirm: true}
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{
+		askTurn("c1", `{}`),
+		{ToolCalls: []PendingToolCall{{ID: "c2", Name: "wipe", ArgsJSON: `{}`}}},
+		{Content: "done"},
+	}}, wipe, &sideEffectTool{name: "ask_user", confirm: true})
+	ctx := context.Background()
+	_, _ = drain(loop.RunText(ctx, "s1", "go"))
+	answers := map[string]string{"c1": "ANS"}
+	seq, err := loop.ResumeWithResults(ctx, "s1", answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(answers)
+	if ids, _ := drain(seq); len(ids) != 1 || ids[0] != "c2" || contentOf(toolTail(t, sm), "c1") != "ANS" {
+		t.Fatalf("ids = %v, answer = %q", ids, contentOf(toolTail(t, sm), "c1"))
+	}
+	decisions := map[string]bool{"c2": false}
+	seq, err = loop.Resume(ctx, "s1", decisions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decisions["c2"] = true
+	if _, err := drain(seq); err != nil || wipe.runs.Load() != 0 {
+		t.Fatalf("err = %v, runs = %d; a denied call must not run", err, wipe.runs.Load())
+	}
+}
+
+// "Anything else?" may be asked again and again while the answers differ; the
+// same question with the same answer is still a loop.
+func TestResumeWithResults_SameQuestion(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer func(i int) string
+		loops  bool
+	}{
+		"new answers": {func(i int) string { return fmt.Sprintf("item %d", i) }, false},
+		"same answer": {func(int) string { return "no" }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const n = 7
+			var turns []LLMResult
+			for i := range n {
+				turns = append(turns, askTurn(fmt.Sprintf("c%d", i), `{"q":"anything else?"}`))
+			}
+			loop := deferredLoop(t, history.NewInMemSessionManager("sys"), &scriptProvider{turns: append(turns, LLMResult{Content: "done"})},
+				&sideEffectTool{name: "ask_user", confirm: true})
+			ctx := context.Background()
+			_, err := drain(loop.RunText(ctx, "s1", "go"))
+			for i := 0; i < n && errors.Is(err, ErrApprovalPending); i++ {
+				seq, rerr := loop.ResumeWithResults(ctx, "s1", map[string]string{fmt.Sprintf("c%d", i): tc.answer(i)})
+				if rerr != nil {
+					t.Fatalf("answer %d: %v", i, rerr)
+				}
+				_, err = drain(seq)
+			}
+			if errors.Is(err, ErrLoopDetected) != tc.loops || (!tc.loops && err != nil) {
+				t.Fatalf("err = %v, want loop = %v", err, tc.loops)
+			}
+		})
+	}
+}

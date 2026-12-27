@@ -54,13 +54,17 @@ type iterationState struct {
 }
 
 // answeredIn returns the calls of wave that ResumeWithResults answered, and
-// the other calls that repeat one of them and so share its answer.
-func (st *iterationState) answeredIn(wave []PendingToolCall) (calls []PendingToolCall, dups []gatedDuplicate) {
+// the other calls that repeat one of them and so share its answer. Repeats
+// are matched with references resolved, as PendingApprovals folds them; a
+// call that refers to one still without a result is left alone.
+func (st *iterationState) answeredIn(ws *waveState, wave []PendingToolCall) (calls []PendingToolCall, dups []gatedDuplicate) {
 	leaders := make(map[string]string, len(st.answers))
 	for _, tc := range wave {
 		if _, ok := st.answers[tc.ID]; ok {
 			calls = append(calls, tc)
-			leaders[toolCacheKey(tc.Name, tc.ArgsJSON)] = tc.ID
+			if args, err := ws.resolveArgs(tc.ArgsJSON); err == nil {
+				leaders[toolCacheKey(tc.Name, args)] = tc.ID
+			}
 		}
 	}
 	if len(calls) == 0 {
@@ -70,7 +74,11 @@ func (st *iterationState) answeredIn(wave []PendingToolCall) (calls []PendingToo
 		if _, ok := st.answers[tc.ID]; ok {
 			continue
 		}
-		if id, ok := leaders[toolCacheKey(tc.Name, tc.ArgsJSON)]; ok {
+		args, err := ws.resolveArgs(tc.ArgsJSON)
+		if err != nil {
+			continue
+		}
+		if id, ok := leaders[toolCacheKey(tc.Name, args)]; ok {
 			dups = append(dups, gatedDuplicate{call: tc, leaderID: id})
 		}
 	}
@@ -188,6 +196,17 @@ func (ws *waveState) unfinished(wave []PendingToolCall) []PendingToolCall {
 	return out
 }
 
+// resolveArgs substitutes the <output_of:...> references in args with the
+// results recorded so far.
+func (ws *waveState) resolveArgs(args string) (string, error) {
+	ws.completedMu.Lock()
+	defer ws.completedMu.Unlock()
+	return substituteRefs(args, func(id string) (string, bool) {
+		r, ok := ws.resultsByID[id]
+		return r, ok
+	})
+}
+
 // substituteWaveArgs resolves <output_of:...> references in each call's
 // args using results from earlier waves. Calls whose substitution fails
 // are short-circuited with a synthesized tool-error result and excluded
@@ -196,13 +215,7 @@ func (ws *waveState) unfinished(wave []PendingToolCall) []PendingToolCall {
 func substituteWaveArgs(ws *waveState, wave []PendingToolCall, emitNote func(toolName string, err error)) []PendingToolCall {
 	out := make([]PendingToolCall, 0, len(wave))
 	for _, tc := range wave {
-		ws.completedMu.Lock()
-		resolver := func(id string) (string, bool) {
-			r, ok := ws.resultsByID[id]
-			return r, ok
-		}
-		newArgs, subErr := substituteRefs(tc.ArgsJSON, resolver)
-		ws.completedMu.Unlock()
+		newArgs, subErr := ws.resolveArgs(tc.ArgsJSON)
 		if subErr != nil {
 			ws.recordToolMsg(tc.ID, history.Message{
 				Role:       "tool",

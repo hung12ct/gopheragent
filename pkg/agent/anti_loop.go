@@ -68,7 +68,8 @@ type callEntry struct {
 	// the same question again is not the model being stuck.
 	Prior bool
 	// Answered marks a result a person or the host gave (ResumeWithResults).
-	// Equal answers to different calls are not a streak.
+	// Equal answers to different calls are not a streak, nor are different
+	// answers to the same one.
 	Answered bool
 }
 
@@ -296,6 +297,9 @@ func (ld *loopDetector) detectLocked() (warning string, killErr error) {
 		// unreachable — Phin saw call_sql_agent fire 7x with identical args
 		// without the detector ever warning.
 		if prev.ArgsHash == last.ArgsHash {
+			if last.Answered && prev.Answered && prev.ResultHash != last.ResultHash {
+				continue // "anything else?" with a new answer each time
+			}
 			sameArgs.credit(prev)
 			continue
 		}

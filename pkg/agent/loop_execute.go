@@ -63,7 +63,7 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 		wave = ws.unfinished(wave)
 		var answeredDups []gatedDuplicate
 		if len(ws.pending) > 0 {
-			wave, answeredDups = st.answeredIn(wave)
+			wave, answeredDups = st.answeredIn(ws, wave)
 		}
 		substitutedWave := substituteWaveArgs(ws, wave, func(toolName string, subErr error) {
 			al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
