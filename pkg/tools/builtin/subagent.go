@@ -1,6 +1,7 @@
 package builtin
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -23,6 +24,8 @@ type CallSubAgentTool struct {
 	Sessions agent.SessionManager
 	Tools    *tools.Registry
 	LLM      agent.LLMProvider
+	// MaxIters caps the worker's iterations. 0 means 15.
+	MaxIters int
 }
 
 // NewCallSubAgentTool constructs a CallSubAgentTool wired to the given dependencies.
@@ -88,7 +91,7 @@ func (t *CallSubAgentTool) Execute(ctx context.Context, inputJSON string) (tools
 	}()
 
 	workerLoop := agent.NewAgentLoop(t.Sessions, t.Tools, t.LLM)
-	workerLoop.MaxIters = 15
+	workerLoop.MaxIters = cmp.Or(t.MaxIters, 15)
 	workerLoop.EmitThoughts = true // forward thoughts upstream when streaming; parent filters as needed
 	workerLoop.DynamicContext = agent.DynamicContextFuncFromContext(ctx)
 	workerLoop.ConfirmHITL = agent.ConfirmHITLFromContext(ctx)

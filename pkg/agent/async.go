@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log"
@@ -71,7 +72,12 @@ type AsyncTaskManager struct {
 	// MaxConcurrent caps the number of simultaneously running worker
 	// goroutines. 0 means unlimited (the default). Set via WithMaxConcurrent.
 	MaxConcurrent int
-	sem           chan struct{}
+
+	// MaxIters caps each worker's iterations. 0 means 20. Set it before the
+	// first task starts.
+	MaxIters int
+
+	sem chan struct{}
 
 	// stripes serialize every read-modify-write of one session's task map.
 	// A stripe is held across the store I/O on purpose, because that I/O is
@@ -261,7 +267,7 @@ func (m *AsyncTaskManager) runLoop(ctx context.Context, task *ActiveTask, taskID
 	}()
 
 	workerLoop := NewAgentLoop(m.Sessions, m.Tools, m.LLM)
-	workerLoop.MaxIters = 20
+	workerLoop.MaxIters = cmp.Or(m.MaxIters, 20)
 	workerLoop.EmitThoughts = false
 	workerLoop.DynamicContext = DynamicContextFuncFromContext(ctx)
 

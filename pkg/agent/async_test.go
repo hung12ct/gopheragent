@@ -687,3 +687,28 @@ func TestAsyncTaskManager_FollowUpRunsAreCapped(t *testing.T) {
 		t.Fatalf("expected %d model calls, got %d", 1+maxWorkerFollowUps, got)
 	}
 }
+
+func TestAsyncTaskManager_MaxIters(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	mgr := NewAsyncTaskManager(sm, tools.NewRegistry(), &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{{ID: "c", Name: "nope", ArgsJSON: "{}"}}},
+		{Content: "done"},
+	}})
+	mgr.MaxIters = 1
+	id, err := mgr.StartTask(context.Background(), "parent", "worker", "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tasks, _ := sm.AsyncTasks(context.Background(), "parent")
+		if task := tasks[id]; task.Status != "running" {
+			if task.Status != "error" || !strings.Contains(task.Result, "maximum iterations") {
+				t.Fatalf("task = %+v, want it stopped by the cap", task)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the worker did not stop")
+}
