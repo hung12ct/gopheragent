@@ -309,7 +309,8 @@ type AgentLoop struct {
 	// with the call's ID, finishes the other calls in that wave, saves the
 	// turn with the call left without a result, and ends the run with
 	// ErrApprovalPending. Answer later, from any process sharing the
-	// SessionManager, with Resume. Use it where the answer can take longer
+	// SessionManager, with Resume, or with ResumeWithResults to give the
+	// call's result as text. Use it where the answer can take longer
 	// than a process lives (chat apps, email approvals). Sub-agent workers
 	// and the plan-mode gate still block.
 	DeferApprovals bool

@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/hung12ct/gopheragent/pkg/cache"
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/tools"
 )
@@ -350,5 +354,378 @@ func TestDeferApprovals_ResumeRunsTheApprovedArguments(t *testing.T) {
 	}
 	if shown != `{"id":"abc"}` || len(write.args) != 1 || write.args[0] != shown {
 		t.Fatalf("approved %s, executed %v", shown, write.args)
+	}
+}
+
+func TestResumeWithResults_AnswerBecomesTheToolResult(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	ask := &sideEffectTool{name: "ask_user", confirm: true}
+	wipe := &sideEffectTool{name: "wipe", confirm: true}
+	read := &argRecorder{name: "lookup"}
+	provider := &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{
+			{ID: "c1", Name: "ask_user", ArgsJSON: `{}`},
+			{ID: "c2", Name: "wipe", ArgsJSON: `{}`},
+			{ID: "c3", Name: "lookup", ArgsJSON: `{"path":"<output_of:c1>"}`},
+		}},
+		{Content: "done"},
+	}}
+	loop := deferredLoop(t, sm, provider, ask, wipe, read)
+	var mu sync.Mutex
+	var verdicts []Verdict
+	loop.VerdictHooks = append(loop.VerdictHooks, func(_ context.Context, v Verdict) {
+		mu.Lock()
+		defer mu.Unlock()
+		verdicts = append(verdicts, v)
+	})
+	ctx := context.Background()
+	if _, err := drain(loop.RunText(ctx, "s1", "ship it")); !errors.Is(err, ErrApprovalPending) {
+		t.Fatalf("terminal error = %v, want ErrApprovalPending", err)
+	}
+
+	if _, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"nope": "x"}); !errors.Is(err, ErrUnknownApproval) {
+		t.Fatalf("unknown ID error = %v, want ErrUnknownApproval", err)
+	}
+	// Answering one call leaves the other waiting, without asking the model.
+	seq, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "12 Lê Lợi"})
+	if err != nil {
+		t.Fatalf("ResumeWithResults: %v", err)
+	}
+	ids, err := drain(seq)
+	if !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "c2" {
+		t.Fatalf("ids = %v, err = %v; want c2 still pending", ids, err)
+	}
+	seq, err = loop.Resume(ctx, "s1", map[string]bool{"c2": true})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if _, err := drain(seq); err != nil {
+		t.Fatalf("resumed run error: %v", err)
+	}
+
+	if ask.runs.Load() != 0 || wipe.runs.Load() != 1 {
+		t.Fatalf("runs ask=%d wipe=%d, want 0 and 1", ask.runs.Load(), wipe.runs.Load())
+	}
+	msgs := toolTail(t, sm)
+	n := len(msgs)
+	if got := msgs[n-4]; got.ToolCallID != "c1" || got.Content != "12 Lê Lợi" || got.IsError {
+		t.Fatalf("answer = %+v", got)
+	}
+	if len(read.args) != 1 || !strings.Contains(read.args[0], "12 Lê Lợi") {
+		t.Fatalf("dependent call args = %q, want the answer substituted", read.args)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(verdicts) != 2 || verdicts[0].Ruling != RulingAnswered || !verdicts[0].Resumed || verdicts[1].Ruling != RulingApproved {
+		t.Fatalf("verdicts = %+v, want answered then approved", verdicts)
+	}
+}
+
+func TestResumeWithResults_PolicyAndCache(t *testing.T) {
+	run := func(t *testing.T, store *cache.SearchCache, policy PermissionChecker) ([]history.Message, *sideEffectTool, error) {
+		sm := history.NewInMemSessionManager("sys")
+		ask := &sideEffectTool{name: "ask_user", confirm: true}
+		loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{
+			{ToolCalls: []PendingToolCall{{ID: "c1", Name: "ask_user", ArgsJSON: `{}`}}},
+			{Content: "done"},
+		}}, cacheableTool{ask})
+		loop.Cache = store
+		if _, err := drain(loop.RunText(context.Background(), "s1", "go")); !errors.Is(err, ErrApprovalPending) {
+			t.Fatalf("terminal error = %v, want ErrApprovalPending", err)
+		}
+		loop.Permissions = policy
+		seq, err := loop.ResumeWithResults(context.Background(), "s1", map[string]string{"c1": ""})
+		if err == nil {
+			_, err = drain(seq)
+		}
+		return toolTail(t, sm), ask, err
+	}
+	t.Run("an empty answer counts and is not cached", func(t *testing.T) {
+		store := cache.NewSearchCache(10, time.Minute)
+		msgs, ask, err := run(t, store, nil)
+		if _, hit := store.Get(toolCacheKey("ask_user", `{}`)); err != nil || ask.runs.Load() != 0 || hit {
+			t.Fatalf("err=%v runs=%d cached=%v, want none", err, ask.runs.Load(), hit)
+		}
+		if got := msgs[len(msgs)-2]; got.ToolCallID != "c1" || got.IsError {
+			t.Fatalf("answer = %+v", got)
+		}
+	})
+	t.Run("a policy that denies the tool refuses the answer", func(t *testing.T) {
+		_, _, err := run(t, nil, denyAll{})
+		if !errors.Is(err, ErrUnknownApproval) {
+			t.Fatalf("err = %v, want ErrUnknownApproval", err)
+		}
+	})
+}
+
+type cacheableTool struct{ *sideEffectTool }
+
+func (c cacheableTool) Descriptor() tools.ToolDescriptor {
+	d := c.sideEffectTool.Descriptor()
+	d.Cacheable = true
+	return d
+}
+
+type denyAll struct{}
+
+func (denyAll) Check(context.Context, string, string) PermissionDecision { return PermissionDeny }
+
+// askTurn is a model turn that asks one question.
+func askTurn(id, args string) LLMResult {
+	return LLMResult{ToolCalls: []PendingToolCall{{ID: id, Name: "ask_user", ArgsJSON: args}}}
+}
+
+func contentOf(msgs []history.Message, callID string) string {
+	for _, m := range msgs {
+		if m.ToolCallID == callID {
+			return m.Content
+		}
+	}
+	return ""
+}
+
+// An answer is kept even though its call sits in a wave behind an approval
+// that is still open.
+func TestResumeWithResults_LaterWaveAnswerIsKept(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	ask := &sideEffectTool{name: "ask_user", confirm: true}
+	wipe := &sideEffectTool{name: "wipe", confirm: true}
+	after := &argRecorder{name: "after"}
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{
+			{ID: "c0", Name: "lookup", ArgsJSON: `{}`},
+			{ID: "c1", Name: "wipe", ArgsJSON: `{}`},
+			{ID: "c2", Name: "ask_user", ArgsJSON: `{"q":"<output_of:c0>"}`},
+			{ID: "c3", Name: "after", ArgsJSON: `{"in":"<output_of:c2>"}`},
+			{ID: "c4", Name: "ask_user", ArgsJSON: `{"q": "<output_of:c0>"}`}, // repeats c2
+		}},
+		{Content: "done"},
+	}}, ask, wipe, after, &argRecorder{name: "lookup", out: "x"})
+	ctx := context.Background()
+	if _, err := drain(loop.RunText(ctx, "s1", "go")); !errors.Is(err, ErrApprovalPending) {
+		t.Fatalf("terminal error = %v, want ErrApprovalPending", err)
+	}
+	seq, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"c2": "ANSWER"})
+	if err != nil {
+		t.Fatalf("ResumeWithResults: %v", err)
+	}
+	if ids, err := drain(seq); !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "c1" {
+		t.Fatalf("ids = %v, err = %v; want only c1 pending", ids, err)
+	}
+	if got := contentOf(toolTail(t, sm), "c2"); got != "ANSWER" {
+		t.Fatalf("stored answer = %q", got)
+	}
+	if got := contentOf(toolTail(t, sm), "c4"); got != "ANSWER" {
+		t.Fatalf("the repeated question got %q, want the same answer", got)
+	}
+	if len(after.args) != 0 {
+		t.Fatalf("a call behind the open approval ran: %q", after.args)
+	}
+	seq, err = loop.Resume(ctx, "s1", map[string]bool{"c1": true})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if ids, err := drain(seq); err != nil || len(ids) != 0 {
+		t.Fatalf("ids = %v, err = %v; want a finished run", ids, err)
+	}
+	if ask.runs.Load() != 0 || wipe.runs.Load() != 1 || len(after.args) != 1 {
+		t.Fatalf("runs ask=%d wipe=%d after=%d, want 0, 1, 1", ask.runs.Load(), wipe.runs.Load(), len(after.args))
+	}
+}
+
+// A person who says "yes" to one question after another is not a stuck agent.
+func TestResumeWithResults_EqualAnswersAreNotALoop(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	const n = 8
+	var turns []LLMResult
+	for i := range n {
+		turns = append(turns, askTurn(fmt.Sprintf("c%d", i), fmt.Sprintf(`{"q":"question %d"}`, i)))
+	}
+	loop := deferredLoop(t, sm, &scriptProvider{turns: append(turns, LLMResult{Content: "done"})}, &sideEffectTool{name: "ask_user", confirm: true})
+	ctx := context.Background()
+	_, err := drain(loop.RunText(ctx, "s1", "go"))
+	for i := range n {
+		if !errors.Is(err, ErrApprovalPending) {
+			t.Fatalf("before answer %d: err = %v, want ErrApprovalPending", i, err)
+		}
+		seq, rerr := loop.ResumeWithResults(ctx, "s1", map[string]string{fmt.Sprintf("c%d", i): "yes"})
+		if rerr != nil {
+			t.Fatalf("answer %d: %v", i, rerr)
+		}
+		_, err = drain(seq)
+	}
+	if err != nil {
+		t.Fatalf("last run error: %v", err)
+	}
+	for i := range n {
+		if got := contentOf(toolTail(t, sm), fmt.Sprintf("c%d", i)); got != "yes" {
+			t.Fatalf("answer %d stored as %q", i, got)
+		}
+	}
+}
+
+// A second delivery of one answer must not land on the next question, even
+// when the provider repeats the call ID.
+func TestResume_StaleAnswerIsRefused(t *testing.T) {
+	for name, nextID := range map[string]string{"repeated ID": "c1", "new ID": "c2"} {
+		t.Run(name, func(t *testing.T) {
+			sm := history.NewInMemSessionManager("sys")
+			loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{
+				askTurn("c1", `{"q":"city?"}`), askTurn(nextID, `{"q":"delete all?"}`), {Content: "done"},
+			}}, &sideEffectTool{name: "ask_user", confirm: true})
+			ctx := context.Background()
+			_, _ = drain(loop.RunText(ctx, "s1", "go"))
+			first, err1 := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "Hanoi"})
+			second, err2 := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "Hanoi"})
+			approve, err3 := loop.Resume(ctx, "s1", map[string]bool{"c1": true})
+			if err := errors.Join(err1, err2, err3); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := drain(first); !errors.Is(err, ErrApprovalPending) {
+				t.Fatalf("first: %v, want the next question", err)
+			}
+			before := len(toolTail(t, sm))
+			if _, err := drain(second); !errors.Is(err, ErrUnknownApproval) {
+				t.Fatalf("second: %v, want ErrUnknownApproval", err)
+			}
+			if _, err := drain(approve); !errors.Is(err, ErrUnknownApproval) {
+				t.Fatalf("stale approval: %v, want ErrUnknownApproval", err)
+			}
+			if after := len(toolTail(t, sm)); after != before {
+				t.Fatalf("history grew from %d to %d messages", before, after)
+			}
+		})
+	}
+}
+
+// Plan mode or a policy that starts to allow the tool, both set after the
+// question was asked, neither lose the answer nor leave it out of the audit.
+func TestResumeWithResults_AnswerSurvivesModeChanges(t *testing.T) {
+	for name, change := range map[string]func(*AgentLoop){
+		"plan mode":    func(al *AgentLoop) { al.SetPlanMode("s1", true) },
+		"policy allow": func(al *AgentLoop) { al.Permissions = allowAll{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			sm := history.NewInMemSessionManager("sys")
+			ask := &sideEffectTool{name: "ask_user", confirm: true}
+			loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{askTurn("c1", `{}`), {Content: "done"}}}, ask)
+			var last Ruling
+			loop.VerdictHooks = append(loop.VerdictHooks, func(_ context.Context, v Verdict) { last = v.Ruling })
+			ctx := context.Background()
+			_, _ = drain(loop.RunText(ctx, "s1", "go"))
+			seq, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "ANSWER"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			change(loop)
+			if _, err := drain(seq); err != nil {
+				t.Fatalf("run error: %v", err)
+			}
+			if got := contentOf(toolTail(t, sm), "c1"); got != "ANSWER" || ask.runs.Load() != 0 || last != RulingAnswered {
+				t.Fatalf("content=%q runs=%d ruling=%q", got, ask.runs.Load(), last)
+			}
+		})
+	}
+}
+
+type allowAll struct{}
+
+func (allowAll) Check(context.Context, string, string) PermissionDecision { return PermissionAllow }
+
+// Repeats are matched the way PendingApprovals folds them: after references
+// are resolved.
+func TestResumeWithResults_RepeatThroughAnotherReference(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{
+		{ToolCalls: []PendingToolCall{
+			{ID: "a", Name: "first", ArgsJSON: `{}`},
+			{ID: "b", Name: "second", ArgsJSON: `{}`},
+			{ID: "w", Name: "wipe", ArgsJSON: `{}`},
+			{ID: "c1", Name: "ask_user", ArgsJSON: `{"q":"<output_of:a>"}`},
+			{ID: "c2", Name: "ask_user", ArgsJSON: `{"q":"<output_of:b>"}`},
+			{ID: "c3", Name: "ask_user", ArgsJSON: `{"q":"<output_of:w>"}`},
+		}},
+	}}, &argRecorder{name: "first", out: "x"}, &argRecorder{name: "second", out: "x"},
+		&sideEffectTool{name: "wipe", confirm: true}, &sideEffectTool{name: "ask_user", confirm: true})
+	ctx := context.Background()
+	_, _ = drain(loop.RunText(ctx, "s1", "go"))
+	seq, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "ANS"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := drain(seq); !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "w" {
+		t.Fatalf("ids = %v, err = %v; want only w pending", ids, err)
+	}
+	msgs := toolTail(t, sm)
+	if contentOf(msgs, "c1") != "ANS" || contentOf(msgs, "c2") != "ANS" {
+		t.Fatalf("answers = %q, %q; want both ANS", contentOf(msgs, "c1"), contentOf(msgs, "c2"))
+	}
+	if got := contentOf(msgs, "c3"); got != "" {
+		t.Fatalf("a call behind the open approval was closed with %q", got)
+	}
+}
+
+// The caller may reuse its map as soon as the method returns.
+func TestResume_KeepsItsOwnCopyOfTheMap(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	wipe := &sideEffectTool{name: "wipe", confirm: true}
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{
+		askTurn("c1", `{}`),
+		{ToolCalls: []PendingToolCall{{ID: "c2", Name: "wipe", ArgsJSON: `{}`}}},
+		{Content: "done"},
+	}}, wipe, &sideEffectTool{name: "ask_user", confirm: true})
+	ctx := context.Background()
+	_, _ = drain(loop.RunText(ctx, "s1", "go"))
+	answers := map[string]string{"c1": "ANS"}
+	seq, err := loop.ResumeWithResults(ctx, "s1", answers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(answers)
+	if ids, _ := drain(seq); len(ids) != 1 || ids[0] != "c2" || contentOf(toolTail(t, sm), "c1") != "ANS" {
+		t.Fatalf("ids = %v, answer = %q", ids, contentOf(toolTail(t, sm), "c1"))
+	}
+	decisions := map[string]bool{"c2": false}
+	seq, err = loop.Resume(ctx, "s1", decisions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decisions["c2"] = true
+	if _, err := drain(seq); err != nil || wipe.runs.Load() != 0 {
+		t.Fatalf("err = %v, runs = %d; a denied call must not run", err, wipe.runs.Load())
+	}
+}
+
+// "Anything else?" may be asked again and again while the answers differ; the
+// same question with the same answer is still a loop.
+func TestResumeWithResults_SameQuestion(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answer func(i int) string
+		loops  bool
+	}{
+		"new answers": {func(i int) string { return fmt.Sprintf("item %d", i) }, false},
+		"same answer": {func(int) string { return "no" }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const n = 7
+			var turns []LLMResult
+			for i := range n {
+				turns = append(turns, askTurn(fmt.Sprintf("c%d", i), `{"q":"anything else?"}`))
+			}
+			loop := deferredLoop(t, history.NewInMemSessionManager("sys"), &scriptProvider{turns: append(turns, LLMResult{Content: "done"})},
+				&sideEffectTool{name: "ask_user", confirm: true})
+			ctx := context.Background()
+			_, err := drain(loop.RunText(ctx, "s1", "go"))
+			for i := 0; i < n && errors.Is(err, ErrApprovalPending); i++ {
+				seq, rerr := loop.ResumeWithResults(ctx, "s1", map[string]string{fmt.Sprintf("c%d", i): tc.answer(i)})
+				if rerr != nil {
+					t.Fatalf("answer %d: %v", i, rerr)
+				}
+				_, err = drain(seq)
+			}
+			if errors.Is(err, ErrLoopDetected) != tc.loops || (!tc.loops && err != nil) {
+				t.Fatalf("err = %v, want loop = %v", err, tc.loops)
+			}
+		})
 	}
 }

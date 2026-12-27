@@ -106,6 +106,7 @@ const (
 	DecisionDenied   Decision = "denied"
 	DecisionTimedOut Decision = "timed_out"
 	DecisionCanceled Decision = "cancelled"
+	DecisionAnswered Decision = "answered" // a person gave the result; the tool did not run
 	DecisionAllow    Decision = "allow"
 	DecisionDeny     Decision = "deny"
 	DecisionConfirm  Decision = "confirm"
@@ -116,7 +117,7 @@ type ApprovalDecision struct {
 	Common
 	Tool     string   `json:"tool"`
 	CallID   string   `json:"call_id,omitempty"`
-	Decision Decision `json:"decision"` // approved | denied | timed_out | cancelled
+	Decision Decision `json:"decision"` // approved | denied | timed_out | cancelled | answered
 }
 
 // PolicyDecision records an automated permission-policy verdict.
@@ -274,7 +275,7 @@ func (e ApprovalDecision) Validate() error {
 	v := newValidator(e)
 	v.required("tool", e.Tool, maxToolLen)
 	v.max("call_id", e.CallID, maxIDLen)
-	v.oneOf("decision", string(e.Decision), DecisionApproved, DecisionDenied, DecisionTimedOut, DecisionCanceled)
+	v.oneOf("decision", string(e.Decision), DecisionApproved, DecisionDenied, DecisionTimedOut, DecisionCanceled, DecisionAnswered)
 	return v.err()
 }
 

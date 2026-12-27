@@ -21,13 +21,14 @@ const (
 	RulingDenied    Ruling = "denied"
 	RulingTimedOut  Ruling = "timed_out" // no answer within ConfirmHITLTimeout
 	RulingCancelled Ruling = "cancelled" // the run was stopped before an answer
+	RulingAnswered  Ruling = "answered"  // ResumeWithResults gave the result; the tool did not run
 )
 
 // Human reports whether the ruling came from the approval gate rather than
 // the policy.
 func (r Ruling) Human() bool {
 	switch r {
-	case RulingApproved, RulingDenied, RulingTimedOut, RulingCancelled:
+	case RulingApproved, RulingDenied, RulingTimedOut, RulingCancelled, RulingAnswered:
 		return true
 	}
 	return false
@@ -39,15 +40,15 @@ type Verdict struct {
 	// tools.ToolCallIDFromContext in the tool and in ConfirmHITL. A call
 	// deferred for approval gets a new one when Resume picks it up.
 	CallID string
-	// PendingID is the model's ID for the call, the key of Resume's
-	// decisions. It stays the same across a deferral, but some providers
-	// repeat it between turns.
+	// PendingID is the model's ID for the call, the key for Resume
+	// and ResumeWithResults. It stays the same across a deferral, but some
+	// providers repeat it between turns.
 	PendingID string
 	Tool      string
 	ArgsJSON  string
 	Ruling    Ruling
-	// Resumed marks a human ruling handed to Resume, for which ConfirmHITL
-	// was never called.
+	// Resumed marks a human ruling handed to Resume or ResumeWithResults, for
+	// which ConfirmHITL was never called.
 	Resumed bool
 }
 
@@ -106,7 +107,7 @@ var policyRulings = map[PermissionDecision]Ruling{
 
 // humanRulings maps the gate outcomes that are someone's answer, or the lack
 // of one. An unconfigured gate asked nobody, and a deferred call has yet to be
-// answered.
+// answered. RulingAnswered comes from gateToolCall: no gate is asked.
 var humanRulings = map[hitlOutcome]Ruling{
 	hitlApproved:  RulingApproved,
 	hitlDenied:    RulingDenied,

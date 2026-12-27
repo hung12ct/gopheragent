@@ -175,16 +175,18 @@ var (
 
 	// ErrApprovalPending ends a run whose tool calls are waiting on a
 	// deferred approval (AgentLoop.DeferApprovals). It is not a failure: the
-	// turn is saved, and AgentLoop.Resume picks it up once answered.
+	// turn is saved, and AgentLoop.Resume or ResumeWithResults picks it up
+	// once answered.
 	ErrApprovalPending = errors.New("agent: tool calls awaiting approval")
 
-	// ErrNothingToResume is returned by AgentLoop.Resume when the session's
-	// latest tool turn has no call left without a result, typically because
-	// a later Run already sealed it.
+	// ErrNothingToResume is returned by AgentLoop.Resume and
+	// ResumeWithResults when the session's latest tool turn has no call left
+	// without a result, typically because a later Run already sealed it.
 	ErrNothingToResume = errors.New("agent: no pending tool calls to resume")
 
-	// ErrUnknownApproval is returned by AgentLoop.Resume when a decision
-	// names a call ID that is not pending in the session.
+	// ErrUnknownApproval is returned by AgentLoop.Resume and
+	// ResumeWithResults when a key is not a call ID that waits for approval.
+	// It ends the run instead when another run answered the call first.
 	ErrUnknownApproval = errors.New("agent: no pending tool call with this ID")
 )
 

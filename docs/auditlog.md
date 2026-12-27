@@ -151,7 +151,7 @@ after some events were written (it says how many).
 | Event | Records |
 |---|---|
 | `ToolInvocation` | A tool run: outcome (`started`/`success`/`failure`), error class, duration, args fingerprint |
-| `ApprovalDecision` | A human verdict: `approved`, `denied`, `timed_out`, `cancelled` |
+| `ApprovalDecision` | A human verdict: `approved`, `denied`, `timed_out`, `cancelled`, or `answered` (`ResumeWithResults` gave the result, so the tool did not run) |
 | `PolicyDecision` | A permission verdict: `allow`, `deny`, `confirm` |
 | `SecurityViolation` | A blocked request (e.g. `hook_rejected`) |
 | `DataAccess` | A read of tenant data (object type/id, fields, channel) |

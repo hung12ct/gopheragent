@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/hung12ct/gopheragent/pkg/history"
@@ -24,10 +26,44 @@ import (
 //
 // Returns ErrNothingToResume when no call is pending, and ErrUnknownApproval
 // when decisions names an ID that PendingApprovals would not list, so a
-// decision can never be silently ignored. Runs on one session are
-// serialized within an AgentLoop, so of two concurrent Resumes the second
-// re-reads the history after the first and finds ErrNothingToResume.
+// mistyped ID is never silently ignored. A decision for a call that comes
+// after another open approval is not applied yet: that call asks again.
+//
+// Runs on one session are serialized within an AgentLoop. If an earlier one
+// answers the same call first, or moves the session on to another turn, this
+// run ends with ErrUnknownApproval (ErrNothingToResume once nothing is
+// pending) and applies none of its decisions.
+//
+// Some providers repeat a call ID in a later turn. An answer delivered twice,
+// the second time after the session has moved on, can then name a new call, so
+// drop repeated deliveries before calling Resume or ResumeWithResults.
 func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions map[string]bool) (iter.Seq[StreamEvent], error) {
+	return resumeWith(ctx, al, sessionKey, decisions, func(st *iterationState, m map[string]bool) { st.decisions = m })
+}
+
+// ResumeWithResults is Resume for calls whose result comes from outside: it
+// maps a pending call's ID to the text the model reads as that call's result.
+// The tool itself does not run. Use it for a question to a person ("which
+// address?") or for work the host did on its own. OnToolResult sees the text
+// as it would the tool's, with no structured value.
+//
+// A call can be answered when it waits for approval, so give such a tool
+// RequiresConfirmation and set DeferApprovals. A Permissions policy that
+// allows the tool lets it run unasked, and one that denies it refuses the
+// answer. BeforeHooks see the user's last message, not the answer: screen it
+// before the call, or in OnToolResult. Errors are those of Resume.
+//
+// Calls not in results stay pending, as with Resume. To approve one call and
+// answer another of the same turn, call one method and then the other: the
+// model is not asked to go on until every call has a result.
+func (al *AgentLoop) ResumeWithResults(ctx context.Context, sessionKey string, results map[string]string) (iter.Seq[StreamEvent], error) {
+	return resumeWith(ctx, al, sessionKey, results, func(st *iterationState, m map[string]string) { st.answers = m })
+}
+
+// resumeWith checks that every key of given is an open approval and returns
+// the run that finishes the pending turn. apply hands given to that turn.
+func resumeWith[T any](ctx context.Context, al *AgentLoop, sessionKey string, given map[string]T, apply func(*iterationState, map[string]T)) (iter.Seq[StreamEvent], error) {
+	given = maps.Clone(given) // read later, when the caller may have reused it
 	existing, err := al.Sessions.History(ctx, sessionKey)
 	if err != nil {
 		return nil, fmt.Errorf("agent: resume: load history: %w", err)
@@ -37,10 +73,27 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 		return nil, ErrNothingToResume
 	}
 	open := al.approvalsIn(WithSessionKey(ctx, sessionKey), existing[idx:])
-	for id := range decisions {
+	for id := range given {
 		if !containsCallID(open, id) {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownApproval, id)
 		}
+	}
+
+	// Another run may finish between this check and the session lock.
+	// Providers can repeat a call ID between turns, so the turn has to be the
+	// same one, too.
+	asked := existing[idx].ToolCalls
+	stillOpen := func(msgs []history.Message, i int, pending []PendingToolCall) error {
+		if len(given) == 0 {
+			return nil
+		}
+		sameTurn := i == idx && slices.EqualFunc(msgs[i].ToolCalls, asked, sameCall)
+		for id := range given {
+			if !sameTurn || !containsCallID(pending, id) {
+				return fmt.Errorf("%w: %q was answered or replaced meanwhile", ErrUnknownApproval, id)
+			}
+		}
+		return nil
 	}
 
 	emitThoughts := al.EmitThoughts
@@ -48,7 +101,7 @@ func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions ma
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		internalChan := make(chan StreamEvent, runIterationStreamBuffer)
-		go al.resumeLogicLoop(runCtx, sessionKey, decisions, internalChan)
+		go al.resumeLogicLoop(runCtx, sessionKey, stillOpen, func(st *iterationState) { apply(st, given) }, internalChan)
 		yieldEvents(internalChan, yield, emitThoughts, cancel)
 	}, nil
 }
@@ -95,9 +148,9 @@ func (al *AgentLoop) approvalsIn(ctx context.Context, turn []history.Message) []
 	return out
 }
 
-// resumeLogicLoop finishes the pending tool turn with decisions applied,
+// resumeLogicLoop finishes the pending tool turn with the answers applied,
 // then hands over to iterateMessages. Mirrors continueLogicLoop's setup.
-func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, decisions map[string]bool, streamChan chan<- StreamEvent) {
+func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, stillOpen func([]history.Message, int, []PendingToolCall) error, apply func(*iterationState), streamChan chan<- StreamEvent) {
 	defer close(streamChan)
 	unlock, ok := al.lockSession(ctx, sessionKey, streamChan)
 	if !ok {
@@ -124,6 +177,10 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 		al.emitTerminal(ctx, sessionKey, streamChan, ErrNothingToResume)
 		return
 	}
+	if err := stillOpen(msgs, idx, pending); err != nil {
+		al.emitTerminal(ctx, sessionKey, streamChan, err)
+		return
+	}
 	if !al.passBeforeHooks(ctx, sessionKey, latestUserMessage(msgs), streamChan) {
 		return
 	}
@@ -136,8 +193,8 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, dec
 		specMap:    newSpeculativeMap(),
 		specMu:     &sync.Mutex{},
 		tracker:    loopDetectorFromHistory(msgs),
-		decisions:  decisions,
 	}
+	apply(st)
 	calls := pendingCallsOf(msgs[idx])
 	ws := seededWaveState(msgs[idx+1:], len(calls))
 	ws.base, ws.calls = msgs[:idx+1], calls
@@ -222,6 +279,10 @@ func (al *AgentLoop) needsApproval(ctx context.Context, tc PendingToolCall) bool
 		return false
 	}
 	return tool.Descriptor().RequiresConfirmation || decision == PermissionConfirm
+}
+
+func sameCall(a, b history.ToolCall) bool {
+	return a.ID == b.ID && a.Name == b.Name && a.Arguments == b.Arguments
 }
 
 func containsCallID(calls []PendingToolCall, id string) bool {

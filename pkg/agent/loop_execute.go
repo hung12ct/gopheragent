@@ -49,7 +49,8 @@ func (al *AgentLoop) toolCallSemaphore(waveSize int) chan struct{} {
 // that already have a result are skipped, and scheduling still sees the
 // whole turn so references to those results keep their order. A wave that
 // leaves any call awaiting a deferred approval ends execution: later waves
-// may depend on it, and Resume runs them once the approval is answered.
+// may depend on it, and Resume runs them once the approval is answered. Only
+// results given to ResumeWithResults are still recorded, so none is lost.
 func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, ws *waveState, scheduled []PendingToolCall) {
 	waves, schedErr := toolWaves(scheduled)
 	if schedErr != nil {
@@ -60,6 +61,10 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 
 	for i, wave := range waves {
 		wave = ws.unfinished(wave)
+		var answeredDups []gatedDuplicate
+		if len(ws.pending) > 0 {
+			wave, answeredDups = st.answeredIn(ws, wave)
+		}
 		substitutedWave := substituteWaveArgs(ws, wave, func(toolName string, subErr error) {
 			al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 				Message: fmt.Sprintf("Tool scheduler: substitution for %q failed: %v — skipping execution.", toolName, subErr),
@@ -82,10 +87,17 @@ func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, w
 		}
 		wg.Wait()
 		ws.copyDuplicateResults(dups)
+		ws.copyDuplicateResults(answeredDups)
 		al.detectLoops(ctx, st, ws, wave)
 
-		if ws.fatalErr != nil || len(ws.pending) > 0 {
+		if ws.fatalErr != nil {
 			break
+		}
+		if len(ws.pending) > 0 {
+			if len(st.answers) == 0 {
+				break
+			}
+			continue // recordToolTurn saves the turn
 		}
 		if i < len(waves)-1 && !al.checkpointWave(ctx, st, ws) {
 			break
@@ -264,7 +276,8 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 
 	var cacheKey string
 	cacheOK := false
-	if al.Cache != nil && desc.Cacheable {
+	_, answered := st.answers[tCall.ID] // an answer holds for this call only
+	if al.Cache != nil && desc.Cacheable && !answered {
 		cacheOK = true
 		cacheKey = toolCacheKey(tCall.Name, tCall.ArgsJSON)
 	}
@@ -319,6 +332,7 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 		IsError:        isToolErr,
 		IsInlineResult: isInlineResult,
 		Pending:        out.pending && !isToolErr,
+		Answered:       answered,
 	}, !isToolErr)
 }
 
@@ -330,7 +344,10 @@ func (al *AgentLoop) gateToolCall(ctx context.Context, st *iterationState, ws *w
 	// Plan-mode gate runs before the tool-registry lookup so
 	// exit_plan_mode can be a loop-level sentinel even when the caller
 	// did not register a concrete tool for it.
-	if al.runPlanModeGate(ctx, st.sessionKey, st.streamChan, ws, tCall) {
+	// A call answered through ResumeWithResults runs nothing, so plan mode
+	// lets it pass.
+	_, answered := st.answers[tCall.ID]
+	if (!answered || tCall.Name == ExitPlanModeToolName) && al.runPlanModeGate(ctx, st.sessionKey, st.streamChan, ws, tCall) {
 		return nil, tools.ToolDescriptor{}, false
 	}
 
@@ -353,7 +370,7 @@ func (al *AgentLoop) gateToolCall(ctx context.Context, st *iterationState, ws *w
 	if r, ok := policyRulings[permDecision]; ok {
 		al.observeVerdict(ctx, tCall, r, false)
 	}
-	if permDecision == PermissionAllow && desc.RequiresConfirmation {
+	if permDecision == PermissionAllow && desc.RequiresConfirmation && !answered {
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Permission policy auto-approved %s (bypassing HITL).", tCall.Name)}))
 	}
 	if permDecision == PermissionDeny {
@@ -361,6 +378,11 @@ func (al *AgentLoop) gateToolCall(ctx context.Context, st *iterationState, ws *w
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Permission policy denied %s — skipping execution.", tCall.Name)}))
 		ws.recordToolRefusal(tCall.ID, fmt.Sprintf("%v. This is a permission gate, not a tool failure — the policy denied the call deterministically; do not retry. Tell the user the requested action requires a permission they have not granted, and ask whether they have an alternative approach.", deniedErr))
 		return nil, tools.ToolDescriptor{}, false
+	}
+
+	if answered {
+		al.observeVerdict(ctx, tCall, RulingAnswered, true)
+		return tool, desc, true
 	}
 
 	// PermissionConfirm escalates a tool that would otherwise run ungated;
@@ -412,11 +434,13 @@ type toolOutcome struct {
 func (al *AgentLoop) runToolBody(ctx context.Context, st *iterationState, tool tools.Tool, tCall PendingToolCall, callID string, sm *speculativeExec) toolOutcome {
 	toolCtx := al.toolCallContext(ctx, st, tCall.Name, callID)
 	var out toolOutcome
-	// If the drainer speculatively started this call mid-stream, block
-	// on its result rather than re-executing. The speculation is always
-	// for the exact argsJSON we have now because shouldSpeculate refuses
-	// to speculate anything that could later be rewritten.
-	if sm != nil {
+	if answer, ok := st.answers[tCall.ID]; ok {
+		out.text = answer
+	} else if sm != nil {
+		// If the drainer speculatively started this call mid-stream, block
+		// on its result rather than re-executing. The speculation is always
+		// for the exact argsJSON we have now because shouldSpeculate refuses
+		// to speculate anything that could later be rewritten.
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{Message: fmt.Sprintf("Reusing speculative result for %s.", tCall.Name)}))
 		// Take ownership: this path files the degradation (below), so the
 		// iteration's discardSpeculations must not report it again.
@@ -507,7 +531,7 @@ func (al *AgentLoop) detectLoops(ctx context.Context, st *iterationState, ws *wa
 		if !ok || msg.CorrelationID == "" || msg.Pending {
 			continue
 		}
-		warn, err := st.tracker.AddAndDetect(tc.Name, tc.ArgsJSON, msg.Content)
+		warn, err := st.tracker.AddAndDetect(tc.Name, tc.ArgsJSON, msg.Content, msg.Answered)
 		if err != nil {
 			ws.fatalErr = fmt.Errorf("%w: %w", ErrLoopDetected, err)
 			return

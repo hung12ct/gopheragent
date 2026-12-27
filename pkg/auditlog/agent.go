@@ -271,10 +271,10 @@ func AuditConfirm(inner agent.ConfirmFunc, e Emitter, opts ...Option) agent.Conf
 
 // AuditVerdicts records what was decided about each tool call: the permission
 // policy's deny and confirm rulings (and allow, with WithAllowDecisions) as
-// PolicyDecisions, and approvals given to AgentLoop.Resume as
-// ApprovalDecisions. Those asked through ConfirmHITL are AuditConfirm's, which
-// also covers a tool or sub-agent that asks on its own. A call's records carry
-// its ToolInvocation's call ID. Register it with
+// PolicyDecisions, and answers given to AgentLoop.Resume or
+// ResumeWithResults as ApprovalDecisions. Those asked through ConfirmHITL are
+// AuditConfirm's, which also covers a tool or sub-agent that asks on its own.
+// A call's records carry its ToolInvocation's call ID. Register it with
 //
 //	loop.VerdictHooks = append(loop.VerdictHooks, auditlog.AuditVerdicts(client))
 func AuditVerdicts(e Emitter, opts ...Option) agent.VerdictHook {
