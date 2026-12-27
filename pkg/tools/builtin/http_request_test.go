@@ -243,3 +243,22 @@ func TestHTTPRequestTool_RedirectLoopStops(t *testing.T) {
 		t.Fatalf("server saw %d requests, want %d", calls, maxHTTPRedirects)
 	}
 }
+
+func TestHTTPRequestTool_TruncationKeepsCharactersWhole(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("aếb"))
+	}))
+	defer srv.Close()
+	tool := NewHTTPRequestTool().WithAllowedHosts("127.0.0.1").WithMaxBytes(3)
+	out, err := tool.Execute(context.Background(), `{"url":"`+srv.URL+`"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env struct {
+		Body      string `json:"body"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal([]byte(out.Text), &env); err != nil || env.Body != "a" || !env.Truncated {
+		t.Fatalf("got %+v, %v", env, err)
+	}
+}
