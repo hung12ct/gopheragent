@@ -65,7 +65,7 @@ func TestNonChatClientsHonourBaseURL(t *testing.T) {
 	})
 
 	t.Run("summary provider", func(t *testing.T) {
-		srv, seen := recordingServer(t, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		srv, seen := recordingServer(t, "data: [DONE]\n\n")
 		sp, err := NewSummaryProvider("k", "llama3", WithBaseURL(srv.URL+"/v1"))
 		if err != nil {
 			t.Fatalf("NewSummaryProvider: %v", err)

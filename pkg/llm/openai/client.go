@@ -18,7 +18,7 @@ type clientConfig struct {
 	baseURL string
 	headers map[string]string
 	// detectCut makes a stream without its terminator fail (see streamDoer).
-	// Only Provider sets it: its reader accepts a finish reason instead.
+	// Its users accept a finish reason instead.
 	detectCut bool
 }
 
