@@ -47,7 +47,7 @@ const (
 //	defer audit.Close(ctx)
 //	audit.Instrument(loop)
 func FromEnv(ctx context.Context) (*Client, error) {
-	cfg, ok, err := configFromEnv(os.Getenv)
+	cfg, ok, err := configFromEnv(os.LookupEnv)
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -55,7 +55,8 @@ func FromEnv(ctx context.Context) (*Client, error) {
 	return New(ctx, cfg)
 }
 
-func configFromEnv(getenv func(string) string) (Config, bool, error) {
+func configFromEnv(lookup func(string) (string, bool)) (Config, bool, error) {
+	getenv := func(key string) string { v, _ := lookup(key); return v }
 	cfg := Config{Endpoint: strings.TrimSpace(getenv(EnvEndpoint))}
 	if cfg.Endpoint == "" {
 		if v := getenv(EnvRequired); v != "" {
@@ -73,7 +74,12 @@ func configFromEnv(getenv func(string) string) (Config, bool, error) {
 	cfg.ServiceName = firstSet(getenv(EnvServiceName), getenv("OTEL_SERVICE_NAME"), "gopheragent")
 	cfg.DefaultTenantID = firstSet(getenv(EnvTenantID), "default")
 	cfg.CAFile, cfg.CertFile, cfg.KeyFile = getenv(EnvCAFile), getenv(EnvCertFile), getenv(EnvKeyFile)
-	if k := getenv(EnvHMACKey); k != "" {
+	if k, set := lookup(EnvHMACKey); set {
+		// Often a secret that failed to mount. Unset the variable to run
+		// without signatures.
+		if k == "" {
+			return cfg, false, fmt.Errorf("auditlog: %s is set but empty", EnvHMACKey)
+		}
 		cfg.HMACKey = []byte(k)
 	}
 	if v := getenv(EnvInsecure); v != "" {
@@ -130,15 +136,16 @@ func firstSet(vals ...string) string {
 }
 
 // Instrument audits an already-built loop in one call: every tool in
-// loop.Tools (ToolMiddleware), the HITL callback (AuditConfirm), the
-// permission policy (AuditPermissions), and hook rejections (EventHandler).
+// loop.Tools (ToolMiddleware), the HITL callback (AuditConfirm),
+// permission rulings and approvals given to Resume (AuditVerdicts), and hook
+// rejections (EventHandler).
 // opts are passed to each, e.g. WithFailClosed or WithPolicy. Records fall
 // back to Config.DefaultTenantID when the ctx carries no Actor.
 //
-// Call it last — after ConfirmHITL, Permissions, and the tools are set; ones
+// Call it last — after ConfirmHITL and the tools are set; ones
 // set afterwards are not audited (a warning names them on the loop's first
 // event). Tools are never double-wrapped, but the
-// callback, policy, and event handler are, so call it once per loop. A nil
+// callback, verdict hook, and event handler are, so call it once per loop. A nil
 // client changes nothing. Returns loop for chaining.
 func (c *Client) Instrument(loop *agent.AgentLoop, opts ...Option) *agent.AgentLoop {
 	if c == nil || loop == nil {
@@ -154,8 +161,6 @@ func (c *Client) Instrument(loop *agent.AgentLoop, opts ...Option) *agent.AgentL
 	if loop.ConfirmHITL != nil {
 		loop.ConfirmHITL = AuditConfirm(loop.ConfirmHITL, c, opts...)
 	}
-	if loop.Permissions != nil {
-		loop.Permissions = AuditPermissions(loop.Permissions, c, opts...)
-	}
+	loop.VerdictHooks = append(loop.VerdictHooks, AuditVerdicts(c, opts...))
 	return loop.OnEvent(EventHandler(c, opts...))
 }

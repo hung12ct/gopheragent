@@ -338,6 +338,11 @@ type AgentLoop struct {
 	// Register handlers via OnEvent for a fluent API.
 	EventHandlers []EventHandler
 
+	// VerdictHooks observe the rulings on tool calls: what the Permissions
+	// policy said, and what a person answered, through ConfirmHITL or Resume.
+	// See VerdictHook.
+	VerdictHooks []VerdictHook
+
 	// Retry controls exponential-backoff retry for transient LLM errors.
 	// nil disables retries. Use DefaultRetryConfig() for sensible defaults.
 	// Retries are skipped when content has already started streaming to the client.

@@ -34,7 +34,7 @@ export GOPHERAGENT_AUDIT_HMAC_KEY=...            # optional: signed records, key
 
 A nil `*Client` is a valid, disabled client — every method is a no-op — so
 the same code runs with auditing on or off. Call `Instrument` last, after
-`ConfirmHITL`, `Permissions`, and the tools are set, and once per loop;
+`ConfirmHITL` and the tools are set, and once per loop;
 anything attached later is named in a log warning on the loop's first event.
 The client's health metrics (`gopheragent.audit.records{result=failed|dropped}`)
 go to the global OTel meter, so with telemetry enabled they need no wiring.
@@ -50,7 +50,7 @@ request with `auditlog.WithActor`.
 | `GOPHERAGENT_AUDIT_INSECURE` | `true` for plaintext |
 | `GOPHERAGENT_AUDIT_SERVICE_NAME` | default `OTEL_SERVICE_NAME`, then `gopheragent` |
 | `GOPHERAGENT_AUDIT_TENANT_ID` | tenant when ctx has no `Actor`; default `default` |
-| `GOPHERAGENT_AUDIT_HMAC_KEY` | ≥16 bytes: keyed fingerprints and signed records |
+| `GOPHERAGENT_AUDIT_HMAC_KEY` | ≥16 bytes: keyed fingerprints and signed records; set but empty is an error |
 | `GOPHERAGENT_AUDIT_HEADERS` | `k=v,k2=v2`, values percent-encoded |
 | `GOPHERAGENT_AUDIT_MODE` | `blocking` (default) or `batch` |
 | `GOPHERAGENT_AUDIT_CA_FILE` / `_CERT_FILE` / `_KEY_FILE` | TLS / mTLS |
@@ -75,7 +75,9 @@ defer c.Close(ctx)
 `Protocol: auditlog.ProtocolHTTP` posts to `/v1/logs` instead of gRPC;
 `Gzip` compresses. Transient failures (gRPC `Unavailable`/`ResourceExhausted`,
 HTTP 429/502/503/504, network errors) are retried with backoff up to
-`MaxAttempts` (default 3), each attempt bounded by `Timeout` (default 10s).
+`MaxAttempts` (default 3), each attempt bounded by `Timeout` (default 10s). A
+collector's `Retry-After` (or gRPC `RetryInfo`) is honored up to `Timeout`.
+Redirects are not followed: they fail the export.
 A collector's **partial rejection is an error** (`ErrRejected`).
 
 Config is validated up front: service identity values are restricted to
@@ -90,7 +92,7 @@ ctx = auditlog.WithActor(ctx, auditlog.Actor{TenantID: tenant, UserID: user, Sou
 
 reg.Register(tools.Chain(refundTool, auditlog.ToolMiddleware(c)))           // ToolInvocation
 loop.ConfirmHITL = auditlog.AuditConfirm(askHuman, c)                       // ApprovalDecision
-loop.Permissions = auditlog.AuditPermissions(rules, c)                      // PolicyDecision
+loop.VerdictHooks = append(loop.VerdictHooks, auditlog.AuditVerdicts(c))    // PolicyDecision, approvals given to Resume
 loop.OnEvent(auditlog.EventHandler(c))                                      // SecurityViolation (hook rejections)
 ```
 
@@ -104,7 +106,7 @@ the trace of the run that produced it.
 | `WithPolicy(fn)` / `WithLevel(l)` | Per-tool audit level, chosen once at registration (below) |
 | `WithFailClosed()` | Write a `started` record **before** the tool runs — synchronously, even in `ModeBatch` — and refuse to run it if that write fails: no audit record, no action |
 | `WithDefaultTenant(t)` | Tenant for single-tenant deployments with no `Actor` on ctx |
-| `WithAllowDecisions()` | `AuditPermissions` also records allow verdicts |
+| `WithAllowDecisions()` | `AuditVerdicts` also records the policy's allow rulings |
 | `WithErrorHandler(fn)` | Receives write failures the integration cannot return (default: log) |
 
 **Levels** decide how much of a call is recorded — raise them only where the
@@ -113,9 +115,9 @@ record needs the payload, since arguments and results often hold PII:
 | Level | Records |
 |---|---|
 | `LevelNone` | Nothing — the tool is left unwrapped |
-| `LevelMetadata` (default) | Outcome, duration, error, keyed args fingerprint |
+| `LevelMetadata` (default) | Outcome, duration, error class (`error_type`), keyed args fingerprint |
 | `LevelRequest` | + raw arguments |
-| `LevelRequestResponse` | + the tool's result text |
+| `LevelRequestResponse` | + the tool's result or error text |
 
 ```go
 auditlog.ToolMiddleware(c, auditlog.WithPolicy(func(d tools.ToolDescriptor) auditlog.Level {
@@ -124,9 +126,17 @@ auditlog.ToolMiddleware(c, auditlog.WithPolicy(func(d tools.ToolDescriptor) audi
 }))
 ```
 
+The policy ruling, the approval and the run of one call carry the same
+`call_id`, which is also `ToolCallEvent.ID`. A call deferred for approval runs
+under a new one once `Resume` picks it up; the approval given there is recorded
+with the actor on `Resume`'s ctx.
+
 Records of an action's outcome are written on a ctx detached from
 cancellation, so a timed-out approval or a cancelled run is still recorded.
-The wrappers never change a verdict or a tool result.
+The wrappers never change a verdict or a tool result. Identifiers they fill in
+(tool, call, session, actor, tenant) that are over a field's limit are cut to
+fit and end in `~` plus part of their hash, so an odd request never costs the
+record.
 
 ## Events
 
@@ -134,11 +144,13 @@ Every event embeds `Common` — `tenant_id` (required), `actor_id`,
 `impersonator_id`, `source_ips`, `app_id`, `session_id`, `context`, `time` —
 and is validated before sending (required fields, enums, length limits). An
 invalid event fails at your boundary with `ErrInvalidEvent`; if any event in a
-`Send` is invalid, none is sent.
+`Send` is invalid, none is sent. An event may be at most 1 MiB once encoded, and
+one `Send` over about 1 MiB goes out as several requests, so its error may come
+after some events were written (it says how many).
 
 | Event | Records |
 |---|---|
-| `ToolInvocation` | A tool run: outcome (`started`/`success`/`failure`), error, duration, args fingerprint |
+| `ToolInvocation` | A tool run: outcome (`started`/`success`/`failure`), error class, duration, args fingerprint |
 | `ApprovalDecision` | A human verdict: `approved`, `denied`, `timed_out`, `cancelled` |
 | `PolicyDecision` | A permission verdict: `allow`, `deny`, `confirm` |
 | `SecurityViolation` | A blocked request (e.g. `hook_rejected`) |
@@ -164,22 +176,30 @@ err := c.Send(ctx, auditlog.DataModification{
 | `ModeBlocking` (default) | after the collector acknowledged | agent actions, approvals, policy verdicts |
 | `ModeBatch` | after validation and queueing | high-volume events (data access) |
 
-`ModeBatch` validates synchronously — an invalid event still fails at `Send`
-— then a single background worker exports up to `Batch.MaxBatch` (400)
-records per request, or whatever is queued after `Batch.MaxWait` (1s). The
+`ModeBatch` validates and encodes synchronously — an invalid event, or a payload
+that has no JSON form, still fails at `Send` with `ErrInvalidEvent` — then a single background worker exports up to `Batch.MaxBatch` (400)
+records or about 1 MiB per request, or whatever is queued after `Batch.MaxWait` (1s). The
 queue holds `Batch.BufferSize` (10000) events; beyond that `Send` **drops and
 returns `ErrBufferFull`**, and the drop is counted. Export failures go to
 `Config.OnError`. A crash loses what is queued, so `Flush` at checkpoints and
 always `Close` (which drains). `SendSync` bypasses the queue in either mode.
 
-**Two destinations.** `Multi(a, b)` sends to both in parallel and succeeds when
-at least one does, so one outage doesn't lose the trail; `MultiAll` requires
-both. `NewJSONLWriter(w)` is a local destination writing one JSON line per
-event:
+**Two destinations.** `Multi(a, b)` sends to both in parallel and returns at the
+first one that has the events, so an outage neither loses the trail nor slows
+the agent down; `MultiAll` waits for both and requires both. `NewJSONLWriter(w)`
+is a local destination writing one JSON line per event:
 
 ```go
 audit := auditlog.Multi(collectorClient, auditlog.NewJSONLWriter(file))
+audit.OnError = func(ctx context.Context, err error) { alert(err) } // default: log
+defer collectorClient.Close(ctx)
+defer audit.Close(ctx) // runs first: waits for deliveries still on their way
 ```
+
+`OnError` hears of every copy that was not kept although `Send` succeeded: a
+collector that is down does not look healthy because the local file works. A
+destination with 256 deliveries still running is skipped, and each skip
+reported, until it catches up.
 
 ## Integrity: fingerprints, signatures, verification
 

@@ -1,7 +1,9 @@
 package otelllm
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -61,8 +63,9 @@ func inputAttrs(memory []history.Message, maxBytes int) []attribute.KeyValue {
 	return append(attrs, semconv.GenAIInputMessages.String(mustJSON(kept)))
 }
 
-// outputAttr serializes the model's reply as gen_ai.output.messages.
-func outputAttr(res agent.LLMResult, maxBytes int) attribute.KeyValue {
+// outputAttr serializes the model's reply as gen_ai.output.messages. A reply
+// cut off by err carries finish_reason "error".
+func outputAttr(res agent.LLMResult, err error, maxBytes int) attribute.KeyValue {
 	msg := message{Role: "assistant", FinishReason: "stop"}
 	if res.Content != "" {
 		msg.Parts = append(msg.Parts, part{Type: "text", Content: semconv.Truncate(res.Content, maxBytes)})
@@ -73,7 +76,56 @@ func outputAttr(res agent.LLMResult, maxBytes int) attribute.KeyValue {
 	if len(res.ToolCalls) > 0 {
 		msg.FinishReason = "tool_call"
 	}
+	if err != nil {
+		msg.FinishReason = "error"
+	}
 	return semconv.GenAIOutputMessages.String(mustJSON([]message{msg}))
+}
+
+// contentTee passes a provider's events on to the caller's channel and keeps
+// the answer text, since a provider whose stream breaks may return an error
+// and nothing else. It exists only while content capture is on.
+type contentTee struct {
+	in   chan agent.StreamEvent
+	done chan struct{}
+	text strings.Builder // owned by forward until done closes
+}
+
+func newContentTee(ctx context.Context, out chan<- agent.StreamEvent, maxBytes int) *contentTee {
+	t := &contentTee{in: make(chan agent.StreamEvent, cap(out)), done: make(chan struct{})}
+	go t.forward(ctx, out, maxBytes)
+	return t
+}
+
+func (t *contentTee) forward(ctx context.Context, out chan<- agent.StreamEvent, maxBytes int) {
+	defer close(t.done)
+	for ev := range t.in {
+		// One byte past the cap is enough for the record to be marked as
+		// truncated.
+		if p, ok := ev.Payload.(agent.ContentEvent); ok && (maxBytes <= 0 || t.text.Len() <= maxBytes) {
+			t.text.WriteString(p.Text)
+		}
+		select {
+		case out <- ev:
+		case <-ctx.Done():
+			// The reader may have left with its ctx, or may still be draining.
+			select {
+			case out <- ev:
+			default:
+			}
+		}
+	}
+}
+
+// close ends the tee once the provider has returned, waits for the last event
+// to be passed on, and returns the text. A nil tee has none.
+func (t *contentTee) close() string {
+	if t == nil {
+		return ""
+	}
+	close(t.in)
+	<-t.done
+	return t.text.String()
 }
 
 func convertMessage(m history.Message, maxBytes int) message {

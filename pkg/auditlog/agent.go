@@ -2,9 +2,12 @@ package auditlog
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -44,11 +47,13 @@ type Level int
 const (
 	// LevelNone: don't audit the tool (it is left unwrapped).
 	LevelNone Level = iota
-	// LevelMetadata (default): outcome, duration, error, keyed args fingerprint.
+	// LevelMetadata (default): outcome, duration, error class, keyed args
+	// fingerprint.
 	LevelMetadata
 	// LevelRequest: Metadata plus the raw arguments.
 	LevelRequest
-	// LevelRequestResponse: Request plus the tool's model-facing result text.
+	// LevelRequestResponse: Request plus the tool's model-facing result
+	// text, or its error text.
 	LevelRequestResponse
 )
 
@@ -87,7 +92,7 @@ func WithLevel(l Level) Option {
 // action. The outcome record follows execution as usual.
 func WithFailClosed() Option { return func(o *options) { o.failClosed = true } }
 
-// WithAllowDecisions makes AuditPermissions record allow verdicts too, not
+// WithAllowDecisions makes AuditVerdicts record the policy's allow rulings too, not
 // only deny and confirm.
 func WithAllowDecisions() Option { return func(o *options) { o.recordAllow = true } }
 
@@ -105,17 +110,47 @@ func newOptions(opts []Option) *options {
 	return o
 }
 
-// common builds the shared fields from the ctx Actor and agent session.
+// common builds the shared fields from the ctx Actor and agent session. Much
+// of it comes from request headers and callers, so values over the event
+// limits are shortened rather than left to fail the record.
 func (o *options) common(ctx context.Context) Common {
 	c := Common{TenantID: o.defaultTenant}
 	if a, ok := ActorFromContext(ctx); ok {
 		if a.TenantID != "" {
 			c.TenantID = a.TenantID
 		}
-		c.ActorID, c.ImpersonatorID, c.AppID, c.SourceIPs = a.UserID, a.ImpersonatorID, a.AppID, a.SourceIPs
+		c.ActorID, c.ImpersonatorID = shorten(a.UserID, maxIDLen), shorten(a.ImpersonatorID, maxIDLen)
+		c.AppID, c.SourceIPs = shorten(a.AppID, maxIDLen), fitIPs(a.SourceIPs)
 	}
-	c.SessionID, _ = agent.SessionKeyFromContext(ctx)
+	c.TenantID = shorten(c.TenantID, maxIDLen)
+	session, _ := agent.SessionKeyFromContext(ctx)
+	c.SessionID = shorten(session, maxIDLen)
 	return c
+}
+
+// fitIPs drops empty entries and those past the list limit, as a forwarded-for
+// header can carry anything.
+func fitIPs(ips []string) []string {
+	unfit := func(ip string) bool { return ip == "" || len(ip) > maxTypeLen }
+	if len(ips) <= maxListLen && !slices.ContainsFunc(ips, unfit) {
+		return ips
+	}
+	out := make([]string, 0, min(len(ips), maxListLen))
+	for _, ip := range ips {
+		if ip == "" {
+			continue
+		}
+		if len(out) == maxListLen {
+			break
+		}
+		out = append(out, shorten(ip, maxTypeLen))
+	}
+	return out
+}
+
+// toolCallID is the ctx's call ID, shortened to fit a record.
+func toolCallID(ctx context.Context) string {
+	return shorten(tools.ToolCallIDFromContext(ctx), maxIDLen)
 }
 
 // send records e on a ctx detached from cancellation: the record of a
@@ -146,7 +181,7 @@ func ToolMiddleware(e Emitter, opts ...Option) tools.Middleware {
 		if level <= LevelNone {
 			return next
 		}
-		return &auditedTool{Tool: next, name: desc.Name, level: level, e: e, fp: fp, o: o}
+		return &auditedTool{Tool: next, name: shorten(desc.Name, maxToolLen), level: level, e: e, fp: fp, o: o}
 	}
 }
 
@@ -160,7 +195,7 @@ type auditedTool struct {
 }
 
 func (t *auditedTool) Execute(ctx context.Context, argsJSON string) (tools.Result, error) {
-	inv := ToolInvocation{Common: t.o.common(ctx), Tool: t.name, CallID: tools.ToolCallIDFromContext(ctx)}
+	inv := ToolInvocation{Common: t.o.common(ctx), Tool: t.name, CallID: toolCallID(ctx)}
 	if t.fp != nil {
 		inv.ArgsHMAC = t.fp.Fingerprint(argsJSON)
 	}
@@ -178,9 +213,12 @@ func (t *auditedTool) Execute(ctx context.Context, argsJSON string) (tools.Resul
 	inv.Duration = time.Since(start)
 	inv.Outcome = OutcomeSuccess
 	if err != nil {
-		inv.Outcome, inv.Error = OutcomeFailure, truncate(err.Error(), maxTextLen)
+		inv.Outcome, inv.ErrorType = OutcomeFailure, truncate(agent.ErrorType(err), maxIDLen)
 	}
 	if t.level >= LevelRequestResponse {
+		if err != nil {
+			inv.Error = truncate(err.Error(), maxTextLen)
+		}
 		inv.Result = truncate(res.Text, maxTextLen)
 	}
 	if sendErr := send(ctx, t.e, inv); sendErr != nil {
@@ -223,7 +261,7 @@ func AuditConfirm(inner agent.ConfirmFunc, e Emitter, opts ...Option) agent.Conf
 		case approved:
 			d = DecisionApproved
 		}
-		ev := ApprovalDecision{Common: o.common(ctx), Tool: toolName, CallID: tools.ToolCallIDFromContext(ctx), Decision: d}
+		ev := ApprovalDecision{Common: o.common(ctx), Tool: shorten(toolName, maxToolLen), CallID: toolCallID(ctx), Decision: d}
 		if err := send(ctx, e, ev); err != nil {
 			o.onError(ctx, fmt.Errorf("auditlog: %s approval record: %w", toolName, err))
 		}
@@ -231,40 +269,34 @@ func AuditConfirm(inner agent.ConfirmFunc, e Emitter, opts ...Option) agent.Conf
 	}
 }
 
-// AuditPermissions decorates a PermissionChecker so deny and confirm verdicts
-// (and allow, with WithAllowDecisions) are recorded as PolicyDecisions. The
-// verdict itself is never changed.
-func AuditPermissions(inner agent.PermissionChecker, e Emitter, opts ...Option) agent.PermissionChecker {
-	return &auditedPermissions{inner: inner, e: e, o: newOptions(opts)}
-}
-
-type auditedPermissions struct {
-	inner agent.PermissionChecker
-	e     Emitter
-	o     *options
-}
-
-func (p *auditedPermissions) Check(ctx context.Context, toolName, argsJSON string) agent.PermissionDecision {
-	verdict := p.inner.Check(ctx, toolName, argsJSON)
-	var d Decision
-	switch verdict {
-	case agent.PermissionDeny:
-		d = DecisionDeny
-	case agent.PermissionConfirm:
-		d = DecisionConfirm
-	case agent.PermissionAllow:
-		if !p.o.recordAllow {
-			return verdict
+// AuditVerdicts records what was decided about each tool call: the permission
+// policy's deny and confirm rulings (and allow, with WithAllowDecisions) as
+// PolicyDecisions, and approvals given to AgentLoop.Resume as
+// ApprovalDecisions. Those asked through ConfirmHITL are AuditConfirm's, which
+// also covers a tool or sub-agent that asks on its own. A call's records carry
+// its ToolInvocation's call ID. Register it with
+//
+//	loop.VerdictHooks = append(loop.VerdictHooks, auditlog.AuditVerdicts(client))
+func AuditVerdicts(e Emitter, opts ...Option) agent.VerdictHook {
+	o := newOptions(opts)
+	return func(ctx context.Context, v agent.Verdict) {
+		var ev Event
+		tool, callID := shorten(v.Tool, maxToolLen), shorten(v.CallID, maxIDLen)
+		switch {
+		case v.Ruling.Human():
+			if !v.Resumed {
+				return
+			}
+			ev = ApprovalDecision{Common: o.common(ctx), Tool: tool, CallID: callID, Decision: Decision(v.Ruling)}
+		case v.Ruling == agent.RulingAllow && !o.recordAllow:
+			return
+		default:
+			ev = PolicyDecision{Common: o.common(ctx), Tool: tool, CallID: callID, Decision: Decision(v.Ruling)}
 		}
-		d = DecisionAllow
-	default:
-		return verdict // no opinion: nothing decided, nothing to record
+		if err := send(ctx, e, ev); err != nil {
+			o.onError(ctx, fmt.Errorf("auditlog: %s %s record: %w", tool, v.Ruling, err))
+		}
 	}
-	ev := PolicyDecision{Common: p.o.common(ctx), Tool: toolName, Decision: d}
-	if err := send(ctx, p.e, ev); err != nil {
-		p.o.onError(ctx, fmt.Errorf("auditlog: %s policy record: %w", toolName, err))
-	}
-	return verdict
 }
 
 // EventHandler records security-relevant loop events: a request rejected by a
@@ -284,7 +316,7 @@ func EventHandler(e Emitter, opts ...Option) agent.EventHandler {
 		}
 		c := o.common(ctx)
 		if c.SessionID == "" {
-			c.SessionID = sessionKey
+			c.SessionID = shorten(sessionKey, maxIDLen)
 		}
 		detail := ""
 		if hr.Cause != nil {
@@ -294,6 +326,17 @@ func EventHandler(e Emitter, opts ...Option) agent.EventHandler {
 			o.onError(ctx, fmt.Errorf("auditlog: security record: %w", err))
 		}
 	}
+}
+
+// shorten fits an identifier into n bytes. A cut one ends in "~" and part of
+// its hash, so two that share a prefix stay distinct.
+func shorten(id string, n int) string {
+	if len(id) <= n {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	tag := "~" + hex.EncodeToString(sum[:6])
+	return truncate(id, n-len(tag)) + tag
 }
 
 // truncate cuts s to at most n bytes on a UTF-8 boundary.

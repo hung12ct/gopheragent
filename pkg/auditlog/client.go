@@ -57,12 +57,21 @@ type Fingerprinter interface {
 	Fingerprint(value string) string
 }
 
-// exporter is one transport. retryable reports whether a failure is
-// transient (worth another attempt).
+// exporter is one transport. A failure worth another attempt is a
+// *transientError.
 type exporter interface {
-	export(ctx context.Context, req *collogspb.ExportLogsServiceRequest) (resp *collogspb.ExportLogsServiceResponse, retryable bool, err error)
+	export(ctx context.Context, req *collogspb.ExportLogsServiceRequest) (*collogspb.ExportLogsServiceResponse, error)
 	close() error
 }
+
+// transientError marks an export failure that may pass on a retry.
+type transientError struct {
+	err   error
+	after time.Duration // the wait the collector asked for; 0: none
+}
+
+func (e *transientError) Error() string { return e.err.Error() }
+func (e *transientError) Unwrap() error { return e.err }
 
 // Client ships audit events to an OTLP collector. It is safe for concurrent
 // use. A nil *Client is a valid, disabled client: every method is a no-op, so
@@ -77,8 +86,9 @@ type Client struct {
 	batch   *batcher // nil in ModeBlocking
 	now     func() time.Time
 
-	mu     sync.RWMutex // guards closed against in-flight batch enqueues
+	mu     sync.Mutex
 	closed bool
+	sends  sync.WaitGroup // running Sends; Close waits for them
 }
 
 var (
@@ -100,17 +110,13 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	enc, err := newEncoder(cfg.HMACKey)
-	if err != nil {
-		return nil, err
-	}
 	var exp exporter
 	if cfg.Protocol == ProtocolHTTP {
 		exp = newHTTPExporter(cfg, tc)
 	} else if exp, err = newGRPCExporter(ctx, cfg, tc); err != nil {
 		return nil, err
 	}
-	c := &Client{cfg: cfg, res: buildResource(cfg), exp: exp, enc: enc, metrics: newClientMetrics(cfg.Meter), now: time.Now}
+	c := &Client{cfg: cfg, res: buildResource(cfg), exp: exp, enc: newEncoder(cfg.HMACKey), metrics: newClientMetrics(cfg.Meter), now: time.Now}
 	if cfg.Mode == ModeBatch {
 		c.batch = newBatcher(c, cfg.Batch)
 	}
@@ -123,18 +129,18 @@ func (c *Client) Send(ctx context.Context, events ...Event) error {
 	if c == nil {
 		return nil
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock() // held only across the non-blocking enqueue, never I/O
-	if c.closed {
+	if !c.begin() {
 		return ErrClosed
 	}
-	if err := c.validate(ctx, events); err != nil || len(events) == 0 {
+	defer c.sends.Done()
+	items, err := c.encode(ctx, events)
+	if err != nil || len(items) == 0 {
 		return err
 	}
 	if c.batch != nil {
-		return c.batch.enqueue(ctx, itemsFor(ctx, events))
+		return c.batch.enqueue(ctx, items)
 	}
-	return c.sendItems(ctx, itemsFor(ctx, events))
+	return c.sendItems(ctx, items)
 }
 
 // SendSync delivers synchronously regardless of Mode, like ModeBlocking.
@@ -142,16 +148,27 @@ func (c *Client) SendSync(ctx context.Context, events ...Event) error {
 	if c == nil {
 		return nil
 	}
-	c.mu.RLock()
-	closed := c.closed
-	c.mu.RUnlock()
-	if closed {
+	if !c.begin() {
 		return ErrClosed
 	}
-	if err := c.validate(ctx, events); err != nil || len(events) == 0 {
+	defer c.sends.Done()
+	items, err := c.encode(ctx, events)
+	if err != nil || len(items) == 0 {
 		return err
 	}
-	return c.sendItems(ctx, itemsFor(ctx, events))
+	return c.sendItems(ctx, items)
+}
+
+// begin registers a running Send, to be ended with sends.Done. It reports
+// false once the client is closed.
+func (c *Client) begin() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.sends.Add(1)
+	return true
 }
 
 // Fingerprint returns Hash(HMACKey, value), or "" without a key.
@@ -171,8 +188,9 @@ func (c *Client) Flush(ctx context.Context) error {
 	return c.batch.flush(ctx)
 }
 
-// Close drains the batch buffer (ModeBatch) and releases the connection.
-// Send fails with ErrClosed afterwards.
+// Close waits for running Sends, drains the batch buffer (ModeBatch) and
+// releases the connection, which cuts off whatever is still running when ctx
+// ends. Send fails with ErrClosed afterwards.
 func (c *Client) Close(ctx context.Context) error {
 	if c == nil {
 		return nil
@@ -184,9 +202,9 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 	c.closed = true
 	c.mu.Unlock()
-	var drainErr error
+	drainErr := waitFor(ctx, &c.sends)
 	if c.batch != nil {
-		drainErr = c.batch.close(ctx)
+		drainErr = errors.Join(drainErr, c.batch.close(ctx))
 	}
 	if err := c.exp.close(); err != nil {
 		return errors.Join(drainErr, fmt.Errorf("auditlog: close: %w", err))
@@ -194,32 +212,49 @@ func (c *Client) Close(ctx context.Context) error {
 	return drainErr
 }
 
-func (c *Client) validate(ctx context.Context, events []Event) error {
-	var verrs []error
-	for _, e := range events {
-		if e == nil {
-			verrs = append(verrs, fmt.Errorf("%w: nil event", ErrInvalidEvent))
-		} else if err := e.Validate(); err != nil {
-			verrs = append(verrs, err)
-		}
+// waitFor waits for wg, at most until ctx ends.
+func waitFor(ctx context.Context, wg *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("auditlog: close: sends still running: %w", ctx.Err())
 	}
-	err := errors.Join(verrs...)
+}
+
+// encode validates and encodes events; if any is invalid, none is returned.
+func (c *Client) encode(ctx context.Context, events []Event) ([]item, error) {
+	items, err := encodeEvents(ctx, events, c.now())
 	if err != nil {
 		c.metrics.count(ctx, events, resultInvalid)
 	}
-	return err
+	return items, err
 }
 
-// sendItems encodes and exports one request, recording the outcome.
+// sendItems exports items, split into requests a collector accepts. The first
+// failure ends it: the events not yet sent are counted as failed.
 func (c *Client) sendItems(ctx context.Context, items []item) error {
-	now := c.now()
-	recs := make([]*logspb.LogRecord, 0, len(items))
-	for _, it := range items {
-		rec, err := c.enc.record(it, now)
-		if err != nil {
+	sent := 0
+	for part := range splitItems(items) {
+		if err := c.sendRequest(ctx, part); err != nil {
+			c.metrics.countItems(ctx, items[sent+len(part):], resultFailed)
+			if sent > 0 {
+				err = fmt.Errorf("auditlog: %d of %d events were sent: %w", sent, len(items), err)
+			}
 			return err
 		}
-		recs = append(recs, rec)
+		sent += len(part)
+	}
+	return nil
+}
+
+// sendRequest exports one request, recording the outcome.
+func (c *Client) sendRequest(ctx context.Context, items []item) error {
+	recs := make([]*logspb.LogRecord, len(items))
+	for i, it := range items {
+		recs[i] = c.enc.record(it)
 	}
 	start := time.Now()
 	err := c.exportWithRetry(ctx, buildRequest(c.res, recs))
@@ -232,30 +267,29 @@ func (c *Client) sendItems(ctx context.Context, items []item) error {
 	return err
 }
 
-// exportWithRetry retries transient failures with exponential backoff
-// (100ms, 200ms, ...) up to MaxAttempts, always bounded by ctx.
+// exportWithRetry retries transient failures up to MaxAttempts, always bounded
+// by ctx. It waits 100ms, 200ms, ... or as long as the collector asked, but
+// never more than Timeout: a tool call may be waiting on the record.
 func (c *Client) exportWithRetry(ctx context.Context, req *collogspb.ExportLogsServiceRequest) error {
 	backoff := 100 * time.Millisecond
-	var lastErr error
-	for attempt := 1; attempt <= c.cfg.MaxAttempts; attempt++ {
+	for attempt := 1; ; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
-		resp, retryable, err := c.exp.export(attemptCtx, req)
+		resp, err := c.exp.export(attemptCtx, req)
 		cancel()
 		if err == nil {
 			return checkPartial(resp)
 		}
-		lastErr = err
-		if !retryable || attempt == c.cfg.MaxAttempts {
-			break
+		var transient *transientError
+		if !errors.As(err, &transient) || attempt >= c.cfg.MaxAttempts {
+			return fmt.Errorf("auditlog: export: %w", err)
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("auditlog: export: %w (last error: %v)", ctx.Err(), lastErr)
-		case <-time.After(backoff):
+			return fmt.Errorf("auditlog: export: %w (last error: %v)", ctx.Err(), err)
+		case <-time.After(min(max(backoff, transient.after), c.cfg.Timeout)):
 		}
 		backoff *= 2
 	}
-	return fmt.Errorf("auditlog: export: %w", lastErr)
 }
 
 // Self-metric results.
@@ -317,7 +351,7 @@ func (cm *clientMetrics) countItems(ctx context.Context, items []item, result st
 		return
 	}
 	for _, it := range items {
-		cm.records.Add(ctx, 1, cm.sets[[2]string{it.ev.Kind(), result}])
+		cm.records.Add(ctx, 1, cm.sets[[2]string{it.kind, result}])
 	}
 }
 

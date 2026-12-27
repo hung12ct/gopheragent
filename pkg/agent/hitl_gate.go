@@ -17,6 +17,7 @@ const (
 	hitlApproved hitlOutcome = iota
 	hitlDenied
 	hitlTimedOut
+	hitlCancelled // the run was stopped mid-wait; nobody decided
 	hitlUnconfigured
 	// hitlDeferred leaves the call pending for Resume; it gets no tool
 	// message this run.
@@ -25,8 +26,18 @@ const (
 
 // resolveApproval decides a gated call. A decision handed to Resume wins;
 // otherwise DeferApprovals parks the call for a later Resume, and the
-// default asks ConfirmHITL and blocks until it answers.
+// default asks ConfirmHITL and blocks until it answers. VerdictHooks see the
+// answer after the gate's lock is released.
 func (al *AgentLoop) resolveApproval(ctx context.Context, st *iterationState, ws *waveState, tc PendingToolCall) hitlOutcome {
+	_, resumed := st.decisions[tc.ID]
+	outcome := al.askApproval(ctx, st, ws, tc)
+	if r, ok := humanRulings[outcome]; ok {
+		al.observeVerdict(ctx, tc, r, resumed)
+	}
+	return outcome
+}
+
+func (al *AgentLoop) askApproval(ctx context.Context, st *iterationState, ws *waveState, tc PendingToolCall) hitlOutcome {
 	if approved, ok := st.decisions[tc.ID]; ok {
 		if approved {
 			return hitlApproved
@@ -48,6 +59,7 @@ func (al *AgentLoop) resolveApproval(ctx context.Context, st *iterationState, ws
 //   - hitlApproved   — proceed with execution.
 //   - hitlDenied     — operator returned false within the configured window.
 //   - hitlTimedOut   — AgentLoop.ConfirmHITLTimeout expired before a response.
+//   - hitlCancelled  — the run was stopped before an answer.
 //   - hitlUnconfigured — ConfirmHITL is nil; gate denied as a fallback.
 //
 // On non-approval the gate also emits a typed observational event
@@ -96,13 +108,13 @@ func (al *AgentLoop) runHITLGate(ctx context.Context, sessionKey string, streamC
 		return hitlTimedOut
 	}
 
+	outcome := hitlDenied
 	if ctx.Err() != nil {
-		endWait("cancelled") // the run was stopped mid-wait; nobody decided
-	} else {
-		endWait("denied")
+		outcome = hitlCancelled
 	}
+	endWait(string(humanRulings[outcome]))
 	al.emit(ctx, sessionKey, streamChan, Event(HITLDeniedEvent{Tool: tc.Name, Args: tc.ArgsJSON}))
-	return hitlDenied
+	return outcome
 }
 
 // hitlReturnGrace is how long the gate waits, once its ctx has ended, for

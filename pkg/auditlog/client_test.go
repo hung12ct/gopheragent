@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/trace"
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -254,5 +255,41 @@ func TestClient_CloseThenSend(t *testing.T) {
 	_ = c.Close(context.Background())
 	if err := c.Send(context.Background(), sampleEvent); !errors.Is(err, ErrClosed) {
 		t.Fatalf("err = %v, want ErrClosed", err)
+	}
+}
+
+// Shutdown has a deadline of its own; a collector that does not answer must
+// not outlast it.
+func TestClient_CloseIsBoundedByCtx(t *testing.T) {
+	r := &logsReceiver{gate: make(chan struct{})}
+	c := newTestClient(t, Config{Endpoint: startGRPCReceiver(t, r), Insecure: true})
+	t.Cleanup(func() { close(r.gate) }) // before the receiver stops
+	sent := make(chan error, 1)
+	go func() { sent <- c.Send(context.Background(), sampleEvent) }()
+	time.Sleep(50 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := c.Close(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
+		t.Fatalf("Close = %v after %s, want its ctx's error in about 50ms", err, time.Since(start))
+	}
+	if err := <-sent; err == nil {
+		t.Fatal("Send reported a record written that was cut off")
+	}
+}
+
+func TestClient_CloseWaitsForSends(t *testing.T) {
+	r := &logsReceiver{gate: make(chan struct{})}
+	c := newTestClient(t, Config{Endpoint: startGRPCReceiver(t, r), Insecure: true})
+	sent := make(chan error, 2)
+	go func() { sent <- c.Send(context.Background(), sampleEvent) }()
+	go func() { sent <- c.SendSync(context.Background(), sampleEvent) }()
+	time.Sleep(50 * time.Millisecond)
+	go func() { time.Sleep(50 * time.Millisecond); close(r.gate) }()
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(<-sent, <-sent); err != nil || len(r.records()) != 2 {
+		t.Fatalf("err = %v, records = %d: Close must let running sends finish", err, len(r.records()))
 	}
 }

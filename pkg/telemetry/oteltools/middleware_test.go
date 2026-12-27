@@ -85,6 +85,8 @@ func TestInstrument_ErrorRecordsStatusAndCounter(t *testing.T) {
 	}
 	if spans := sr.Ended(); len(spans) != 1 || spans[0].Status().Code != codes.Error {
 		t.Fatalf("expected 1 error span, got %+v", spans)
+	} else if !hasStrAttr(spans[0].Attributes(), semconv.ErrorType, "*errors.errorString") {
+		t.Fatalf("error.type missing: %v", spans[0].Attributes())
 	}
 
 	var rm metricdata.ResourceMetrics

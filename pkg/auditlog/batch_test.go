@@ -152,3 +152,66 @@ func TestBatch_FailClosedWritesStartedSynchronously(t *testing.T) {
 }
 
 func containsStr(s, sub string) bool { return strings.Contains(s, sub) }
+
+// One event that cannot be encoded is the sender's error, not the batch's.
+func TestBatch_UnencodableEventFailsAtSend(t *testing.T) {
+	r := &logsReceiver{}
+	c := batchClient(t, r, BatchConfig{MaxWait: time.Hour})
+	_ = c.Send(context.Background(), sampleEvent)
+	bad := Custom{Common: Common{TenantID: "acme"}, Name: "x", Payload: map[string]any{"c": make(chan int)}}
+	if err := c.Send(context.Background(), bad); !errors.Is(err, ErrInvalidEvent) {
+		t.Errorf("err = %v, want ErrInvalidEvent", err)
+	}
+	invalidUTF8 := sampleEvent
+	invalidUTF8.TenantID = "acme\xff"
+	_ = c.Send(context.Background(), invalidUTF8)
+	_ = c.Send(context.Background(), sampleEvent)
+	if err := c.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var recs []Record
+	for _, lr := range r.records() {
+		recs = append(recs, RecordFromOTLP(lr))
+	}
+	if rep := Verify(testKey, recs); len(recs) != 3 || !rep.OK() {
+		t.Fatalf("records=%d report=%+v, want the 3 good events with no gap", len(recs), rep)
+	}
+}
+
+// Payloads are encoded when sent: the caller may reuse its map afterwards.
+func TestBatch_PayloadIsFixedAtSend(t *testing.T) {
+	r := &logsReceiver{}
+	c := batchClient(t, r, BatchConfig{MaxWait: time.Hour})
+	payload := map[string]any{"v": "sent"}
+	_ = c.Send(context.Background(), Custom{Common: Common{TenantID: "acme"}, Name: "x", Payload: payload})
+	payload["v"] = "changed"
+	_ = c.Flush(context.Background())
+	if body := r.records()[0].GetBody().GetStringValue(); !containsStr(body, `"v":"sent"`) {
+		t.Fatalf("body = %s", body)
+	}
+}
+
+func largeEvent(n int) Custom {
+	return Custom{Common: Common{TenantID: "acme"}, Name: "x", Payload: map[string]any{"v": strings.Repeat("a", n)}}
+}
+
+// gRPC receivers refuse messages over 4 MiB by default.
+func TestClient_LargeEventsAreSplitAcrossRequests(t *testing.T) {
+	for _, mode := range []Mode{ModeBatch, ModeBlocking} {
+		r := &logsReceiver{}
+		c := newTestClient(t, Config{Endpoint: startGRPCReceiver(t, r), Insecure: true, HMACKey: testKey, Mode: mode, Batch: BatchConfig{MaxWait: time.Hour}})
+		events := make([]Event, 12)
+		for i := range events {
+			events[i] = largeEvent(500 << 10)
+		}
+		if err := errors.Join(c.Send(context.Background(), events...), c.Flush(context.Background())); err != nil {
+			t.Fatalf("mode %d: %v", mode, err)
+		}
+		if n := len(r.records()); n != len(events) {
+			t.Fatalf("mode %d: delivered %d of %d", mode, n, len(events))
+		}
+		if err := c.Send(context.Background(), largeEvent(2<<20)); !errors.Is(err, ErrInvalidEvent) {
+			t.Fatalf("mode %d: a 2 MiB event: err = %v, want ErrInvalidEvent", mode, err)
+		}
+	}
+}

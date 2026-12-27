@@ -11,7 +11,8 @@ type BatchConfig struct {
 	// BufferSize is the queue capacity; beyond it Send drops and returns
 	// ErrBufferFull. Default 10000.
 	BufferSize int
-	// MaxBatch is the most records per export request. Default 400.
+	// MaxBatch is the most records per export request, which also ends at
+	// about 1 MiB. Default 400.
 	MaxBatch int
 	// MaxWait is how long a partial batch waits before export. Default 1s.
 	MaxWait time.Duration
@@ -39,8 +40,10 @@ type batcher struct {
 	stop    chan struct{}
 	done    chan struct{}
 
-	pending []item // worker-owned
-	timer   *time.Timer
+	// Worker-owned.
+	pending      []item
+	pendingBytes int
+	timer        *time.Timer
 }
 
 func newBatcher(c *Client, cfg BatchConfig) *batcher {
@@ -95,6 +98,10 @@ func (b *batcher) run() {
 }
 
 func (b *batcher) add(it item) {
+	if b.pendingBytes+it.size() > maxRequestBytes {
+		b.export()
+	}
+	b.pendingBytes += it.size()
 	b.pending = append(b.pending, it)
 	if len(b.pending) == 1 {
 		b.timer.Reset(b.cfg.MaxWait)
@@ -126,8 +133,8 @@ func (b *batcher) export() {
 	if err := b.c.sendItems(ctx, b.pending); err != nil {
 		b.c.cfg.OnError(ctx, fmt.Errorf("auditlog: batch of %d: %w", len(b.pending), err))
 	}
-	clear(b.pending) // drop event references for the GC
-	b.pending = b.pending[:0]
+	clear(b.pending) // drop event bodies for the GC
+	b.pending, b.pendingBytes = b.pending[:0], 0
 }
 
 func (b *batcher) flush(ctx context.Context) error {

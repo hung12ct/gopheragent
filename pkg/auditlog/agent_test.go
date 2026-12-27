@@ -94,7 +94,7 @@ func TestToolMiddleware_RecordsOutcome(t *testing.T) {
 	if a.ArgsHMAC != Hash(f.key, `{"order":"o-7"}`) {
 		t.Fatalf("ArgsHMAC = %q, want the keyed fingerprint", a.ArgsHMAC)
 	}
-	if b.Outcome != OutcomeFailure || b.Error != "bank down" || b.Args != `{"order":"o-8"}` || b.Result != "" {
+	if b.Outcome != OutcomeFailure || b.ErrorType == "" || b.Args != `{"order":"o-8"}` || b.Result != "" {
 		t.Fatalf("request-level record = %+v", b)
 	}
 }
@@ -200,35 +200,6 @@ func (p fixedPolicy) Check(context.Context, string, string) agent.PermissionDeci
 	return agent.PermissionDecision(p)
 }
 
-func TestAuditPermissions(t *testing.T) {
-	for _, tc := range []struct {
-		verdict agent.PermissionDecision
-		opts    []Option
-		want    Decision // "" = no record
-	}{
-		{agent.PermissionDeny, nil, DecisionDeny},
-		{agent.PermissionConfirm, nil, DecisionConfirm},
-		{agent.PermissionAllow, nil, ""},
-		{agent.PermissionAllow, []Option{WithAllowDecisions()}, DecisionAllow},
-		{agent.PermissionPrompt, nil, ""},
-	} {
-		f := &fakeEmitter{}
-		p := AuditPermissions(fixedPolicy(tc.verdict), f, tc.opts...)
-		if got := p.Check(actorCtx(), "drop_table", "{}"); got != tc.verdict {
-			t.Fatal("AuditPermissions must not change the verdict")
-		}
-		if tc.want == "" {
-			if len(f.events) != 0 {
-				t.Fatalf("verdict %v recorded unexpectedly", tc.verdict)
-			}
-			continue
-		}
-		if d := f.events[0].(PolicyDecision).Decision; d != tc.want {
-			t.Fatalf("verdict %v recorded as %q, want %q", tc.verdict, d, tc.want)
-		}
-	}
-}
-
 // scriptLLM plays the given turns, then answers.
 type scriptLLM struct {
 	turns []agent.LLMResult
@@ -261,7 +232,8 @@ func TestE2E_AgentLoopAuditTrail(t *testing.T) {
 	}}}}
 	loop := agent.New(history.NewInMemSessionManager("sys"), reg, llm)
 	loop.ConfirmHITL = AuditConfirm(func(context.Context, string, string) bool { return true }, c)
-	loop.Permissions = AuditPermissions(denyTool("drop_table"), c)
+	loop.Permissions = denyTool("drop_table")
+	loop.VerdictHooks = append(loop.VerdictHooks, AuditVerdicts(c))
 	loop.OnEvent(EventHandler(c))
 	loop.BeforeHooks = append(loop.BeforeHooks, func(_ context.Context, _ string, in string) error {
 		if strings.Contains(in, "ignore previous") {
@@ -390,4 +362,52 @@ func TestAuditConfirm_RecordMatchesTheTimedOutGate(t *testing.T) {
 		f := &fakeEmitter{}
 		check(t, f, run(t, f, func(ctx context.Context, _, _ string) bool { <-ctx.Done(); return true }))
 	})
+}
+
+// What the integrations fill in comes from models, MCP servers and request
+// headers: an oversized value must not cost the record, or with fail-closed
+// stop the tool for good.
+func TestToolMiddleware_OversizedIdentifiersKeepTheRecord(t *testing.T) {
+	long := strings.Repeat("x", 300)
+	ips := []string{"", strings.Repeat("1", 100)}
+	for range 100 {
+		ips = append(ips, "10.0.0.1")
+	}
+	ctx := WithActor(context.Background(), Actor{TenantID: long + "a", UserID: long, ImpersonatorID: long, AppID: long, SourceIPs: ips})
+	ctx = tools.WithToolCallID(agent.WithSessionKey(ctx, long), long)
+	for _, name := range []string{strings.Repeat("n", 65), strings.Repeat("n", 128), long} {
+		f := &fakeEmitter{}
+		tool := &stubTool{name: name}
+		if _, err := tools.Chain(tool, ToolMiddleware(f, WithFailClosed())).Execute(ctx, "{}"); err != nil {
+			t.Fatalf("%d-byte name: %v", len(name), err)
+		}
+		if tool.ran != 1 || len(f.events) != 2 {
+			t.Fatalf("%d-byte name: ran=%d records=%d", len(name), tool.ran, len(f.events))
+		}
+		if got := f.events[0].(ToolInvocation).Tool; len(name) <= 128 && got != name {
+			t.Fatalf("a %d-byte name was shortened to %q", len(name), got)
+		}
+	}
+	other := WithActor(context.Background(), Actor{TenantID: long + "b"})
+	f := &fakeEmitter{}
+	for _, c := range []context.Context{ctx, other} {
+		_, _ = tools.Chain(&stubTool{name: "t"}, ToolMiddleware(f)).Execute(c, "{}")
+	}
+	if a, b := f.events[0].common().TenantID, f.events[1].common().TenantID; a == b {
+		t.Fatal("two shortened tenants became one")
+	}
+}
+
+func TestToolMiddleware_ErrorTextNeedsRequestResponse(t *testing.T) {
+	cause := errors.New("no user alice@example.com")
+	for _, tc := range []struct {
+		level Level
+		text  string
+	}{{LevelMetadata, ""}, {LevelRequest, ""}, {LevelRequestResponse, cause.Error()}} {
+		f := &fakeEmitter{}
+		_, _ = tools.Chain(&stubTool{name: "t", err: cause}, ToolMiddleware(f, WithLevel(tc.level))).Execute(actorCtx(), "{}")
+		if inv := f.events[0].(ToolInvocation); inv.Error != tc.text || inv.ErrorType != "*errors.errorString" {
+			t.Errorf("level %d: error=%q type=%q, want text %q", tc.level, inv.Error, inv.ErrorType, tc.text)
+		}
+	}
 }
