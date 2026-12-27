@@ -19,12 +19,10 @@ func (al *AgentLoop) assignCallIDs(ctx context.Context, st *iterationState, call
 	return calls
 }
 
-// withUniqueCallIDs returns calls with a fresh ID on each one whose ID is
-// empty or shared. Results are matched to calls by ID, so two calls sharing
-// one would share a result and one of them would never run. The first is
-// renamed, too: an <output_of:...> reference to the shared ID is ambiguous and
-// must fail to resolve rather than pick a call. The input is not modified;
-// changed reports whether any ID was replaced.
+// withUniqueCallIDs gives a fresh ID to every call whose ID is empty or
+// shared, since results are matched to calls by ID. All sharers are renamed, so
+// an ambiguous <output_of:...> fails instead of picking one. calls is not
+// modified.
 func withUniqueCallIDs(calls []PendingToolCall) (out []PendingToolCall, changed bool) {
 	out = calls
 	for i := range calls {

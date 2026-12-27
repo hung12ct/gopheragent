@@ -208,9 +208,8 @@ func (ToolProgressEvent) eventType() StreamEventType { return EventTypeToolProgr
 // Slack message, webhook) and resume the loop only after the operator
 // responds via the configured ConfirmHITL callback.
 //
-// With AgentLoop.DeferApprovals, ID is the key to answer the approval with in
-// AgentLoop.Resume. It names this one call and is never reused. A turn made without
-// DeferApprovals has only the model's tool call ID, which can repeat.
+// With AgentLoop.DeferApprovals, ID is the key for AgentLoop.Resume and is
+// never reused. Otherwise it is the model's tool call ID, which can repeat.
 type ActionRequiredEvent struct {
 	ID   string `json:"id,omitempty"`
 	Tool string `json:"tool"`

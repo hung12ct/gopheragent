@@ -55,31 +55,25 @@ type iterationState struct {
 }
 
 // answeredIn returns the calls of wave that ResumeWithResults answered, and
-// the other calls that repeat one of them and so share its answer. Repeats
-// are matched with references resolved, as PendingApprovals folds them; a
-// call that refers to one still without a result is left alone.
+// the later calls that repeat one of them and so share its answer.
 func (st *iterationState) answeredIn(ws *waveState, wave []PendingToolCall) (calls []PendingToolCall, dups []gatedDuplicate) {
-	leaders := make(map[string]string, len(st.answers))
-	for _, tc := range wave {
-		if _, ok := st.answers[tc.approvalKey()]; ok {
-			calls = append(calls, tc)
-			if args, err := ws.resolveArgs(tc.ArgsJSON); err == nil {
-				leaders[toolCacheKey(tc.Name, args)] = tc.ID
-			}
-		}
-	}
-	if len(calls) == 0 {
+	if len(st.answers) == 0 {
 		return nil, nil
 	}
+	leaders := make(map[string]string, len(st.answers))
 	for _, tc := range wave {
-		if _, ok := st.answers[tc.approvalKey()]; ok {
-			continue
+		_, answered := st.answers[tc.approvalKey()]
+		if answered {
+			calls = append(calls, tc)
 		}
 		args, err := ws.resolveArgs(tc.ArgsJSON)
 		if err != nil {
-			continue
+			continue // refers to a call still without a result
 		}
-		if id, ok := leaders[toolCacheKey(tc.Name, args)]; ok {
+		key := toolCacheKey(tc.Name, args)
+		if answered {
+			leaders[key] = tc.ID
+		} else if id, ok := leaders[key]; ok {
 			dups = append(dups, gatedDuplicate{call: tc, leaderID: id})
 		}
 	}
