@@ -629,19 +629,20 @@ async function send() {
     currentES.onmessage = e => {
         try {
             const ev = JSON.parse(e.data);
+            const p = ev.payload || {};
 
             if (ev.type === 'thought') {
                 block.thoughts.classList.add('active');
                 const line = document.createElement('div');
                 line.className = 't-line';
-                line.innerHTML = `<span class="spinner"></span><span>${esc(ev.content)}</span>`;
+                line.innerHTML = `<span class="spinner"></span><span>${esc(p.message)}</span>`;
                 block.thoughts.appendChild(line);
             }
             else if (ev.type === 'tool_call') {
                 block.thoughts.classList.add('active');
                 const line = document.createElement('div');
                 line.className = 't-line';
-                line.innerHTML = `<span class="tool-tag">TOOL</span><span>${esc(ev.content)}</span>`;
+                line.innerHTML = `<span class="tool-tag">TOOL</span><span>${esc(p.name)}</span>`;
                 block.thoughts.appendChild(line);
                 // Reset the progress-line pointer so the next tool_progress
                 // creates a fresh row under this tool_call.
@@ -656,11 +657,11 @@ async function send() {
                     block.thoughts.appendChild(line);
                     block.progressLine = line.querySelector('.progress-text');
                 }
-                block.progressLine.textContent = ev.content;
+                block.progressLine.textContent = p.message || '';
             }
             else if (ev.type === 'content') {
                 block.thoughts.querySelectorAll('.spinner').forEach(s => s.remove());
-                block.raw += ev.content;
+                block.raw += p.text || '';
                 block.bubble.innerHTML = `${renderMd(block.raw)}<span class="cursor"></span>`;
                 harvestMedia(block.bubble);
             }
@@ -668,7 +669,7 @@ async function send() {
                 currentES.close();
                 sendBtn.disabled = false;
                 cursor.remove();
-                if (ev.type === 'error') block.raw += `\n\n❌ ${ev.content}`;
+                if (ev.type === 'error') block.raw += `\n\n❌ ${p.message || 'error'}`;
                 block.bubble.innerHTML = renderMd(block.raw);
                 harvestMedia(block.bubble);
             }

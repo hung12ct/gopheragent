@@ -26,6 +26,7 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"github.com/hung12ct/gopheragent/examples/internal/localserver"
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/llm/anthropic"
@@ -37,7 +38,7 @@ import (
 // ── Constants ──────────────────────────────────────────────────────────────
 
 const (
-	listenAddr    = ":8889"
+	listenPort    = "8889"
 	maxUploadSize = 20 << 20 // 20 MB
 )
 
@@ -270,7 +271,6 @@ func initAgent() {
 // alternation that Anthropic requires). Video and text uploads register
 // with describe_file as before.
 func UploadHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
@@ -387,7 +387,6 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -471,6 +470,6 @@ func main() {
 	http.HandleFunc("/api/upload", UploadHandler)
 	http.HandleFunc("/api/chat", ChatHandler)
 
-	fmt.Printf("Media Chat started at http://localhost%s\n", listenAddr)
-	log.Fatal(http.ListenAndServe(listenAddr, nil))
+	fmt.Printf("Media Chat started at http://localhost:%s\n", listenPort)
+	log.Fatal(localserver.ListenAndServe(listenPort, http.DefaultServeMux))
 }
