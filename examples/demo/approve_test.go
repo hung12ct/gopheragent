@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/hung12ct/gopheragent/pkg/agent"
 )
 
 func postApproval(body string) int {
@@ -50,5 +52,19 @@ func TestApproval_BadRequests(t *testing.T) {
 		if code := postApproval(body); code != want {
 			t.Fatalf("body %q: status = %d, want %d", body, code, want)
 		}
+	}
+}
+
+func TestApproval_GoesToTheRunsOwnPage(t *testing.T) {
+	page := make(chan agent.StreamEvent, 1)
+	answer := make(chan bool, 1)
+	go func() { answer <- buildHITL()(withStream(context.Background(), page), "code_interpreter", `{}`) }()
+
+	p, ok := (<-page).Payload.(agent.ActionRequiredEvent)
+	if !ok || p.Tool != "code_interpreter" {
+		t.Fatalf("event = %+v", p)
+	}
+	if code := postApproval(`{"id":"` + p.ID + `","approved":true}`); code != http.StatusOK || !<-answer {
+		t.Fatalf("status = %d, want an approved call", code)
 	}
 }

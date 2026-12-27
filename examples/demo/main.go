@@ -200,7 +200,7 @@ func buildConfirmPlan() agent.ConfirmPlanFunc {
 		sessionKey, _ := agent.SessionKeyFromContext(ctx)
 
 		id, approved := awaitApproval(ctx, func(id string) {
-			sendToStream(ctx, sessionKey, agent.Event(agent.ActionRequiredEvent{ID: id, Tool: agent.ExitPlanModeToolName, Args: plan}))
+			sendToStream(ctx, agent.Event(agent.ActionRequiredEvent{ID: id, Tool: agent.ExitPlanModeToolName, Args: plan}))
 		})
 		log.Printf("[PLAN] approval_id=%s approved=%v", id, approved)
 		if approved {
@@ -298,7 +298,7 @@ func populateTasksFromPlan(ctx context.Context, sessionKey, plan string) {
 			Notes:  t.Notes,
 		})
 	}
-	sendToStream(ctx, sessionKey, agent.Event(agent.TaskListEvent{Tasks: items}))
+	sendToStream(ctx, agent.Event(agent.TaskListEvent{Tasks: items}))
 }
 
 // buildHITL returns a ConfirmFunc that emits an action_required event over
@@ -306,43 +306,28 @@ func populateTasksFromPlan(ctx context.Context, sessionKey, plan string) {
 // denies via POST /api/approve.
 func buildHITL() agent.ConfirmFunc {
 	return func(ctx context.Context, toolName, argsJSON string) bool {
-		// Extract session key injected by AgentLoop so we can route to the
-		// right SSE connection.
-		sessionKey, _ := agent.SessionKeyFromContext(ctx)
-
 		id, approved := awaitApproval(ctx, func(id string) {
-			sendToStream(ctx, sessionKey, agent.Event(agent.ActionRequiredEvent{ID: id, Tool: toolName, Args: argsJSON}))
+			sendToStream(ctx, agent.Event(agent.ActionRequiredEvent{ID: id, Tool: toolName, Args: argsJSON}))
 		})
 		log.Printf("[HITL] tool=%s approval_id=%s approved=%v", toolName, id, approved)
 		return approved
 	}
 }
 
-// activeStreams maps sessionKey → the current SSE write channel (or nil).
-var (
-	streamsMu     sync.RWMutex
-	activeStreams = make(map[string]chan<- agent.StreamEvent)
-)
+type streamContextKey struct{}
 
-func registerStream(sessionKey string, ch chan<- agent.StreamEvent) {
-	streamsMu.Lock()
-	activeStreams[sessionKey] = ch
-	streamsMu.Unlock()
+// withStream ties a run to the page that started it. It travels in the ctx
+// rather than in a map by session, so two chats on one session (two tabs)
+// each get their own run's approvals.
+func withStream(ctx context.Context, ch chan<- agent.StreamEvent) context.Context {
+	return context.WithValue(ctx, streamContextKey{}, ch)
 }
 
-func unregisterStream(sessionKey string) {
-	streamsMu.Lock()
-	delete(activeStreams, sessionKey)
-	streamsMu.Unlock()
-}
-
-// sendToStream passes ev to the session's open page, if any. It gives up when
+// sendToStream passes ev to the page that started the run. It gives up when
 // ctx ends: by then the page may be gone and nobody reads the channel.
-func sendToStream(ctx context.Context, sessionKey string, ev agent.StreamEvent) {
-	streamsMu.RLock()
-	ch := activeStreams[sessionKey]
-	streamsMu.RUnlock()
-	if ch == nil {
+func sendToStream(ctx context.Context, ev agent.StreamEvent) {
+	ch, ok := ctx.Value(streamContextKey{}).(chan<- agent.StreamEvent)
+	if !ok {
 		return
 	}
 	select {
@@ -511,17 +496,15 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	myAgentApp.SetPlanMode(sessionKey, planModeDefault || r.URL.Query().Get("plan_mode") == "true")
 	streamChan := make(chan agent.StreamEvent, 32)
-	registerStream(sessionKey, streamChan)
-	defer unregisterStream(sessionKey)
 
 	// Bridge the iter-based Run API to streamChan so the HITL gate
-	// (registered via registerStream above) can multiplex its
+	// (which finds it in the ctx) can multiplex its
 	// action_required events onto the same channel the handler reads from.
 	// streamChan itself is never closed: a callback may still be sending.
 	runDone := make(chan struct{})
 	go func() {
 		defer close(runDone)
-		for ev := range myAgentApp.RunText(r.Context(), sessionKey, userInput) {
+		for ev := range myAgentApp.RunText(withStream(r.Context(), streamChan), sessionKey, userInput) {
 			select {
 			case streamChan <- ev:
 			case <-r.Context().Done():

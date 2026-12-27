@@ -51,7 +51,7 @@ The agent resumes and streams the rest of the response.
 
 1. Generates a random ID and stores a `pendingApproval` (with a buffered
    decision channel) keyed by that ID.
-2. Sends an `action_required` event on that session's SSE stream, so the client learns the ID.
+2. Sends an `action_required` event on that chat's SSE stream, so the client learns the ID.
 3. Blocks on the decision channel until `/approve` arrives (or the request
    context is cancelled, in which case the call is auto-denied).
 

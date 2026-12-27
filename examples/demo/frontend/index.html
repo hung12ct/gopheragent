@@ -1777,7 +1777,7 @@ function renderActionBox(block, p) {
         </div>`;
     box.querySelector('.btn-approve').addEventListener('click', () => handleApprove(approvalId, true, box));
     box.querySelector('.btn-reject').addEventListener('click', () => handleApprove(approvalId, false, box));
-    block.content.append(box); // streamed text replaces the cursor, so do not anchor to it
+    block.wrapper.append(box); // not in block.content: streamed text re-renders that
 }
 
 function renderPlanCard(block, approvalId, planText) {
@@ -1808,7 +1808,7 @@ function renderPlanCard(block, approvalId, planText) {
     buttons.append(approveBtn, rejectBtn);
 
     card.append(header, body, buttons);
-    block.content.append(card);
+    block.wrapper.append(card);
 }
 
 async function handleApprove(approvalId, approved, box) {

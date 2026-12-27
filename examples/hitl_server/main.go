@@ -184,10 +184,9 @@ func main() {
 	loop := agent.NewAgentLoop(sessions, registry, provider)
 	loop.EmitThoughts = true
 
-	streams := &sessionStreams{open: make(map[string]chan<- agent.StreamEvent)}
-	loop.ConfirmHITL = confirmOver(broker, streams)
+	loop.ConfirmHITL = confirmOver(broker)
 
-	http.HandleFunc("/chat", chatHandler(loop, streams))
+	http.HandleFunc("/chat", chatHandler(loop))
 	http.HandleFunc("/approve", approveHandler(broker))
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -198,48 +197,33 @@ func main() {
 	log.Fatal(localserver.ListenAndServe("8080", http.DefaultServeMux))
 }
 
-// sessionStreams holds the open SSE stream of each session, so ConfirmHITL can
-// reach the client that started the chat.
-type sessionStreams struct {
-	mu   sync.Mutex
-	open map[string]chan<- agent.StreamEvent
+type streamContextKey struct{}
+
+// withStream ties a run to the client that started it. It travels in the ctx
+// rather than in a map by session, so two chats on one session each get their
+// own run's approvals.
+func withStream(ctx context.Context, ch chan<- agent.StreamEvent) context.Context {
+	return context.WithValue(ctx, streamContextKey{}, ch)
 }
 
-func (s *sessionStreams) set(sessionID string, ch chan<- agent.StreamEvent) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ch == nil {
-		delete(s.open, sessionID)
-		return
-	}
-	s.open[sessionID] = ch
-}
-
-func (s *sessionStreams) send(ctx context.Context, sessionID string, ev agent.StreamEvent) {
-	s.mu.Lock()
-	ch := s.open[sessionID]
-	s.mu.Unlock()
-	if ch == nil {
-		return
-	}
-	select {
-	case ch <- ev:
-	case <-ctx.Done():
-	}
-}
-
-// confirmOver asks for approval on the stream of the session that made the
-// call, and waits for the answer from /approve.
-func confirmOver(broker *approvalBroker, streams *sessionStreams) agent.ConfirmFunc {
+// confirmOver asks for approval on the stream of the chat that made the call,
+// and waits for the answer from /approve.
+func confirmOver(broker *approvalBroker) agent.ConfirmFunc {
 	return func(ctx context.Context, toolName, argsJSON string) bool {
-		sessionID, _ := agent.SessionKeyFromContext(ctx)
+		ch, ok := ctx.Value(streamContextKey{}).(chan<- agent.StreamEvent)
+		if !ok {
+			return false // nobody to ask
+		}
 		return broker.Await(ctx, toolName, argsJSON, func(id string) {
-			streams.send(ctx, sessionID, agent.Event(agent.ActionRequiredEvent{ID: id, Tool: toolName, Args: argsJSON}))
+			select {
+			case ch <- agent.Event(agent.ActionRequiredEvent{ID: id, Tool: toolName, Args: argsJSON}):
+			case <-ctx.Done():
+			}
 		})
 	}
 }
 
-func chatHandler(loop *agent.AgentLoop, streams *sessionStreams) http.HandlerFunc {
+func chatHandler(loop *agent.AgentLoop) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -271,14 +255,12 @@ func chatHandler(loop *agent.AgentLoop, streams *sessionStreams) http.HandlerFun
 		// The run and ConfirmHITL both feed events; only this handler writes
 		// the response. events is never closed: a callback may still send.
 		events := make(chan agent.StreamEvent, 64)
-		streams.set(req.SessionID, events)
-		defer streams.set(req.SessionID, nil)
 
 		ctx := r.Context()
 		runDone := make(chan struct{})
 		go func() {
 			defer close(runDone)
-			for ev := range loop.RunText(ctx, req.SessionID, req.Message) {
+			for ev := range loop.RunText(withStream(ctx, events), req.SessionID, req.Message) {
 				select {
 				case events <- ev:
 				case <-ctx.Done():
