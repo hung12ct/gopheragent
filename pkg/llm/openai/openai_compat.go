@@ -17,6 +17,10 @@ import (
 // point NewEmbedder, NewVisionAnalyzer, and NewSummaryProvider at the same
 // endpoint with WithBaseURL, or they will call api.openai.com.
 //
+// apiKey is sent as given: OPENAI_API_KEY is not read for an endpoint that is
+// not OpenAI's. Pass "" for a server that needs no key (Ollama, vLLM); no
+// Authorization header is sent then.
+//
 // Two features default off here for the same reason the model is required:
 // a compatible endpoint implements an unknown subset of the API, so the
 // adapter declares nothing it cannot know.
@@ -39,12 +43,9 @@ import (
 //	             WithJSONMode(JSONModeSchema), WithImageInput(true))
 //	DeepSeek: NewCompat("DEEPSEEK_API_KEY", "deepseek-v4-flash", "https://api.deepseek.com/v1",
 //	             WithJSONMode(JSONModeObject))
-//	Ollama:  NewCompat("ollama", "llama3", "http://localhost:11434/v1", WithJSONMode(JSONModeObject))
+//	Ollama:  NewCompat("", "llama3", "http://localhost:11434/v1", WithJSONMode(JSONModeObject))
 //	Groq:    NewCompat("GROQ_KEY", "llama-3.3-70b-versatile", "https://api.groq.com/openai/v1", WithJSONMode(JSONModeObject))
 func NewCompat(apiKey string, model string, baseURL string, opts ...Option) (*Provider, error) {
-	if resolveAPIKey(apiKey) == "" {
-		return nil, errors.New("openai: NewCompat: API key is not set")
-	}
 	if model == "" {
 		return nil, errors.New("openai: NewCompat: model is required")
 	}

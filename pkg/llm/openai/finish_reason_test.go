@@ -172,3 +172,26 @@ func TestFinishReasonErr_Classification(t *testing.T) {
 		})
 	}
 }
+
+// A refusal arrives in its own field and ends with "stop", so unread it looks
+// like an empty success.
+func TestGenerateStream_RefusalIsBlocked(t *testing.T) {
+	p := streamProvider(t,
+		`{"id":"1","choices":[{"index":0,"delta":{"refusal":"I can't "}}]}`,
+		`{"id":"1","choices":[{"index":0,"delta":{"refusal":"help."}}]}`,
+		`{"id":"1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+	)
+	res, events, err := runStream(t, p)
+	if !errors.Is(err, agent.ErrLLMContentBlocked) {
+		t.Fatalf("err = %v, want ErrLLMContentBlocked", err)
+	}
+	var streamed string
+	for _, ev := range events {
+		if c, ok := ev.Payload.(agent.ContentEvent); ok {
+			streamed += c.Text
+		}
+	}
+	if res.Content != "I can't help." || streamed != res.Content {
+		t.Fatalf("content %q, streamed %q; want the refusal text", res.Content, streamed)
+	}
+}

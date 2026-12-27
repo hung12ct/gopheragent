@@ -23,8 +23,9 @@ type VisionAnalyzer struct {
 }
 
 // NewVisionAnalyzer builds an analyzer. apiKey defaults to
-// OPENAI_API_KEY; model defaults to "gpt-4o" (smallest model with
-// reliable vision support across all image tasks).
+// OPENAI_API_KEY, unless WithBaseURL names another endpoint; model defaults
+// to "gpt-4o" (smallest model with reliable vision support across all image
+// tasks).
 // Pass WithBaseURL to analyze against an OpenAI-compatible endpoint
 // instead of api.openai.com.
 func NewVisionAnalyzer(apiKey, model string, opts ...ClientOption) (*VisionAnalyzer, error) {

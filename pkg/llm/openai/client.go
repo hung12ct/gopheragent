@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/llm/internal/retryafter"
@@ -16,6 +17,9 @@ import (
 type clientConfig struct {
 	baseURL string
 	headers map[string]string
+	// detectCut makes a stream without its terminator fail (see streamDoer).
+	// Only Provider sets it: its reader accepts a finish reason instead.
+	detectCut bool
 }
 
 // Option configures a chat Provider. Both the sampling options
@@ -57,6 +61,9 @@ func (f clientOptionFunc) applyProvider(p *Provider)   { f(&p.cfg) }
 // SummaryProvider off api.openai.com. Without it they call OpenAI
 // directly, which on a deliberately local or gateway-only deployment
 // means an unexpected egress and a key the operator may not hold.
+//
+// OPENAI_API_KEY is read only for OpenAI's own API. For any other endpoint
+// pass its key explicitly, or "" when it needs none.
 //
 // url must be absolute, HTTP(S), and free of embedded credentials, a
 // query, or a fragment; it is validated at construction. Prefer HTTPS
@@ -105,20 +112,60 @@ func validateBaseURL(raw string) (string, error) {
 	return trimmed, nil
 }
 
-// newClient builds a go-openai client for apiKey under these transport
-// settings. Every constructor in the package routes through here so that
-// baseURL validation and header injection cannot drift between them.
+// resolveAPIKey returns the key to send to baseURL ("" is OpenAI's default).
+// An empty apiKey falls back to OPENAI_API_KEY only for OpenAI's own API:
+// sending that key to any other endpoint would leak it to a third party. A
+// compatible endpoint may have no key at all, as local servers need none;
+// OpenAI always needs one.
+func resolveAPIKey(apiKey, baseURL string) (string, error) {
+	if apiKey != "" || !isOpenAIEndpoint(baseURL) {
+		return apiKey, nil
+	}
+	if apiKey = os.Getenv("OPENAI_API_KEY"); apiKey == "" {
+		return "", errors.New("OPENAI_API_KEY is not set in environment")
+	}
+	return apiKey, nil
+}
+
+// isOpenAIEndpoint reports whether baseURL is OpenAI's own API, regional
+// hosts (eu.api.openai.com) included. Cleartext HTTP does not qualify.
+func isOpenAIEndpoint(baseURL string) bool {
+	if baseURL == "" {
+		return true
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "api.openai.com" || strings.HasSuffix(host, ".api.openai.com")
+}
+
+// newClient builds a go-openai client for apiKey (see resolveAPIKey) under
+// these transport settings. Every constructor in the package routes through
+// here so that baseURL validation and header injection cannot drift between
+// them.
 func (c clientConfig) newClient(apiKey string) (*openai.Client, error) {
-	config := openai.DefaultConfig(apiKey)
-	if c.baseURL != "" {
-		validated, err := validateBaseURL(c.baseURL)
-		if err != nil {
+	baseURL := c.baseURL
+	if baseURL != "" {
+		var err error
+		if baseURL, err = validateBaseURL(baseURL); err != nil {
 			return nil, err
 		}
-		config.BaseURL = validated
+	}
+	apiKey, err := resolveAPIKey(apiKey, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	config := openai.DefaultConfig(apiKey)
+	if baseURL != "" {
+		config.BaseURL = baseURL
 	}
 	if len(c.headers) > 0 {
 		config.HTTPClient = headerDoer{base: config.HTTPClient, headers: c.headers}
+	}
+	if c.detectCut {
+		config.HTTPClient = streamDoer{base: config.HTTPClient}
 	}
 	// go-openai drops response headers from its errors; the doer records
 	// Retry-After for calls that ask for it (see retryafter.WithSlot).
@@ -126,13 +173,9 @@ func (c clientConfig) newClient(apiKey string) (*openai.Client, error) {
 	return openai.NewClientWithConfig(config), nil
 }
 
-// newClientFor resolves apiKey (falling back to OPENAI_API_KEY), applies
-// opts, and builds the client. Shared by the non-chat constructors.
+// newClientFor applies opts and builds the client. Shared by the non-chat
+// constructors.
 func newClientFor(apiKey, ctor string, opts []ClientOption) (*openai.Client, error) {
-	apiKey = resolveAPIKey(apiKey)
-	if apiKey == "" {
-		return nil, fmt.Errorf("openai: %s: API key is not set", ctor)
-	}
 	var cfg clientConfig
 	for _, opt := range opts {
 		opt.applyClient(&cfg)

@@ -21,9 +21,9 @@ const defaultReflectPrompt = "Review your previous answer against the user's ori
 
 // runReflectRounds drives the configured self-critique passes and returns
 // the answer to keep. msgs must already end with the assistant's current
-// answer; the last message's Content is rewritten in place for each round
-// so the next critique sees the answer it is reviewing, and restored when
-// a round is rejected.
+// answer; the last message's Content and ProviderMeta are rewritten in
+// place for each round so the next critique sees the answer it is
+// reviewing, and restored when a round is rejected.
 //
 // Without a Scorer this is last-wins: any non-empty, textually different
 // revision is adopted, which is what the loop has always done. With a
@@ -33,13 +33,14 @@ const defaultReflectPrompt = "Review your previous answer against the user's ori
 func (al *AgentLoop) runReflectRounds(ctx context.Context, st *iterationState, msgs []history.Message, finalContent string) string {
 	best := finalContent
 	last := len(msgs) - 1
+	bestMeta := msgs[last].ProviderMeta
 	bestScore, haveBest := al.scoreCandidate(ctx, st, msgs, best, 0)
 
 	for r := 1; r <= al.Reflect; r++ {
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 			Message: fmt.Sprintf("Self-critique pass %d/%d...", r, al.Reflect),
 		}))
-		revised, rerr := al.reflectOnce(ctx, st, msgs, r)
+		revised, meta, rerr := al.reflectOnce(ctx, st, msgs, r)
 		if rerr != nil {
 			al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 				Message: fmt.Sprintf("Self-critique aborted: %v", rerr),
@@ -50,7 +51,7 @@ func (al *AgentLoop) runReflectRounds(ctx context.Context, st *iterationState, m
 			continue
 		}
 
-		msgs[last].Content = revised
+		msgs[last].Content, msgs[last].ProviderMeta = revised, meta
 		var adopted *float64
 		if al.Scorer != nil {
 			score, ok := al.scoreCandidate(ctx, st, msgs, revised, r)
@@ -58,7 +59,7 @@ func (al *AgentLoop) runReflectRounds(ctx context.Context, st *iterationState, m
 			// so it loses to the incumbent the same way a lower-scoring
 			// one does.
 			if !ok || (haveBest && score <= bestScore) {
-				msgs[last].Content = best
+				msgs[last].Content, msgs[last].ProviderMeta = best, bestMeta
 				al.emit(ctx, st.sessionKey, st.streamChan, Event(ThoughtEvent{
 					Message: fmt.Sprintf("Self-critique pass %d discarded: %s.", r, rejectionDetail(score, ok, bestScore)),
 				}))
@@ -67,7 +68,7 @@ func (al *AgentLoop) runReflectRounds(ctx context.Context, st *iterationState, m
 			bestScore, haveBest, adopted = score, true, &score
 		}
 
-		best = revised
+		best, bestMeta = revised, meta
 		al.emit(ctx, st.sessionKey, st.streamChan, Event(ReflectedEvent{
 			Text:  best,
 			Round: r,
@@ -126,10 +127,10 @@ func rejectionDetail(score float64, scored bool, best float64) string {
 // content. Content events emitted by the provider are forwarded to
 // streamChan tagged with Source="reflect:<round>" so streaming UIs can
 // render / filter critique passes distinctly from the canonical answer. The
-// final accumulated text is returned to the caller, which is responsible for
-// emitting the canonical ReflectedEvent and deciding whether to update
-// history.
-func (al *AgentLoop) reflectOnce(ctx context.Context, st *iterationState, baseMsgs []history.Message, round int) (string, error) {
+// final accumulated text is returned to the caller with the provider's meta
+// for it; the caller emits the canonical ReflectedEvent and decides whether
+// to update history.
+func (al *AgentLoop) reflectOnce(ctx context.Context, st *iterationState, baseMsgs []history.Message, round int) (string, []byte, error) {
 	prompt := al.ReflectPrompt
 	if prompt == "" {
 		prompt = defaultReflectPrompt
@@ -141,12 +142,12 @@ func (al *AgentLoop) reflectOnce(ctx context.Context, st *iterationState, baseMs
 		source: fmt.Sprintf("reflect:%d", round),
 	}
 	if err := al.retryLoop(ctx, st, a.source, a.call); err != nil {
-		return "", fmt.Errorf("agent: reflect round %d: %w", round, err)
+		return "", nil, fmt.Errorf("agent: reflect round %d: %w", round, err)
 	}
 	if len(a.res.ToolCalls) > 0 {
-		return "", nil
+		return "", nil, nil
 	}
-	return strings.TrimSpace(a.buf.String()), nil
+	return strings.TrimSpace(a.buf.String()), a.res.ProviderMeta, nil
 }
 
 // reflectAttempt carries one critique round across retry attempts. buf

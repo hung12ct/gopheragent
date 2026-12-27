@@ -12,6 +12,9 @@ not statically link the other vendors' SDKs:
 | OpenAI-compatible | `pkg/llm/openai` | `openai.NewCompat(key, model, baseURL)` | OpenRouter, Ollama, Groq, vLLM, Together, ... |
 
 All providers auto-discover API keys from environment variables when key is `""`.
+The exception is a compatible endpoint: `OPENAI_API_KEY` is read only for
+OpenAI's own API, so it never reaches another vendor. Pass that endpoint's key
+explicitly, or `""` for a local server that needs none.
 
 OpenRouter uses the existing OpenAI-compatible provider; it does not need a
 separate adapter:
@@ -133,6 +136,12 @@ The OpenAI provider also takes `WithReasoningEffort(effort)`, sent verbatim as
 `reasoning_effort`. Models that reason by default reject function tools on Chat
 Completions; `WithReasoningEffort("none")` switches reasoning off so tools work.
 Models that also reject `"none"` cannot use tools through this provider.
+
+Reasoning that a compatible endpoint streams (`reasoning_content` or
+`reasoning`) arrives as `ThoughtEvent`, apart from the answer.
+`reasoning_content` is also kept in the message's `ProviderMeta` and sent back
+to the endpoint it came from, as DeepSeek's thinking models require when a
+request carries tools.
 
 The Anthropic provider takes `WithEffort(effort)`, sent verbatim as
 `output_config.effort`. A `ThinkingBudget` turns adaptive thinking on and picks

@@ -5,16 +5,13 @@
 package openai
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"maps"
 	"math"
 	"math/rand/v2"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -98,24 +95,14 @@ func (p *Provider) Capabilities() agent.LLMCapabilities {
 	}
 }
 
-// resolveAPIKey falls back to OPENAI_API_KEY when apiKey is empty.
-func resolveAPIKey(apiKey string) string {
-	if apiKey == "" {
-		return os.Getenv("OPENAI_API_KEY")
-	}
-	return apiKey
-}
-
 // New creates a wrapper over OpenAI's API.
 // Auto-discovers OPENAI_API_KEY from environment if apiKey is empty.
 //
 // Pass WithBaseURL to target an OpenAI-compatible endpoint instead;
 // NewCompat is the same thing with baseURL required rather than optional.
+// The environment variable is not read for such an endpoint: the key is
+// OpenAI's, and an empty apiKey sends no Authorization header.
 func New(apiKey string, model string, opts ...Option) (*Provider, error) {
-	apiKey = resolveAPIKey(apiKey)
-	if apiKey == "" {
-		return nil, errors.New("openai: New: OPENAI_API_KEY is not set in environment")
-	}
 	if model == "" {
 		model = openai.GPT4o
 	}
@@ -125,6 +112,7 @@ func New(apiKey string, model string, opts ...Option) (*Provider, error) {
 	for _, opt := range opts {
 		opt.applyProvider(p)
 	}
+	p.cfg.detectCut = true
 	client, err := p.cfg.newClient(apiKey)
 	if err != nil {
 		return nil, fmt.Errorf("openai: New: %w", err)
@@ -165,6 +153,9 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 		// tool result: needs ToolCallID
 		if m.Role == "tool" && m.ToolCallID != "" {
 			msg.ToolCallID = m.ToolCallID
+		}
+		if m.Role == "assistant" {
+			msg.ReasoningContent = p.reasoningFor(m.ProviderMeta)
 		}
 		// assistant message that invoked tools: needs ToolCalls array
 		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
@@ -237,83 +228,32 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 	}
 	defer stream.Close()
 
-	var finalContent string
-	var usage agent.TokenUsage
-	var finishReason openai.FinishReason
-
-	// Accumulate parallel tool calls by index (OpenAI streams them split across chunks)
-	toolCallMap := map[int]*toolCallAccum{}
-
 	streamChan <- agent.Event(agent.ThoughtEvent{Message: "Analyzing with OpenAI..."})
 
-	for {
-		response, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return agent.LLMResult{}, fmt.Errorf("openai chunk read error: %w", classifyErr(err))
-		}
-
-		// The final chunk carries Usage when StreamOptions.IncludeUsage is set.
-		if response.Usage != nil {
-			usage = agent.TokenUsage{
-				PromptTokens:     response.Usage.PromptTokens,
-				CompletionTokens: response.Usage.CompletionTokens,
-				TotalTokens:      response.Usage.TotalTokens,
-			}
-			// prompt_tokens already includes the cached part.
-			if d := response.Usage.PromptTokensDetails; d != nil {
-				usage.CacheReadTokens = d.CachedTokens
-			}
-		}
-
-		if len(response.Choices) == 0 {
-			continue
-		}
-		// The stop reason lands on the final chunk, whose delta is empty —
-		// read it before anything below can skip the chunk.
-		if r := response.Choices[0].FinishReason; r != "" && r != openai.FinishReasonNull {
-			finishReason = r
-		}
-		delta := response.Choices[0].Delta
-
-		if delta.Content != "" {
-			finalContent += delta.Content
-			streamChan <- agent.Event(agent.ContentEvent{Text: delta.Content})
-		}
-
-		for _, tc := range delta.ToolCalls {
-			idx := 0
-			if tc.Index != nil {
-				idx = *tc.Index
-			}
-			if toolCallMap[idx] == nil {
-				toolCallMap[idx] = &toolCallAccum{}
-			}
-			if tc.ID != "" {
-				toolCallMap[idx].id = tc.ID
-			}
-			if tc.Function.Name != "" {
-				toolCallMap[idx].name = tc.Function.Name
-			}
-			toolCallMap[idx].args += tc.Function.Arguments
-		}
+	acc := streamAcc{out: streamChan}
+	if err := acc.read(stream); err != nil {
+		// What arrived was streamed and billed. Its tool calls are left out:
+		// the last one may lack half its arguments.
+		return agent.LLMResult{Content: acc.content.String(), Usage: acc.usage}, err
 	}
-
 	result := agent.LLMResult{
-		Content:   finalContent,
-		ToolCalls: pendingToolCalls(toolCallMap),
-		Usage:     usage,
+		Content:      acc.content.String(),
+		ToolCalls:    pendingToolCalls(acc.calls),
+		Usage:        acc.usage,
+		ProviderMeta: p.encodeReasoning(acc.reasoning.String()),
+	}
+	if acc.refused {
+		// The API ends a refusal with a plain "stop".
+		return result, &agent.IncompleteResponseError{Provider: "openai", Reason: "refusal", Kind: agent.IncompleteBlocked}
 	}
 	// A response cut by the token cap or stopped by a content filter is a
 	// prefix, not an answer. Returning it as a success is what turns a
 	// truncation into a decode error several layers up, naming the
 	// caller's schema instead of the real cause. The partial rides on the
 	// result so a host can still show what arrived.
-	if err := finishReasonErr(finishReason); err != nil {
-		if finishReason == openai.FinishReasonLength {
-			streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, req.MaxTokens, usage.CompletionTokens)
+	if err := finishReasonErr(acc.finish); err != nil {
+		if acc.finish == openai.FinishReasonLength {
+			streamChan <- agent.LimitExhaustedStreamEvent(agent.LimitKindProviderMaxTokens, req.MaxTokens, acc.usage.CompletionTokens)
 		}
 		return result, err
 	}
@@ -321,14 +261,16 @@ func (p *Provider) GenerateStream(ctx context.Context, memory []history.Message,
 }
 
 // toolCallAccum gathers one streamed tool call; OpenAI splits a call's
-// fields across chunks keyed by index.
+// fields across chunks.
 type toolCallAccum struct {
-	id   string
-	name string
-	args string
+	index int
+	id    string
+	name  string
+	args  strings.Builder
 }
 
-// pendingToolCalls returns the accumulated calls in stream index order.
+// pendingToolCalls returns the accumulated calls in stream index order, calls
+// sharing an index in order of arrival.
 // Arguments that are empty or whitespace-only (some compatible servers send
 // "" for a call without parameters) become "{}", so history stores a value
 // every provider can decode.
@@ -337,15 +279,14 @@ type toolCallAccum struct {
 // empty or repeated id within one turn. Results are paired with calls by id,
 // so such a call gets a fresh one here; otherwise two calls would share one
 // result and the unanswered twin would fail the next request.
-func pendingToolCalls(acc map[int]*toolCallAccum) []agent.PendingToolCall {
+func pendingToolCalls(acc []*toolCallAccum) []agent.PendingToolCall {
 	if len(acc) == 0 {
 		return nil
 	}
-	indices := slices.Sorted(maps.Keys(acc))
-	calls := make([]agent.PendingToolCall, 0, len(indices))
-	for _, idx := range indices {
-		tc := acc[idx]
-		args := tc.args
+	slices.SortStableFunc(acc, func(a, b *toolCallAccum) int { return cmp.Compare(a.index, b.index) })
+	calls := make([]agent.PendingToolCall, 0, len(acc))
+	for _, tc := range acc {
+		args := tc.args.String()
 		if strings.TrimSpace(args) == "" {
 			args = "{}"
 		}

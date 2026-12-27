@@ -19,6 +19,18 @@ func TestEstimateTokens_CountsParts(t *testing.T) {
 	}
 }
 
+// Reasoning replayed with a turn is part of the request, so it must be able to
+// trip the budget.
+func TestEstimateTokens_CountsProviderMeta(t *testing.T) {
+	msgs := []history.Message{{Role: "assistant", Content: "done", ProviderMeta: make([]byte, 4000)}}
+	if got, want := estimateTokens(msgs), 1+1000; got != want {
+		t.Fatalf("estimate = %d, want %d", got, want)
+	}
+	if d := applyTokenBudget(msgs, 500); d.policy != ContextPolicyBudgetEmergency {
+		t.Fatalf("policy = %v, want the emergency prune", d.policy)
+	}
+}
+
 // Tool definitions ride on every request, so the budget left for messages
 // is MaxTokenBudget minus their size; the size is cached per registry and
 // recomputed when a tool is registered.

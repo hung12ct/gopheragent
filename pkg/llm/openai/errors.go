@@ -29,6 +29,11 @@ func classifyErr(err error) error {
 	}
 	var apiErr *openai.APIError
 	if errors.As(err, &apiErr) {
+		if apiErr == nil {
+			// The SDK wraps a nil *APIError when a streaming request is
+			// answered with a JSON object that has no "error" field.
+			return errors.New("openai: the response is not a completion stream")
+		}
 		// Compat endpoints (Ollama, Groq, vLLM) frequently return the code
 		// without a usable HTTP status, so check it first rather than
 		// misclassifying a genuine auth failure as transient.
@@ -38,7 +43,12 @@ func classifyErr(err error) error {
 				return fmt.Errorf("openai: %w: %w", agent.ErrLLMAuth, err)
 			}
 		}
-		return classifyStatus(apiErr.HTTPStatusCode, err)
+		status := apiErr.HTTPStatusCode
+		if code, ok := apiErr.Code.(int); ok && status == 0 {
+			// An error sent mid-stream, after the 200, has its status here.
+			status = code
+		}
+		return classifyStatus(status, err)
 	}
 	var reqErr *openai.RequestError
 	if errors.As(err, &reqErr) {
@@ -67,8 +77,8 @@ func classifyStatus(status int, err error) error {
 // provider-neutral classification consumers route on.
 //
 // "stop", "tool_calls", and "function_call" are complete responses; an
-// empty or "null" reason means the API never reported one, which is
-// treated as a clean stop so the default path is unchanged.
+// empty or "null" reason means the server ended the stream with [DONE] but
+// reported none, as some compatible ones do, which is a clean stop.
 func finishReasonErr(r openai.FinishReason) error {
 	var kind agent.IncompleteKind
 	switch r {

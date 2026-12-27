@@ -43,8 +43,8 @@ func (a *llmAttempt) call(ctx context.Context) (bool, error) {
 // rather than racing the persistence write. Returns the save error it
 // ended the run with, nil on Done. Caller must return immediately after
 // this.
-func (al *AgentLoop) handleFinalAnswer(ctx context.Context, st *iterationState, msgs []history.Message, finalContent string) error {
-	msgs = append(msgs, history.Message{Role: "assistant", Content: finalContent})
+func (al *AgentLoop) handleFinalAnswer(ctx context.Context, st *iterationState, msgs []history.Message, finalContent string, meta []byte) error {
+	msgs = append(msgs, history.Message{Role: "assistant", Content: finalContent, ProviderMeta: meta})
 	if al.Reflect > 0 && finalContent != "" {
 		msgs[len(msgs)-1].Content = al.runReflectRounds(ctx, st, msgs, finalContent)
 	}

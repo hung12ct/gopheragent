@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/sashabaranov/go-openai"
 )
 
@@ -91,5 +94,67 @@ func TestGenerateStream_EmptyOrRepeatedToolCallIDsMadeUnique(t *testing.T) {
 	}
 	if res.ToolCalls[1].ID != "dup" {
 		t.Fatalf("the first holder of an id keeps it, got %q", res.ToolCalls[1].ID)
+	}
+}
+
+// Compatible servers number every parallel call 0, or send no index at all.
+func TestGenerateStream_CallsSharingAnIndexStaySeparate(t *testing.T) {
+	noIndex := func(chunk string) string { return strings.ReplaceAll(chunk, `"index":0,"id"`, `"id"`) }
+	for name, form := range map[string]func(string) string{
+		"same index": func(c string) string { return c },
+		"no index":   noIndex,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := streamProvider(t,
+				form(toolCallChunk(0, "a", "f", `{\"x\":`)),
+				form(toolCallChunk(0, "", "", `1}`)),
+				form(toolCallChunk(0, "b", "g", `{\"x\":`)),
+				form(toolCallChunk(0, "", "", `2}`)),
+				toolCallsStop,
+			)
+			res, _, err := runStream(t, p)
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			want := []agent.PendingToolCall{{ID: "a", Name: "f", ArgsJSON: `{"x":1}`}, {ID: "b", Name: "g", ArgsJSON: `{"x":2}`}}
+			if !reflect.DeepEqual(res.ToolCalls, want) {
+				t.Fatalf("calls = %+v, want %+v", res.ToolCalls, want)
+			}
+		})
+	}
+}
+
+// Some servers repeat the ID and name on every fragment, others make up a
+// new ID per fragment; neither starts another call.
+func TestGenerateStream_FragmentsOfOneCallStayMerged(t *testing.T) {
+	for name, second := range map[string]string{
+		"id and name repeated": toolCallChunk(0, "a", "f", `1}`),
+		"new id without name":  toolCallChunk(0, "z", "", `1}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			res, _, err := runStream(t, streamProvider(t, toolCallChunk(0, "a", "f", `{\"x\":`), second, toolCallsStop))
+			if err != nil {
+				t.Fatalf("GenerateStream: %v", err)
+			}
+			if len(res.ToolCalls) != 1 || res.ToolCalls[0].ArgsJSON != `{"x":1}` {
+				t.Fatalf("calls = %+v, want one with {\"x\":1}", res.ToolCalls)
+			}
+		})
+	}
+}
+
+func TestGenerateStream_InterleavedCallsKeepIndexOrder(t *testing.T) {
+	res, _, err := runStream(t, streamProvider(t,
+		toolCallChunk(1, "b", "g", `{\"x\":`),
+		toolCallChunk(0, "a", "f", `{\"x\":`),
+		toolCallChunk(1, "", "", `2}`),
+		toolCallChunk(0, "", "", `1}`),
+		toolCallsStop,
+	))
+	if err != nil {
+		t.Fatalf("GenerateStream: %v", err)
+	}
+	if len(res.ToolCalls) != 2 || res.ToolCalls[0].ArgsJSON != `{"x":1}` || res.ToolCalls[1].ArgsJSON != `{"x":2}` {
+		t.Fatalf("calls = %+v, want a then b", res.ToolCalls)
 	}
 }
