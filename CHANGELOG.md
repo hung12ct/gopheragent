@@ -2,6 +2,25 @@
 
 All notable changes to GopherAgent are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow [Semantic Versioning](https://semver.org/) — pre-1.0, breaking API changes only require a minor bump.
 
+## [v0.53.0] — 2026-12-27
+
+A parked tool call can be answered with text, and an approval that arrives late or twice no longer runs a call nobody approved.
+
+### Added
+
+- **`AgentLoop.ResumeWithResults`** answers a deferred call with text. The tool does not run; the model reads the text as its result. Use it for a question to a person whose answer may take hours. The ruling is `RulingAnswered`, `DecisionAnswered` in the audit log. (`pkg/agent/resume.go`)
+
+### Changed (breaking)
+
+- **Approvals under `DeferApprovals` have their own ID**, stored as `history.ToolCall.ApprovalID`. Take the key for `Resume` from `ActionRequiredEvent.ID` or `PendingApprovals`; the model's tool call ID is refused. Turns saved by an earlier version are still answered by the model's ID.
+
+### Fixed
+
+- **A repeated approval**, such as a webhook retry, could approve the next turn's call when the provider repeats call IDs. It now returns `ErrUnknownApproval` or `ErrNothingToResume`. Of two that arrive together, only the first applies.
+- **Two calls sharing an ID in one response** shared one result, so one could be reported done without running. Each now gets its own ID, and an `<output_of:...>` reference to the shared one is refused.
+- **`Resume` copies the decisions map**, so changing it afterwards has no effect on the run.
+- **Example servers** (`demo`, `media_chat`, `creative_studio`, `hitl_server`): any web page open in the same browser could start runs, and in the demo approve tool calls. They now listen on loopback and refuse requests from other pages. Their web pages show text and approvals again, and each approval goes to the chat that asked.
+
 ## [v0.52.0] — 2026-12-27
 
 OpenAI's newest models work with tools, saved conversations survive a failed read, and the eval harness and audit log no longer pass over what they missed.
@@ -928,6 +947,7 @@ Multi-user, long-running, audit-friendly chat surface — the foundation for sid
 - README section on the permission flow — documents `RequiresConfirmation` × `ConfirmHITL` × `Permissions` interaction.
 - Enum struct tag support in `tools.SchemaFor[T]()` — emit values into JSON-Schema's `enum` array so providers reject invalid values upstream.
 
+[v0.53.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.53.0
 [v0.52.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.52.0
 [v0.51.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.51.0
 [v0.50.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.50.0
