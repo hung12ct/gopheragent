@@ -2,6 +2,54 @@
 
 All notable changes to GopherAgent are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow [Semantic Versioning](https://semver.org/) — pre-1.0, breaking API changes only require a minor bump.
 
+## [v0.52.0] — 2026-12-27
+
+OpenAI's newest models work with tools, saved conversations survive a failed read, and the eval harness and audit log no longer pass over what they missed.
+
+### Added
+
+- **OpenAI Responses API.** `openai.New` uses it for GPT-6 and later and for the `-pro` and `-codex` models, on OpenAI's own endpoint; the larger GPT-6 models accept tools nowhere else. `WithAPI` overrides the choice. Nothing is stored at OpenAI: the reasoning comes back encrypted, is kept in `Message.ProviderMeta` and is sent again with the turn. `WithReasoningSummary` streams a summary of it. (`pkg/llm/openai/responses.go`)
+- **`WithMaxTokens` for OpenAI and Gemini**, as Anthropic already had.
+- **OpenAI-compatible reasoning** streams as `ThoughtEvent`, and `reasoning_content` is sent back to the endpoint it came from, which DeepSeek's thinking models require in a tool loop.
+- **`VerdictHooks`** (`WithVerdictHook`) report each ruling on a tool call once: the policy's, a human's, and those given to `Resume`. (`pkg/agent/verdict.go`)
+- **`agent.ErrorForHTTPStatus`** gives a custom provider the sentinel for a refused request.
+- **`MaxIters`** on `CallSubAgentTool` and `AsyncTaskManager`. The defaults stay 15 and 20.
+- **`Selector.Pin`** pins tools after construction, also while the selector is in use.
+- **`file_read` reads numbered lines** with `start_line` and `end_line`, and says where to go on after a cut (`next_line`, `next_offset`).
+- **`skills.FromDir`** loads skills from a directory and refuses links that lead out of it.
+- **Eval:** `FailsWith` (`fails_with` in YAML) expects a run to fail. `Summary.JudgeUsage` reports what the judges used.
+- **`agentmetrics`** exposes dollar spend and budget.
+
+### Changed (breaking)
+
+- **`OPENAI_API_KEY` is read only for OpenAI's own API.** It used to be sent to compatible endpoints too. Pass their key to the constructor, or `""` when they need none.
+- **GPT-6 and later move to the Responses API**, as do `-pro` and `-codex` models. It has no seed: `WithSeed` keeps GPT-6 on Chat Completions and is an error for `-pro` and `-codex`.
+- **The tool cache matches exact keys only.** Similarity matching answered a lookup for one ID with the result of another. `file_read` and skill results are no longer cached.
+- **`MessageStore`:** `Save` loses its count argument and returns only an error, and `Count` is new. Custom stores must follow.
+- **A session that cannot be read is an error, not an empty session**, in `FileSessionManager` and `MySQLSessionManager`. File session keys must be valid relative file names.
+- **`auditlog.AuditVerdicts` replaces `AuditPermissions`.** Append it to `loop.VerdictHooks`. It also records approvals given to `Resume`.
+- **`auditlog.Multi` and `MultiAll` return a `*MultiEmitter`.** `Multi` returns at the first copy kept, reports the others' failures to `OnError`, and needs a `Close`.
+- **Audit records at `LevelMetadata` carry `error_type` instead of the error text**, which often quotes the arguments. The text needs `LevelRequestResponse`.
+- **Eval results have an `Outcome`:** passed, failed, error or inconclusive. Broken judges, failed runs and ungraded tasks used to pass, so a green suite may turn red.
+- **Eval suites are checked when they load:** unknown fields, duplicate task IDs, tasks without expectations and checks that cannot fail are refused. Regrading reports missing or changed trials as errors.
+- **Each eval trial has its own session key**, so a second run on a persistent store starts fresh.
+- **Files of untrusted skills need confirmation**, through the new `read_skill_file_untrusted`.
+
+### Fixed
+
+- **`MySQLSessionManager`:** instances sharing a database no longer overwrite each other's messages. A save is one transaction. Message rows are purged with their session.
+- **`FileSessionManager`:** a corrupt file is never saved over, and a key cannot leave the storage directory. It is documented as single-process.
+- **Sessions:** background summaries run one at a time per session, survive a restart, and store nothing for a deleted session. `Fork` cuts at the index `History` reports. TTL eviction drops a session's title and times too.
+- **Behavior profile:** a summary that is empty, refused or cut short no longer replaces it. A profile that quotes a prompt marker no longer disables that hint.
+- **OpenAI:** a stream cut before the end is an error, not a finished answer. A refusal is `ErrLLMContentBlocked`. Errors sent mid-stream keep their message and status. Parallel tool calls that share an index stay apart. Large embedding requests are split at the API's limits.
+- **Retries:** OpenAI policy refusals and context overflows are no longer retried.
+- **Token budget:** provider state that is sent again, such as reasoning, counts toward it.
+- **Built-in tools:** `file_read` cannot follow a link out of its root. `http_request` applies its allowlist to redirects and does not carry the caller's headers to another host. The SSRF guard blocks more reserved ranges. Neither tool splits a character at its byte limit.
+- **Skills:** a body cannot close its own frame. Wrong types in the frontmatter and an unreadable root are reported. Limits count characters.
+- **Audit log:** one oversized or unencodable event no longer loses its record or its batch. Exports are bounded by size, leave a dead connection, honor `Retry-After` and do not follow redirects. `Close` keeps to its context. An HMAC key variable that is set but empty is an error, and argument fingerprints can no longer pass as signatures.
+- **Eval:** graders have their own time after a trial's timeout. The judge gets its material as JSON, so an answer cannot forge evidence. `in_order` gives credit for calls after a missing one, and long integers are compared exactly. Model text in Markdown reports is shown as code.
+- **Telemetry:** a failed call records its partial answer and `error.type`, and unreported usage is left out instead of being 0. `OTEL_SERVICE_NAME` overrides the configured name. Counter families are named as OpenMetrics requires.
+
 ## [v0.51.0] — 2026-12-20
 
 Background tasks keep their results and stay in their session, and the Gemini provider reports what it was billed, refused or asked to think about.
@@ -880,6 +928,7 @@ Multi-user, long-running, audit-friendly chat surface — the foundation for sid
 - README section on the permission flow — documents `RequiresConfirmation` × `ConfirmHITL` × `Permissions` interaction.
 - Enum struct tag support in `tools.SchemaFor[T]()` — emit values into JSON-Schema's `enum` array so providers reject invalid values upstream.
 
+[v0.52.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.52.0
 [v0.51.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.51.0
 [v0.50.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.50.0
 [v0.49.0]: https://github.com/hung12ct/gopheragent/releases/tag/v0.49.0
