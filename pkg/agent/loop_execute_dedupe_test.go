@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -81,9 +82,11 @@ func TestToolWaves_GatedDuplicatesConfirmAndRunOnce(t *testing.T) {
 			if len(replies) != len(calls) {
 				t.Fatalf("got %d tool replies, want %d", len(replies), len(calls))
 			}
+			msgs, _ := sm.History(context.Background(), "s1")
+			idx := slices.IndexFunc(msgs, func(m history.Message) bool { return len(m.ToolCalls) > 0 })
 			for i, m := range replies {
-				if m.IsError || m.ToolCallID != calls[i].ID {
-					t.Fatalf("reply %d = %+v, want approved result for %q", i, m, calls[i].ID)
+				if id := msgs[idx].ToolCalls[i].ID; m.IsError || m.ToolCallID != id {
+					t.Fatalf("reply %d = %+v, want approved result for %q", i, m, id)
 				}
 			}
 		})
