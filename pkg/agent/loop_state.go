@@ -57,9 +57,6 @@ type iterationState struct {
 // answeredIn returns the calls of wave that ResumeWithResults answered, and
 // the later calls that repeat one of them and so share its answer.
 func (st *iterationState) answeredIn(ws *waveState, wave []PendingToolCall) (calls []PendingToolCall, dups []gatedDuplicate) {
-	if len(st.answers) == 0 {
-		return nil, nil
-	}
 	leaders := make(map[string]string, len(st.answers))
 	for _, tc := range wave {
 		_, answered := st.answers[tc.approvalKey()]

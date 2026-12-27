@@ -70,7 +70,8 @@ type Message struct {
 
 	// Answered is set on a role:"tool" message whose content was given to
 	// AgentLoop.ResumeWithResults instead of coming from the tool. The
-	// anti-loop detector allows such results to repeat.
+	// anti-loop detector allows equal answers to different calls, and
+	// different answers to the same call.
 	Answered bool `json:"answered,omitempty"`
 
 	// CacheHint requests that LLM adapters mark this message as a prompt-cache

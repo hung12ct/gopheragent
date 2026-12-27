@@ -14,7 +14,10 @@ func (al *AgentLoop) assignCallIDs(ctx context.Context, st *iterationState, call
 		st.discardSpeculations(ctx)
 	}
 	if al.DeferApprovals {
-		calls = withApprovalIDs(calls)
+		calls = slices.Clone(calls)
+		for i := range calls {
+			calls[i].approvalID = newToolCallID()
+		}
 	}
 	return calls
 }

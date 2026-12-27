@@ -50,7 +50,7 @@ func (al *AgentLoop) toolCallSemaphore(waveSize int) chan struct{} {
 // whole turn so references to those results keep their order. A wave that
 // leaves any call awaiting a deferred approval ends execution: later waves
 // may depend on it, and Resume runs them once the approval is answered. Only
-// results given to ResumeWithResults are still recorded, so none is lost.
+// results given to ResumeWithResults are still recorded.
 func (al *AgentLoop) executeToolWaves(ctx context.Context, st *iterationState, ws *waveState, scheduled []PendingToolCall) {
 	waves, schedErr := toolWaves(scheduled)
 	if schedErr != nil {

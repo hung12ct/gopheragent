@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"iter"
 	"log"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -168,15 +167,6 @@ func (tc PendingToolCall) approvalKey() string {
 		return tc.approvalID
 	}
 	return tc.ID
-}
-
-// withApprovalIDs returns a copy of calls with a fresh approval ID on each.
-func withApprovalIDs(calls []PendingToolCall) []PendingToolCall {
-	calls = slices.Clone(calls)
-	for i := range calls {
-		calls[i].approvalID = newToolCallID()
-	}
-	return calls
 }
 
 // TokenUsage carries per-call token accounting returned by an LLM provider.

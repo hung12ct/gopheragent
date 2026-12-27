@@ -162,7 +162,7 @@ func (al *AgentLoop) resumeLogicLoop(ctx context.Context, sessionKey string, ans
 	}
 	for _, id := range answered {
 		if !containsApproval(pending, id) {
-			al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("%w: %q was answered meanwhile", ErrUnknownApproval, id))
+			al.emitTerminal(ctx, sessionKey, streamChan, fmt.Errorf("%w: %q is no longer open", ErrUnknownApproval, id))
 			return
 		}
 	}
