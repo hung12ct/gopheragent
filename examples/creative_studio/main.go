@@ -30,6 +30,7 @@ import (
 
 	"github.com/joho/godotenv"
 
+	"github.com/hung12ct/gopheragent/examples/internal/localserver"
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/llm/anthropic"
@@ -40,7 +41,7 @@ import (
 )
 
 const (
-	listenAddr = ":8890"
+	listenPort = "8890"
 )
 
 // mediaDir is where generated images and videos are saved.
@@ -157,7 +158,6 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -207,6 +207,6 @@ func main() {
 	// SSE chat endpoint
 	http.HandleFunc("/api/chat", ChatHandler)
 
-	fmt.Printf("Creative Studio started at http://localhost%s\n", listenAddr)
-	log.Fatal(http.ListenAndServe(listenAddr, nil))
+	fmt.Printf("Creative Studio started at http://localhost:%s\n", listenPort)
+	log.Fatal(localserver.ListenAndServe(listenPort, http.DefaultServeMux))
 }

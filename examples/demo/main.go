@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 
+	"github.com/hung12ct/gopheragent/examples/internal/localserver"
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/auditlog"
 	"github.com/hung12ct/gopheragent/pkg/builder"
@@ -155,6 +157,37 @@ var (
 	pendingApprovals = make(map[string]chan bool)
 )
 
+// awaitApproval registers an approval, hands its ID to ask, and blocks until
+// ApproveHandler answers it or ctx ends (which denies it). IDs are random, so
+// one session cannot guess another's.
+func awaitApproval(ctx context.Context, ask func(id string)) (id string, approved bool) {
+	id = rand.Text()
+	ch := make(chan bool, 1)
+
+	pendingMu.Lock()
+	pendingApprovals[id] = ch
+	pendingMu.Unlock()
+	defer takeApproval(id)
+
+	ask(id)
+	select {
+	case approved = <-ch:
+		return id, approved
+	case <-ctx.Done():
+		return id, false
+	}
+}
+
+// takeApproval removes a waiting approval and returns its channel, so each
+// one is answered at most once and the answer always fits the buffer.
+func takeApproval(id string) (chan<- bool, bool) {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	ch, ok := pendingApprovals[id]
+	delete(pendingApprovals, id)
+	return ch, ok
+}
+
 // buildConfirmPlan returns a ConfirmPlanFunc that emits an action_required
 // event with the proposed plan over SSE and blocks until the user approves
 // or denies via POST /api/approve. On approval, the plan's bullet list is
@@ -164,39 +197,18 @@ var (
 func buildConfirmPlan() agent.ConfirmPlanFunc {
 	return func(ctx context.Context, proposal agent.PlanProposal) bool {
 		plan := proposal.Plan
-		approvalID := fmt.Sprintf("%d", uniqueID())
-		ch := make(chan bool, 1)
-
-		pendingMu.Lock()
-		pendingApprovals[approvalID] = ch
-		pendingMu.Unlock()
-
-		defer func() {
-			pendingMu.Lock()
-			delete(pendingApprovals, approvalID)
-			pendingMu.Unlock()
-		}()
-
 		sessionKey, _ := agent.SessionKeyFromContext(ctx)
 
-		if sseStream := getStream(sessionKey); sseStream != nil {
-			sseStream <- agent.Event(agent.ActionRequiredEvent{
-				ID:   approvalID,
-				Tool: agent.ExitPlanModeToolName,
-				Args: plan,
-			})
-		}
-
-		select {
-		case approved := <-ch:
-			log.Printf("[PLAN] approval_id=%s approved=%v", approvalID, approved)
-			if approved {
-				populateTasksFromPlan(ctx, sessionKey, plan)
+		id, approved := awaitApproval(ctx, func(id string) {
+			if sseStream := getStream(sessionKey); sseStream != nil {
+				sseStream <- agent.Event(agent.ActionRequiredEvent{ID: id, Tool: agent.ExitPlanModeToolName, Args: plan})
 			}
-			return approved
-		case <-ctx.Done():
-			return false
+		})
+		log.Printf("[PLAN] approval_id=%s approved=%v", id, approved)
+		if approved {
+			populateTasksFromPlan(ctx, sessionKey, plan)
 		}
+		return approved
 	}
 }
 
@@ -298,49 +310,18 @@ func populateTasksFromPlan(ctx context.Context, sessionKey, plan string) {
 // denies via POST /api/approve.
 func buildHITL() agent.ConfirmFunc {
 	return func(ctx context.Context, toolName, argsJSON string) bool {
-		approvalID := fmt.Sprintf("%d", uniqueID())
-		ch := make(chan bool, 1)
-
-		pendingMu.Lock()
-		pendingApprovals[approvalID] = ch
-		pendingMu.Unlock()
-
-		defer func() {
-			pendingMu.Lock()
-			delete(pendingApprovals, approvalID)
-			pendingMu.Unlock()
-		}()
-
 		// Extract session key injected by AgentLoop so we can route to the
 		// right SSE connection.
 		sessionKey, _ := agent.SessionKeyFromContext(ctx)
 
-		if sseStream := getStream(sessionKey); sseStream != nil {
-			sseStream <- agent.Event(agent.ActionRequiredEvent{
-				ID:   approvalID,
-				Tool: toolName,
-				Args: argsJSON,
-			})
-		}
-
-		select {
-		case approved := <-ch:
-			log.Printf("[HITL] tool=%s approval_id=%s approved=%v", toolName, approvalID, approved)
-			return approved
-		case <-ctx.Done():
-			return false
-		}
+		id, approved := awaitApproval(ctx, func(id string) {
+			if sseStream := getStream(sessionKey); sseStream != nil {
+				sseStream <- agent.Event(agent.ActionRequiredEvent{ID: id, Tool: toolName, Args: argsJSON})
+			}
+		})
+		log.Printf("[HITL] tool=%s approval_id=%s approved=%v", toolName, id, approved)
+		return approved
 	}
-}
-
-var idCounter uint64
-var idMu sync.Mutex
-
-func uniqueID() uint64 {
-	idMu.Lock()
-	defer idMu.Unlock()
-	idCounter++
-	return idCounter
 }
 
 // activeStreams maps sessionKey → the current SSE write channel (or nil).
@@ -453,24 +434,26 @@ func initApp() {
 	log.Printf("Demo loaded: %s", yamlPath)
 }
 
-// ApproveHandler handles POST /api/approve?id=<approval_id>&approved=true|false
+// ApproveHandler handles POST /api/approve with {"id": "...", "approved": true}.
 func ApproveHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
-	id := r.URL.Query().Get("id")
-	approved := r.URL.Query().Get("approved") == "true"
-
-	pendingMu.Lock()
-	ch, ok := pendingApprovals[id]
-	pendingMu.Unlock()
-
+	var req struct {
+		ID       string `json:"id"`
+		Approved bool   `json:"approved"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	ch, ok := takeApproval(req.ID)
 	if !ok {
 		http.Error(w, "unknown approval_id", http.StatusNotFound)
 		return
 	}
-	ch <- approved
+	ch <- req.Approved
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"ok":true}`))
 }
@@ -508,7 +491,6 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -637,5 +619,5 @@ func main() {
 	http.HandleFunc("/api/memory", MemoryHandler)
 	http.HandleFunc("/api/info", InfoHandler)
 	fmt.Println("Server started at http://localhost:8888")
-	log.Fatal(http.ListenAndServe(":8888", nil))
+	log.Fatal(localserver.ListenAndServe("8888", http.DefaultServeMux))
 }

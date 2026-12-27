@@ -1719,7 +1719,12 @@ async function loadAgentInfo() {
 
 /* ── HITL approval ────────────────────────────────────── */
 async function sendApproval(approvalId, approved) {
-    await fetch(`/api/approve?id=${encodeURIComponent(approvalId)}&approved=${approved}`, { method: 'POST' });
+    const r = await fetch('/api/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: approvalId, approved }),
+    });
+    return r.ok;
 }
 
 /* ── Messaging ────────────────────────────────────────── */
@@ -1809,9 +1814,10 @@ function renderPlanCard(block, cursor, approvalId, planText) {
 async function handleApprove(approvalId, approved, box) {
     box.querySelectorAll('button').forEach(b => b.disabled = true);
     box.style.opacity = '0.6';
-    await sendApproval(approvalId, approved);
+    const sent = await sendApproval(approvalId, approved).catch(() => false);
+    const label = !sent ? '⚠️ No longer waiting for an answer' : approved ? '✅ Approved' : '❌ Rejected';
     box.querySelector('.action-buttons').innerHTML =
-        `<span style="color:var(--muted);font-size:0.8rem;">${approved ? '✅ Approved' : '❌ Rejected'}</span>`;
+        `<span style="color:var(--muted);font-size:0.8rem;">${label}</span>`;
 }
 
 /* ── Elapsed timer ────────────────────────────────────── */

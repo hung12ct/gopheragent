@@ -17,7 +17,9 @@
 //     delivers the boolean to the waiting hook and the agent resumes.
 //
 // This is a single-process reference — the pending map lives in memory, so
-// restarting the server cancels in-flight approvals. For production, persist
+// restarting the server cancels in-flight approvals. There is no login either:
+// the server answers this machine only and refuses requests from other web
+// pages, so add authentication before exposing it. For production, persist
 // pending approvals to a store that survives restarts and fan them out to
 // every replica (Redis pub/sub, a DB row with a TTL, etc.).
 //
@@ -52,6 +54,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hung12ct/gopheragent/examples/internal/localserver"
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
 	"github.com/hung12ct/gopheragent/pkg/llm/openai"
@@ -220,9 +223,8 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 
-	addr := ":8080"
-	log.Printf("gopheragent HITL server on %s (POST /chat, POST /approve)", addr)
-	log.Fatal(http.ListenAndServe(addr, nil))
+	log.Printf("gopheragent HITL server on localhost:8080 (POST /chat, POST /approve)")
+	log.Fatal(localserver.ListenAndServe("8080", http.DefaultServeMux))
 }
 
 func chatHandler(loop *agent.AgentLoop, mu *sync.Mutex, channels map[string]chan<- agent.StreamEvent) http.HandlerFunc {
