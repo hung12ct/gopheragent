@@ -53,8 +53,8 @@ type structuredOutputKey struct{}
 // request attached. Nil / empty Schema is treated as "no hint" and clears
 // any previously-set request.
 //
-// The AgentLoop installs this before every GenerateStream call when its
-// StructuredOutput field is set; provider adapters read it with
+// GenerateJSONInto installs it. Set it yourself for a direct GenerateStream
+// call; an AgentLoop never does. Provider adapters read it with
 // StructuredOutputFromContext.
 func WithStructuredOutput(ctx context.Context, so StructuredOutput) context.Context {
 	if len(so.Schema) == 0 {
