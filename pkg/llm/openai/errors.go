@@ -3,7 +3,6 @@ package openai
 import (
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
@@ -72,17 +71,10 @@ func classifyErr(err error) error {
 	return err
 }
 
-// classifyStatus tags err by its HTTP status. 401 is a bad or missing key;
-// 403 is a key that authenticates but lacks access to the model or
-// project; both are deterministic.
+// classifyStatus tags err by its HTTP status.
 func classifyStatus(status int, err error) error {
-	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Errorf("openai: %w: %w", agent.ErrLLMAuth, err)
-	case http.StatusTooManyRequests:
-		return fmt.Errorf("openai: %w: %w", agent.ErrLLMRateLimited, err)
-	case http.StatusServiceUnavailable:
-		return fmt.Errorf("openai: %w: %w", agent.ErrLLMOverloaded, err)
+	if kind := agent.ErrorForHTTPStatus(status); kind != nil {
+		return fmt.Errorf("openai: %w: %w", kind, err)
 	}
 	return err
 }

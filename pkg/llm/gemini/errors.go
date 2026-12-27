@@ -38,22 +38,14 @@ func classifyErr(err error) error {
 		return err
 	}
 	err = retryafter.Wrap(err, retryDelay(apiErr.Details))
-	switch apiErr.Code {
-	// 401 is a bad or missing key. 403 covers both a key without access to
-	// the model and a Vertex project missing the API enablement, which is
-	// the more common misconfiguration of the two.
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMAuth, err)
-	case http.StatusBadRequest:
-		// A bad key has also been answered as 400 INVALID_ARGUMENT with
-		// reason API_KEY_INVALID; it is as terminal as a 401.
-		if hasReason(apiErr.Details, "API_KEY_INVALID") {
-			return fmt.Errorf("gemini: %w: %w", agent.ErrLLMAuth, err)
-		}
-	case http.StatusTooManyRequests:
-		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMRateLimited, err)
-	case http.StatusServiceUnavailable:
-		return fmt.Errorf("gemini: %w: %w", agent.ErrLLMOverloaded, err)
+	kind := agent.ErrorForHTTPStatus(apiErr.Code)
+	// A bad key has also been answered as 400 INVALID_ARGUMENT with reason
+	// API_KEY_INVALID; it is as terminal as a 401.
+	if apiErr.Code == http.StatusBadRequest && hasReason(apiErr.Details, "API_KEY_INVALID") {
+		kind = agent.ErrLLMAuth
+	}
+	if kind != nil {
+		return fmt.Errorf("gemini: %w: %w", kind, err)
 	}
 	return err
 }

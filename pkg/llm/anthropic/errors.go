@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -41,22 +40,11 @@ func classifyErr(err error) error {
 	if apiErr.Response != nil {
 		err = retryafter.Wrap(err, retryafter.FromHeader(apiErr.Response.Header, time.Now()))
 	}
-	switch apiErr.StatusCode {
-	// 401 is a bad or missing key; 403 is a key that authenticates but is
-	// not permitted this model or project. Both are deterministic, so both
-	// belong on the do-not-retry side.
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Errorf("anthropic: %w: %w", agent.ErrLLMAuth, err)
-	case http.StatusTooManyRequests:
-		return fmt.Errorf("anthropic: %w: %w", agent.ErrLLMRateLimited, err)
-	case statusOverloaded:
-		return fmt.Errorf("anthropic: %w: %w", agent.ErrLLMOverloaded, err)
+	if kind := agent.ErrorForHTTPStatus(apiErr.StatusCode); kind != nil {
+		return fmt.Errorf("anthropic: %w: %w", kind, err)
 	}
 	return err
 }
-
-// statusOverloaded is Anthropic's non-standard "overloaded" HTTP status.
-const statusOverloaded = 529
 
 // streamErrPrefix is how the SDK reports an error event sent inside a 200
 // stream: a plain fmt error carrying the event's raw JSON, not an
