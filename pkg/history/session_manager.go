@@ -3,7 +3,9 @@ package history
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"maps"
 	"os"
@@ -14,11 +16,15 @@ import (
 )
 
 // FileSessionManager provides file-backed session persistence.
-// Sessions survive server restarts. Each session is stored as a JSON file under storagePath.
+// Sessions survive server restarts. Each session is stored as a JSON file under storagePath,
+// named after its key, so keys must be valid relative file names. Where the
+// file system ignores case (the default on macOS and Windows), a key that
+// differs from a stored one only in case is refused instead of sharing its file.
 type FileSessionManager struct {
 	sessions        map[string]*Session
 	behaviors       map[string]string
-	lastSumLen      map[string]int
+	lastSumLen      map[string]int // messages already summarized
+	summaries       summaryRuns
 	updatedAt       map[string]time.Time
 	deletedAt       map[string]time.Time
 	titles          map[string]string
@@ -59,11 +65,13 @@ func (sm *FileSessionManager) WithPromptVersion(version string) *FileSessionMana
 // UpdatedAt / DeletedAt / Title sit alongside the Session blob so they
 // survive process restarts without needing a Session struct change.
 type fileSessionWrapper struct {
-	Session   Session    `json:"session"`
-	Behavior  string     `json:"behavior,omitempty"`
-	UpdatedAt time.Time  `json:"updated_at,omitempty"`
-	DeletedAt *time.Time `json:"deleted_at,omitempty"`
-	Title     string     `json:"title,omitempty"`
+	Session  Session `json:"session"`
+	Behavior string  `json:"behavior,omitempty"`
+	// Summarized counts the messages Behavior already covers.
+	Summarized int        `json:"summarized_messages,omitempty"`
+	UpdatedAt  time.Time  `json:"updated_at,omitempty"`
+	DeletedAt  *time.Time `json:"deleted_at,omitempty"`
+	Title      string     `json:"title,omitempty"`
 }
 
 // NewFileSessionManager creates a file-backed session manager.
@@ -83,6 +91,7 @@ func NewFileSessionManager(storagePath string, systemPrompt ...string) (*FileSes
 		sessions:     make(map[string]*Session),
 		behaviors:    make(map[string]string),
 		lastSumLen:   make(map[string]int),
+		summaries:    make(summaryRuns),
 		updatedAt:    make(map[string]time.Time),
 		deletedAt:    make(map[string]time.Time),
 		titles:       make(map[string]string),
@@ -93,9 +102,8 @@ func NewFileSessionManager(storagePath string, systemPrompt ...string) (*FileSes
 
 // History returns the session history, injecting system prompt + behavior summary.
 // On cache miss, it attempts to load from disk (storagePath/<sessionKey>.json).
-// The error return is part of the SessionManager contract; this backend
-// degrades to "empty session" on disk errors rather than propagating them,
-// matching the documented best-effort semantics.
+// A file that cannot be read or decoded is an error, not an empty session:
+// the next save would write the new turn over the stored conversation.
 func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]Message, error) {
 	// Take the slice header under the lock: writers replace Messages (never
 	// edit it in place) while holding it.
@@ -108,14 +116,10 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 	behavior := sm.behaviors[sessionKey]
 	sm.mu.RUnlock()
 
-	systemPrompt := sm.SystemPrompt
-	if behavior != "" {
-		systemPrompt += "\n\n[USER BEHAVIORAL PROFILE & LONG-TERM MEMORY]: " + behavior
-	}
-	systemPrompt = stampPromptVersion(sm.PromptVersion, systemPrompt)
+	systemPrompt := composeSystemPrompt(sm.SystemPrompt, sm.PromptVersion, behavior)
 
 	if ok {
-		result, _ := withSystemPrompt(cachedMsgs, systemPrompt)
+		result := withSystemPrompt(cachedMsgs, systemPrompt)
 		return result, nil
 	}
 
@@ -129,20 +133,12 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 	fl := sm.fileLock(sessionKey)
 	fl.Lock()
 	defer fl.Unlock()
-	data, err := os.ReadFile(filepath.Join(sm.storage, sessionKey+".json"))
-	if err != nil {
+	stored, err := sm.readFile(sessionKey)
+	if errors.Is(err, fs.ErrNotExist) {
 		return []Message{{Role: "system", Content: systemPrompt}}, nil
 	}
-
-	var stored fileSessionWrapper
-	if err := json.Unmarshal(data, &stored); err != nil {
-		// legacy format: try loading as plain Session
-		var legacy Session
-		if err2 := json.Unmarshal(data, &legacy); err2 != nil {
-			log.Printf("[FileSessionManager] failed to unmarshal %s.json: %v", sessionKey, err)
-			return []Message{{Role: "system", Content: systemPrompt}}, nil
-		}
-		stored.Session = legacy
+	if err != nil {
+		return nil, err
 	}
 
 	// Install the loaded state only if no entry appeared while the file was
@@ -156,6 +152,9 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 		if stored.Behavior != "" {
 			sm.behaviors[sessionKey] = stored.Behavior
 		}
+		if stored.Summarized > 0 {
+			sm.lastSumLen[sessionKey] = stored.Summarized
+		}
 		if !stored.UpdatedAt.IsZero() {
 			sm.updatedAt[sessionKey] = stored.UpdatedAt
 		}
@@ -166,12 +165,8 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 			sm.titles[sessionKey] = stored.Title
 		}
 	}
-	behavior = sm.behaviors[sessionKey]
-	systemPrompt = sm.SystemPrompt
-	if behavior != "" {
-		systemPrompt += "\n\n[USER BEHAVIORAL PROFILE & LONG-TERM MEMORY]: " + behavior
-	}
-	result, _ := withSystemPrompt(cached.Messages, stampPromptVersion(sm.PromptVersion, systemPrompt))
+	systemPrompt = composeSystemPrompt(sm.SystemPrompt, sm.PromptVersion, sm.behaviors[sessionKey])
+	result := withSystemPrompt(cached.Messages, systemPrompt)
 	sm.mu.Unlock()
 
 	return result, nil
@@ -181,7 +176,9 @@ func (sm *FileSessionManager) History(_ context.Context, sessionKey string) ([]M
 // to disk. Combines what used to be SetHistory + Save into a single atomic
 // operation. Triggers background summarization when configured.
 func (sm *FileSessionManager) SaveHistory(ctx context.Context, sessionKey string, msgs []Message) error {
-	sm.loadIfMissing(ctx, sessionKey)
+	if err := sm.loadIfMissing(ctx, sessionKey); err != nil {
+		return err
+	}
 	sm.mu.Lock()
 	session, ok := sm.sessions[sessionKey]
 	if !ok {
@@ -192,19 +189,115 @@ func (sm *FileSessionManager) SaveHistory(ctx context.Context, sessionKey string
 	copy(messages, msgs)
 	session.Messages = messages
 	sm.updatedAt[sessionKey] = time.Now()
+	var run *summaryRun
+	if sm.SummaryProvider != nil {
+		counted := countAfterSave(sm.lastSumLen[sessionKey], len(messages))
+		sm.lastSumLen[sessionKey] = counted
+		run = sm.summaries.begin(sessionKey, messages, counted, sm.behaviors[sessionKey])
+	}
 	sm.mu.Unlock()
+	if run != nil {
+		go sm.summarize(sessionKey, run)
+	}
 	return sm.persist(ctx, sessionKey)
+}
+
+// summarize runs one background summary and writes its profile, unless the
+// session was deleted or its profile replaced meanwhile. The messages count
+// as read either way: a failing model is asked again after the next batch,
+// not on every save.
+func (sm *FileSessionManager) summarize(sessionKey string, run *summaryRun) {
+	updated, err := summarize(sm.SummaryProvider, run.msgs, run.previous)
+	sm.mu.Lock()
+	if sm.summaries[sessionKey] != run {
+		sm.mu.Unlock()
+		return
+	}
+	if session, ok := sm.sessions[sessionKey]; ok {
+		sm.lastSumLen[sessionKey] = countAfterSave(run.upTo, len(session.Messages))
+	}
+	if err == nil && sm.behaviors[sessionKey] == run.previous {
+		sm.behaviors[sessionKey] = updated
+	}
+	sm.mu.Unlock()
+	// A Delete landing here leaves persist nothing to write.
+	err = errors.Join(err, sm.persist(context.Background(), sessionKey))
+	sm.mu.Lock()
+	sm.summaries.end(sessionKey, run)
+	sm.mu.Unlock()
+	logSummary(sessionKey, err)
 }
 
 // loadIfMissing reads sessionKey's file into the cache when it is not
 // cached (after a restart, say), so a write keeps the stored tasks, title,
-// behavior and tombstone instead of starting from an empty session.
-func (sm *FileSessionManager) loadIfMissing(ctx context.Context, sessionKey string) {
+// behavior and tombstone instead of starting from an empty session. It fails
+// when the file exists but cannot be loaded, so the write must not go ahead.
+func (sm *FileSessionManager) loadIfMissing(ctx context.Context, sessionKey string) error {
 	sm.mu.RLock()
 	_, ok := sm.sessions[sessionKey]
 	sm.mu.RUnlock()
-	if !ok {
-		_, _ = sm.History(ctx, sessionKey)
+	if ok {
+		return nil
+	}
+	_, err := sm.History(ctx, sessionKey)
+	return err
+}
+
+// sessionPath returns the file holding sessionKey. Keys often come from
+// request parameters, so a key that leaves the storage directory, or that
+// spells another key's path ("x/../bob"), is refused.
+func (sm *FileSessionManager) sessionPath(sessionKey string) (string, error) {
+	name := filepath.FromSlash(sessionKey + ".json")
+	if !filepath.IsLocal(name) || filepath.Clean(name) != name {
+		return "", fmt.Errorf("history: invalid session key %q: not a plain file name", sessionKey)
+	}
+	return filepath.Join(sm.storage, name), nil
+}
+
+// readFile loads and decodes sessionKey's file.
+func (sm *FileSessionManager) readFile(sessionKey string) (fileSessionWrapper, error) {
+	path, err := sm.sessionPath(sessionKey)
+	if err != nil {
+		return fileSessionWrapper{}, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fileSessionWrapper{}, fmt.Errorf("history: read session %q: %w", sessionKey, err)
+	}
+	stored, err := decodeSessionFile(data)
+	if err != nil {
+		return fileSessionWrapper{}, fmt.Errorf("history: decode session %q: %w", sessionKey, err)
+	}
+	if k := stored.Session.Key; k != sessionKey && strings.EqualFold(k, sessionKey) {
+		return fileSessionWrapper{}, fmt.Errorf("history: session %q: %w %q", sessionKey, errKeyCollision, k)
+	}
+	return stored, nil
+}
+
+// errKeyCollision reports two keys differing only in case on a file system
+// that ignores it (the default on macOS and Windows).
+var errKeyCollision = errors.New("file belongs to session")
+
+// decodeSessionFile decodes a session file: the wrapper, or the bare Session
+// that older versions wrote. Any other JSON is an error, so a file that is
+// not a session is never overwritten as if it were an empty one.
+func decodeSessionFile(data []byte) (fileSessionWrapper, error) {
+	var probe struct {
+		Session  json.RawMessage `json:"session"`
+		Key      json.RawMessage `json:"key"`
+		Messages json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return fileSessionWrapper{}, err
+	}
+	var stored fileSessionWrapper
+	switch {
+	case probe.Session != nil:
+		return stored, json.Unmarshal(data, &stored)
+	case probe.Key != nil || probe.Messages != nil:
+		return stored, json.Unmarshal(data, &stored.Session)
+	default:
+		return stored, errors.New("not a session file")
 	}
 }
 
@@ -241,7 +334,9 @@ func (sm *FileSessionManager) AsyncTasks(ctx context.Context, sessionKey string)
 // SaveAsyncTasks atomically updates the in-memory cache and persists the
 // wrapper to disk.
 func (sm *FileSessionManager) SaveAsyncTasks(ctx context.Context, sessionKey string, tasks map[string]AsyncTask) error {
-	sm.loadIfMissing(ctx, sessionKey)
+	if err := sm.loadIfMissing(ctx, sessionKey); err != nil {
+		return err
+	}
 	sm.mu.Lock()
 	session, ok := sm.sessions[sessionKey]
 	if !ok {
@@ -279,12 +374,23 @@ func (sm *FileSessionManager) FinishAsyncTask(ctx context.Context, sessionKey st
 	return true, sm.persist(ctx, sessionKey)
 }
 
-// UpdateBehaviorSummary is the callback used by BackgroundBehaviorSummarizer.
+// UpdateBehaviorSummary replaces the session's behavior profile and writes
+// it to disk. No-op for a session that does not exist.
 func (sm *FileSessionManager) UpdateBehaviorSummary(sessionKey string, newSummary string) error {
+	ctx := context.Background()
+	if err := sm.loadIfMissing(ctx, sessionKey); err != nil {
+		return err
+	}
 	sm.mu.Lock()
-	sm.behaviors[sessionKey] = newSummary
+	_, ok := sm.sessions[sessionKey]
+	if ok {
+		sm.behaviors[sessionKey] = newSummary
+	}
 	sm.mu.Unlock()
-	return nil
+	if !ok {
+		return nil
+	}
+	return sm.persist(ctx, sessionKey)
 }
 
 // Fork creates a new session whose message history is a copy of the first
@@ -295,8 +401,9 @@ func (sm *FileSessionManager) Fork(ctx context.Context, sessionKey string, atInd
 		return "", fmt.Errorf("history: fork atIndex must be >= 0, got %d", atIndex)
 	}
 
-	// Ensure the source is loaded into the cache.
-	_, _ = sm.History(ctx, sessionKey)
+	if err := sm.loadIfMissing(ctx, sessionKey); err != nil {
+		return "", err
+	}
 
 	sm.mu.Lock()
 	src, ok := sm.sessions[sessionKey]
@@ -305,7 +412,7 @@ func (sm *FileSessionManager) Fork(ctx context.Context, sessionKey string, atInd
 		return "", fmt.Errorf("history: fork source session %q not found", sessionKey)
 	}
 
-	end := snapToSafeBoundary(src.Messages, atIndex)
+	msgs := forkMessages(src.Messages, sm.SystemPrompt, sm.PromptVersion, sm.behaviors[sessionKey], atIndex)
 
 	newKey, err := newForkKey(sessionKey)
 	if err != nil {
@@ -313,12 +420,11 @@ func (sm *FileSessionManager) Fork(ctx context.Context, sessionKey string, atInd
 		return "", err
 	}
 
-	cp := make([]Message, end)
-	copy(cp, src.Messages[:end])
-	sm.sessions[newKey] = &Session{Key: newKey, Messages: cp}
+	sm.sessions[newKey] = &Session{Key: newKey, Messages: msgs}
 
 	if behavior, ok := sm.behaviors[sessionKey]; ok && behavior != "" {
 		sm.behaviors[newKey] = behavior
+		sm.lastSumLen[newKey] = countAfterSave(sm.lastSumLen[sessionKey], len(msgs))
 	}
 	sm.mu.Unlock()
 
@@ -341,7 +447,15 @@ func (sm *FileSessionManager) Delete(_ context.Context, sessionKey string) error
 	if sm.storage == "" {
 		return nil
 	}
-	err := os.Remove(filepath.Join(sm.storage, sessionKey+".json"))
+	path, err := sm.sessionPath(sessionKey)
+	if err != nil {
+		return err
+	}
+	// A corrupt file may be deleted; another key's file may not.
+	if _, err := sm.readFile(sessionKey); errors.Is(err, errKeyCollision) {
+		return err
+	}
+	err = os.Remove(path)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("history: delete session %q: %w", sessionKey, err)
 	}
@@ -353,6 +467,7 @@ func (sm *FileSessionManager) purgeKeyLocked(sessionKey string) {
 	delete(sm.sessions, sessionKey)
 	delete(sm.behaviors, sessionKey)
 	delete(sm.lastSumLen, sessionKey)
+	delete(sm.summaries, sessionKey)
 	delete(sm.updatedAt, sessionKey)
 	delete(sm.deletedAt, sessionKey)
 	delete(sm.titles, sessionKey)
@@ -367,10 +482,9 @@ func (sm *FileSessionManager) SetTitle(ctx context.Context, sessionKey string, t
 	// Lazy-load the session so a setter call against an on-disk session
 	// (no live cache entry yet, e.g. after process restart) still writes
 	// the updated title back to the sidecar instead of silently no-op'ing.
-	// History() degrades to "empty session" on disk errors and logs them
-	// internally — dropping the error here matches every other call site
-	// in this file that triggers a lazy load (SoftDelete, Restore, Fork).
-	_, _ = sm.History(ctx, sessionKey)
+	if err := sm.loadIfMissing(ctx, sessionKey); err != nil {
+		return err
+	}
 
 	sm.mu.Lock()
 	if title == "" {
@@ -469,18 +583,9 @@ func (sm *FileSessionManager) Query(_ context.Context, prefix string, opts Sessi
 
 // readMetaFromDisk parses a session file just enough to populate SessionMeta.
 func (sm *FileSessionManager) readMetaFromDisk(sessionKey string) (SessionMeta, error) {
-	data, err := os.ReadFile(filepath.Join(sm.storage, sessionKey+".json"))
+	stored, err := sm.readFile(sessionKey)
 	if err != nil {
 		return SessionMeta{}, err
-	}
-	var stored fileSessionWrapper
-	if err := json.Unmarshal(data, &stored); err != nil {
-		// legacy plain-Session shape: only Messages count is recoverable.
-		var legacy Session
-		if err2 := json.Unmarshal(data, &legacy); err2 != nil {
-			return SessionMeta{}, err
-		}
-		stored.Session = legacy
 	}
 	meta := SessionMeta{
 		Key:          sessionKey,
@@ -498,7 +603,9 @@ func (sm *FileSessionManager) readMetaFromDisk(sessionKey string) (SessionMeta, 
 // SoftDelete tombstones the session in-memory and persists the wrapper.
 func (sm *FileSessionManager) SoftDelete(ctx context.Context, sessionKey string) error {
 	// Ensure cache is populated so Save has something to persist.
-	_, _ = sm.History(ctx, sessionKey)
+	if err := sm.loadIfMissing(ctx, sessionKey); err != nil {
+		return err
+	}
 	sm.mu.Lock()
 	if _, ok := sm.sessions[sessionKey]; !ok {
 		sm.mu.Unlock()
@@ -515,7 +622,9 @@ func (sm *FileSessionManager) SoftDelete(ctx context.Context, sessionKey string)
 
 // Restore clears the tombstone in-memory and persists the wrapper.
 func (sm *FileSessionManager) Restore(ctx context.Context, sessionKey string) error {
-	_, _ = sm.History(ctx, sessionKey)
+	if err := sm.loadIfMissing(ctx, sessionKey); err != nil {
+		return err
+	}
 	sm.mu.Lock()
 	if _, ok := sm.sessions[sessionKey]; !ok {
 		sm.mu.Unlock()
@@ -546,10 +655,8 @@ func (sm *FileSessionManager) PurgeDeletedBefore(ctx context.Context, before tim
 	return purged, nil
 }
 
-// persist writes the in-memory wrapper to disk and triggers background
-// summarization if conditions are met. Internal helper invoked by
-// SaveHistory, SaveAsyncTasks, SoftDelete, Restore, and Fork — the
-// SessionManager interface no longer exposes a standalone Save.
+// persist writes the in-memory wrapper to disk. Internal helper invoked by
+// every write — the SessionManager interface has no standalone Save.
 //
 // The key's file lock is held from the snapshot to the rename: a Delete
 // either lands first (the cache entry is gone and nothing is written) or
@@ -564,35 +671,17 @@ func (sm *FileSessionManager) persist(_ context.Context, sessionKey string) erro
 		sm.mu.Unlock()
 		return nil
 	}
-	msgLen := len(session.Messages)
-	lastLen := sm.lastSumLen[sessionKey]
-	shouldSummarize := sm.SummaryProvider != nil &&
-		msgLen >= backgroundSumTriggerThreshold &&
-		msgLen >= lastLen+backgroundSumNewMsgThreshold
-
-	var newMessages []Message
-	var prevSummary string
-	if shouldSummarize {
-		sm.lastSumLen[sessionKey] = msgLen
-		start := lastLen
-		if start < 0 {
-			start = 0
-		}
-		newMessages = make([]Message, msgLen-start)
-		copy(newMessages, session.Messages[start:])
-		prevSummary = sm.behaviors[sessionKey]
-	}
-	snapshot := Session{Key: session.Key, Messages: make([]Message, msgLen), AsyncTasks: maps.Clone(session.AsyncTasks)}
-	copy(snapshot.Messages, session.Messages)
+	snapshot := Session{Key: session.Key, Messages: session.Messages, AsyncTasks: maps.Clone(session.AsyncTasks)}
 	behavior := sm.behaviors[sessionKey]
+	summarized := sm.lastSumLen[sessionKey]
 	sm.mu.Unlock()
-
-	if shouldSummarize {
-		BackgroundBehaviorSummarizer(sessionKey, newMessages, prevSummary, sm.SummaryProvider, sm.UpdateBehaviorSummary)
-	}
 
 	if sm.storage == "" {
 		return nil
+	}
+	path, err := sm.sessionPath(sessionKey)
+	if err != nil {
+		return err
 	}
 
 	sm.mu.RLock()
@@ -603,7 +692,7 @@ func (sm *FileSessionManager) persist(_ context.Context, sessionKey string) erro
 	if updatedAt.IsZero() {
 		updatedAt = time.Now()
 	}
-	stored := fileSessionWrapper{Session: snapshot, Behavior: behavior, UpdatedAt: updatedAt, Title: title}
+	stored := fileSessionWrapper{Session: snapshot, Behavior: behavior, Summarized: summarized, UpdatedAt: updatedAt, Title: title}
 	if !deletedAt.IsZero() {
 		dt := deletedAt
 		stored.DeletedAt = &dt
@@ -635,5 +724,9 @@ func (sm *FileSessionManager) persist(_ context.Context, sessionKey string) erro
 		return err
 	}
 
-	return os.Rename(tmpPath, filepath.Join(sm.storage, sessionKey+".json"))
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }

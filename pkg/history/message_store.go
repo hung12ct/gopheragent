@@ -10,21 +10,21 @@ import "context"
 // MySQLAppendOnlyMessageStore is the canonical implementation; integrators
 // can plug in their own (DynamoDB, Redis Streams, S3, etc.).
 //
-// Hot-path note: implementations should support the knownPersistedCount
-// hint so per-turn cost is O(new messages) rather than O(total session).
+// Sessions saved before the store was plugged in are read from the column and
+// move to the store on their next save. Unplugging a store does not move them
+// back, and what it holds wins again if it is plugged in later.
 type MessageStore interface {
-	// Save persists messages for sessionKey. knownPersistedCount is the
-	// count returned by the previous Save (or by Load on a fresh load) —
-	// implementations use it as a hint to skip rewriting messages already
-	// on disk. If the slice is shorter than knownPersistedCount the store
-	// must treat the change as a truncation and remove the orphan tail. A
-	// negative count means the rows on disk are unknown (every index
-	// shifted): the store rewrites the whole slice and removes any row
-	// past it.
-	// Returns the new persisted count (typically len(messages)).
-	Save(ctx context.Context, sessionKey string, messages []Message, knownPersistedCount int) (int, error)
+	// Save makes the stored log of sessionKey equal to messages: changed
+	// messages are rewritten wherever they sit, and stored ones past the
+	// end are removed. Another process may have written since this one last
+	// did, so an implementation that writes only the difference must compare
+	// with what is stored, not with what it remembers.
+	Save(ctx context.Context, sessionKey string, messages []Message) error
 	// Load returns every message persisted for sessionKey, in order.
 	Load(ctx context.Context, sessionKey string) ([]Message, error)
 	// Delete removes every message stored for sessionKey. No-op if none exist.
 	Delete(ctx context.Context, sessionKey string) error
+	// Count returns how many messages each session holds. Sessions with
+	// none may be left out.
+	Count(ctx context.Context, sessionKeys []string) (map[string]int, error)
 }

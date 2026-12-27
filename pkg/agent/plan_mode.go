@@ -100,7 +100,7 @@ func (al *AgentLoop) withPlanModeHint(sessionKey string, msgs []history.Message)
 		return msgs
 	}
 	for _, m := range msgs {
-		if m.Role == "system" && strings.Contains(withoutFoldedSummary(m.Content), planModeSentinel) {
+		if m.Role == "system" && strings.Contains(withoutModelText(m.Content), planModeSentinel) {
 			return msgs
 		}
 	}

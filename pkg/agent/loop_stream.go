@@ -85,8 +85,8 @@ type SessionManager interface {
 // falls back to a load and a save.
 type SessionForker interface {
 	// Fork creates a new session whose message history is a copy of the first
-	// atIndex messages from sessionKey. atIndex is clamped to the source length
-	// and snapped backward to a "safe" boundary — the resulting prefix never
+	// atIndex messages from sessionKey, counted as History returns them.
+	// atIndex is clamped to the source length and snapped backward to a "safe" boundary — the resulting prefix never
 	// ends mid tool-call / tool-result group, so the forked session is always
 	// valid input to the agent loop. The behavior summary is copied; async
 	// tasks are not (they belong to the original session runtime).
@@ -130,9 +130,11 @@ type SessionTitler interface {
 // reversible deletion via a tombstone. Backends that only do hard deletes
 // (e.g. ephemeral in-process caches) do not need to implement this.
 type SoftDeletable interface {
-	// SoftDelete marks sessionKey as deleted without removing data; reads
-	// (GetHistory / Query default) treat it as missing, but the row stays
-	// behind so Restore can undo the action. No-op if already deleted.
+	// SoftDelete marks sessionKey as deleted without removing data, so
+	// Restore can undo the action. Query leaves the session out by default,
+	// but History still returns it: a caller that must keep a soft-deleted
+	// conversation out of a run has to check for itself (Query with
+	// IncludeDeleted reports DeletedAt). No-op if already deleted.
 	SoftDelete(ctx context.Context, sessionKey string) error
 	// Restore clears the deletion timestamp set by SoftDelete. No-op if
 	// the session is not soft-deleted.

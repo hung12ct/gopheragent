@@ -78,3 +78,13 @@ func snapToSafeBoundary(msgs []Message, atIndex int) int {
 	}
 	return 0
 }
+
+// forkMessages returns a fork's history: the first atIndex messages of the
+// source as History returns them, cut back to a safe boundary. Callers take
+// atIndex from History, which may put the system prompt in front of the
+// stored messages; cutting the stored slice would land one message late.
+func forkMessages(stored []Message, prompt, version, behavior string, atIndex int) []Message {
+	view := withSystemPrompt(stored, composeSystemPrompt(prompt, version, behavior))
+	end := snapToSafeBoundary(view, atIndex)
+	return view[:end:end]
+}
