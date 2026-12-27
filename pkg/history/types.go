@@ -185,6 +185,10 @@ type ToolCall struct {
 	// back unchanged with it (for example Gemini's thought signature).
 	// Bounded by the provider (a few hundred bytes per call); nil otherwise.
 	ProviderMeta []byte `json:"provider_meta,omitempty"`
+	// ApprovalID is the key AgentLoop.Resume takes for this call, set by a
+	// loop with DeferApprovals. Unlike ID, which some providers repeat in
+	// later turns, it is never reused. It is not sent to the provider.
+	ApprovalID string `json:"approval_id,omitempty"`
 }
 
 // Session represents a chat session with its full message history.

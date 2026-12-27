@@ -12,7 +12,7 @@ import (
 )
 
 // Resume answers approvals that a DeferApprovals run left pending and
-// continues that run. decisions maps a pending call's ID (the
+// continues that run. decisions maps a pending approval's ID (the
 // ActionRequiredEvent.ID, or PendingToolCall.ID from PendingApprovals) to
 // approve (true) or deny (false).
 //
@@ -34,15 +34,16 @@ import (
 // run ends with ErrUnknownApproval (ErrNothingToResume once nothing is
 // pending) and applies none of its decisions.
 //
-// Some providers repeat a call ID in a later turn. An answer delivered twice,
-// the second time after the session has moved on, can then name a new call, so
-// drop repeated deliveries before calling Resume or ResumeWithResults.
+// Approval IDs are never reused, so an answer delivered twice is refused the
+// second time, however late it comes. The exception is a turn saved without
+// DeferApprovals or by a version before v0.53.0: its calls go by the model's
+// ID, which some providers repeat.
 func (al *AgentLoop) Resume(ctx context.Context, sessionKey string, decisions map[string]bool) (iter.Seq[StreamEvent], error) {
 	return resumeWith(ctx, al, sessionKey, decisions, func(st *iterationState, m map[string]bool) { st.decisions = m })
 }
 
 // ResumeWithResults is Resume for calls whose result comes from outside: it
-// maps a pending call's ID to the text the model reads as that call's result.
+// maps a pending approval's ID to the text the model reads as that call's result.
 // The tool itself does not run. Use it for a question to a person ("which
 // address?") or for work the host did on its own. OnToolResult sees the text
 // as it would the tool's, with no structured value.
@@ -74,14 +75,14 @@ func resumeWith[T any](ctx context.Context, al *AgentLoop, sessionKey string, gi
 	}
 	open := al.approvalsIn(WithSessionKey(ctx, sessionKey), existing[idx:])
 	for id := range given {
-		if !containsCallID(open, id) {
+		if !containsApproval(open, id) {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownApproval, id)
 		}
 	}
 
-	// Another run may finish between this check and the session lock.
-	// Providers can repeat a call ID between turns, so the turn has to be the
-	// same one, too.
+	// Another run may finish between this check and the session lock. A call
+	// without an ApprovalID goes by the model's ID, which can repeat, so the
+	// turn has to be the same one, too.
 	asked := existing[idx].ToolCalls
 	stillOpen := func(msgs []history.Message, i int, pending []PendingToolCall) error {
 		if len(given) == 0 {
@@ -89,7 +90,7 @@ func resumeWith[T any](ctx context.Context, al *AgentLoop, sessionKey string, gi
 		}
 		sameTurn := i == idx && slices.EqualFunc(msgs[i].ToolCalls, asked, sameCall)
 		for id := range given {
-			if !sameTurn || !containsCallID(pending, id) {
+			if !sameTurn || !containsApproval(pending, id) {
 				return fmt.Errorf("%w: %q was answered or replaced meanwhile", ErrUnknownApproval, id)
 			}
 		}
@@ -111,6 +112,9 @@ func resumeWith[T any](ctx context.Context, al *AgentLoop, sessionKey string, gi
 // duplicates share the leader's decision). Use it after a restart to ask
 // the user again, or to route an incoming reply to Resume instead of Run.
 //
+// The ID of each is the key for Resume, as in ActionRequiredEvent, not the
+// model's tool call ID that history.Message.ToolCallID holds.
+//
 // ArgsJSON has its <output_of:...> references resolved, as the call would
 // run. A call that refers to another call still without a result is left
 // out: its arguments are not known yet, and it asks once they are.
@@ -130,7 +134,8 @@ func (al *AgentLoop) PendingApprovals(ctx context.Context, sessionKey string) ([
 // assistant message that made the calls and the results so far. It walks the
 // same waves as executeToolWaves, with references resolved and duplicates
 // folded wave by wave, so it names exactly the calls execution would ask
-// about; calls the gate would not stop are left out.
+// about; calls the gate would not stop are left out. The ID of each is the
+// key for Resume, as in ActionRequiredEvent, not the model's tool call ID.
 func (al *AgentLoop) approvalsIn(ctx context.Context, turn []history.Message) []PendingToolCall {
 	calls := pendingCallsOf(turn[0])
 	ws := seededWaveState(turn[1:], len(calls))
@@ -141,6 +146,7 @@ func (al *AgentLoop) approvalsIn(ctx context.Context, turn []history.Message) []
 		leaders, _ := al.splitGatedDuplicates(ctx, nil, ready)
 		for _, tc := range leaders {
 			if al.needsApproval(ctx, tc) {
+				tc.ID = tc.approvalKey()
 				out = append(out, tc)
 			}
 		}
@@ -243,7 +249,7 @@ func pendingToolTurn(msgs []history.Message) (int, []PendingToolCall) {
 func pendingCallsOf(m history.Message) []PendingToolCall {
 	calls := make([]PendingToolCall, len(m.ToolCalls))
 	for i, tc := range m.ToolCalls {
-		calls[i] = PendingToolCall{ID: tc.ID, Name: tc.Name, ArgsJSON: tc.Arguments, ProviderMeta: tc.ProviderMeta}
+		calls[i] = PendingToolCall{ID: tc.ID, Name: tc.Name, ArgsJSON: tc.Arguments, ProviderMeta: tc.ProviderMeta, approvalID: tc.ApprovalID}
 	}
 	return calls
 }
@@ -282,14 +288,9 @@ func (al *AgentLoop) needsApproval(ctx context.Context, tc PendingToolCall) bool
 }
 
 func sameCall(a, b history.ToolCall) bool {
-	return a.ID == b.ID && a.Name == b.Name && a.Arguments == b.Arguments
+	return a.ID == b.ID && a.ApprovalID == b.ApprovalID && a.Name == b.Name && a.Arguments == b.Arguments
 }
 
-func containsCallID(calls []PendingToolCall, id string) bool {
-	for _, tc := range calls {
-		if tc.ID == id {
-			return true
-		}
-	}
-	return false
+func containsApproval(calls []PendingToolCall, key string) bool {
+	return slices.ContainsFunc(calls, func(tc PendingToolCall) bool { return tc.approvalKey() == key })
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +19,7 @@ import (
 
 // deferredLoop builds a DeferApprovals loop over sm whose ConfirmHITL fails
 // the test: a deferred gate must never block on it.
-func deferredLoop(t *testing.T, sm *history.InMemSessionManager, provider LLMProvider, toolList ...tools.Tool) *AgentLoop {
+func deferredLoop(t *testing.T, sm SessionManager, provider LLMProvider, toolList ...tools.Tool) *AgentLoop {
 	t.Helper()
 	reg := tools.NewRegistry()
 	for _, tl := range toolList {
@@ -46,6 +47,43 @@ func drain(seq iter.Seq[StreamEvent]) (ids []string, lastErr error) {
 	return ids, lastErr
 }
 
+// keyed replaces the model's call IDs in given, which the tests script, with
+// the approval IDs of the session's latest tool turn. Others stay as they are.
+func keyed[T any](t *testing.T, loop *AgentLoop, given map[string]T) map[string]T {
+	t.Helper()
+	msgs, err := loop.Sessions.History(context.Background(), "s1")
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	out := maps.Clone(given)
+	if idx, _ := pendingToolTurn(msgs); idx >= 0 {
+		for _, tc := range pendingCallsOf(msgs[idx]) {
+			if v, ok := given[tc.ID]; ok {
+				delete(out, tc.ID)
+				out[tc.approvalKey()] = v
+			}
+		}
+	}
+	return out
+}
+
+// callOf returns the model's ID of the call that approvalID names.
+func callOf(t *testing.T, loop *AgentLoop, approvalID string) string {
+	t.Helper()
+	msgs, err := loop.Sessions.History(context.Background(), "s1")
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	for _, m := range msgs {
+		for _, tc := range m.ToolCalls {
+			if tc.ApprovalID == approvalID {
+				return tc.ID
+			}
+		}
+	}
+	return "no call for " + approvalID
+}
+
 func toolTail(t *testing.T, sm *history.InMemSessionManager) []history.Message {
 	t.Helper()
 	msgs, err := sm.History(context.Background(), "s1")
@@ -68,7 +106,7 @@ func TestDeferApprovals_SuspendThenResumeAfterRestart(t *testing.T) {
 	if !errors.Is(err, ErrApprovalPending) {
 		t.Fatalf("terminal error = %v, want ErrApprovalPending", err)
 	}
-	if len(ids) != 1 || ids[0] != "c1" {
+	if len(ids) != 1 || callOf(t, first, ids[0]) != "c1" {
 		t.Fatalf("ActionRequired IDs = %v, want [c1]", ids)
 	}
 	if wipe.runs.Load() != 0 || read.runs.Load() != 1 {
@@ -78,10 +116,10 @@ func TestDeferApprovals_SuspendThenResumeAfterRestart(t *testing.T) {
 	// A fresh loop over the same store stands in for a restarted process.
 	second := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{{Content: "wiped"}}}, wipe, read)
 	pending, err := second.PendingApprovals(context.Background(), "s1")
-	if err != nil || len(pending) != 1 || pending[0].ID != "c1" {
-		t.Fatalf("PendingApprovals = %v, %v; want [c1]", pending, err)
+	if err != nil || len(pending) != 1 || pending[0].ID != ids[0] {
+		t.Fatalf("PendingApprovals = %v, %v; want %v", pending, err, ids)
 	}
-	seq, err := second.Resume(context.Background(), "s1", map[string]bool{"c1": true})
+	seq, err := second.Resume(context.Background(), "s1", keyed(t, second, map[string]bool{"c1": true}))
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
@@ -113,10 +151,10 @@ func TestDeferApprovals_ResumeDenyAndUnknownID(t *testing.T) {
 		t.Fatalf("terminal error = %v, want ErrApprovalPending", err)
 	}
 
-	if _, err := loop.Resume(context.Background(), "s1", map[string]bool{"nope": true}); !errors.Is(err, ErrUnknownApproval) {
+	if _, err := loop.Resume(context.Background(), "s1", keyed(t, loop, map[string]bool{"nope": true})); !errors.Is(err, ErrUnknownApproval) {
 		t.Fatalf("unknown ID error = %v, want ErrUnknownApproval", err)
 	}
-	seq, err := loop.Resume(context.Background(), "s1", map[string]bool{"c1": false})
+	seq, err := loop.Resume(context.Background(), "s1", keyed(t, loop, map[string]bool{"c1": false}))
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
@@ -152,11 +190,11 @@ func TestDeferApprovals_DependentWaveWaitsForResume(t *testing.T) {
 	}
 	// c2 is pending but ungated: a decision for it would be ignored, so it
 	// must be rejected rather than let the call run "denied".
-	if _, err := loop.Resume(context.Background(), "s1", map[string]bool{"c2": false}); !errors.Is(err, ErrUnknownApproval) {
+	if _, err := loop.Resume(context.Background(), "s1", keyed(t, loop, map[string]bool{"c2": false})); !errors.Is(err, ErrUnknownApproval) {
 		t.Fatalf("decision for ungated call: err = %v, want ErrUnknownApproval", err)
 	}
 
-	seq, err := loop.Resume(context.Background(), "s1", map[string]bool{"c1": true})
+	seq, err := loop.Resume(context.Background(), "s1", keyed(t, loop, map[string]bool{"c1": true}))
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
@@ -183,19 +221,19 @@ func TestDeferApprovals_PartialDecisionsSuspendAgain(t *testing.T) {
 		t.Fatalf("first run: ids=%v err=%v", ids, err)
 	}
 
-	seq, err := loop.Resume(context.Background(), "s1", map[string]bool{"c1": true})
+	seq, err := loop.Resume(context.Background(), "s1", keyed(t, loop, map[string]bool{"c1": true}))
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
 	ids, err := drain(seq)
-	if !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "c2" {
+	if !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || callOf(t, loop, ids[0]) != "c2" {
 		t.Fatalf("partial resume: ids=%v err=%v, want [c2] and ErrApprovalPending", ids, err)
 	}
 	if wipe.runs.Load() != 1 {
 		t.Fatalf("wipe ran %d times, want 1", wipe.runs.Load())
 	}
 	pending, _ := loop.PendingApprovals(context.Background(), "s1")
-	if len(pending) != 1 || pending[0].ID != "c2" {
+	if len(pending) != 1 || callOf(t, loop, pending[0].ID) != "c2" {
 		t.Fatalf("PendingApprovals = %v, want [c2]", pending)
 	}
 }
@@ -254,14 +292,14 @@ func TestDeferApprovals_CallGatedByAResolvedReference(t *testing.T) {
 
 	// c3 matches the rule too, but nobody can judge it before c2 has run.
 	pending, err := loop.PendingApprovals(ctx, "s1")
-	if err != nil || len(pending) != 1 || pending[0].ID != "c2" || pending[0].ArgsJSON != `{"path":"/etc/passwd"}` {
+	if err != nil || len(pending) != 1 || callOf(t, loop, pending[0].ID) != "c2" || pending[0].ArgsJSON != `{"path":"/etc/passwd"}` {
 		t.Fatalf("PendingApprovals = %+v, %v; want c2 with its resolved path", pending, err)
 	}
-	seq, err := loop.Resume(ctx, "s1", map[string]bool{"c2": true})
+	seq, err := loop.Resume(ctx, "s1", keyed(t, loop, map[string]bool{"c2": true}))
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	if ids, err := drain(seq); !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "c3" {
+	if ids, err := drain(seq); !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || callOf(t, loop, ids[0]) != "c3" {
 		t.Fatalf("after c2: ids=%v err=%v, want c3 to ask now", ids, err)
 	}
 	if write.runs.Load() != 1 {
@@ -310,14 +348,14 @@ func TestDeferApprovals_DuplicateAcrossWavesStaysResumable(t *testing.T) {
 		{Content: "done"},
 	}}, find, write)
 	ids, err := drain(loop.RunText(ctx, "s1", "go"))
-	if !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "a" {
+	if !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || callOf(t, loop, ids[0]) != "a" {
 		t.Fatalf("run asked for %v, err=%v; want [a]", ids, err)
 	}
 	pending, err := loop.PendingApprovals(ctx, "s1")
 	if err != nil || len(pending) != 2 {
 		t.Fatalf("PendingApprovals = %+v, %v; want a and b", pending, err)
 	}
-	seq, err := loop.Resume(ctx, "s1", map[string]bool{"a": true, "b": true})
+	seq, err := loop.Resume(ctx, "s1", keyed(t, loop, map[string]bool{"a": true, "b": true}))
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
@@ -345,7 +383,7 @@ func TestDeferApprovals_ResumeRunsTheApprovedArguments(t *testing.T) {
 			shown = p.Args
 		}
 	}
-	seq, err := loop.Resume(ctx, "s1", map[string]bool{"w": true})
+	seq, err := loop.Resume(ctx, "s1", keyed(t, loop, map[string]bool{"w": true}))
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
@@ -383,19 +421,19 @@ func TestResumeWithResults_AnswerBecomesTheToolResult(t *testing.T) {
 		t.Fatalf("terminal error = %v, want ErrApprovalPending", err)
 	}
 
-	if _, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"nope": "x"}); !errors.Is(err, ErrUnknownApproval) {
+	if _, err := loop.ResumeWithResults(ctx, "s1", keyed(t, loop, map[string]string{"nope": "x"})); !errors.Is(err, ErrUnknownApproval) {
 		t.Fatalf("unknown ID error = %v, want ErrUnknownApproval", err)
 	}
 	// Answering one call leaves the other waiting, without asking the model.
-	seq, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "12 Lê Lợi"})
+	seq, err := loop.ResumeWithResults(ctx, "s1", keyed(t, loop, map[string]string{"c1": "12 Lê Lợi"}))
 	if err != nil {
 		t.Fatalf("ResumeWithResults: %v", err)
 	}
 	ids, err := drain(seq)
-	if !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "c2" {
+	if !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || callOf(t, loop, ids[0]) != "c2" {
 		t.Fatalf("ids = %v, err = %v; want c2 still pending", ids, err)
 	}
-	seq, err = loop.Resume(ctx, "s1", map[string]bool{"c2": true})
+	seq, err = loop.Resume(ctx, "s1", keyed(t, loop, map[string]bool{"c2": true}))
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
@@ -434,7 +472,7 @@ func TestResumeWithResults_PolicyAndCache(t *testing.T) {
 			t.Fatalf("terminal error = %v, want ErrApprovalPending", err)
 		}
 		loop.Permissions = policy
-		seq, err := loop.ResumeWithResults(context.Background(), "s1", map[string]string{"c1": ""})
+		seq, err := loop.ResumeWithResults(context.Background(), "s1", keyed(t, loop, map[string]string{"c1": ""}))
 		if err == nil {
 			_, err = drain(seq)
 		}
@@ -505,11 +543,11 @@ func TestResumeWithResults_LaterWaveAnswerIsKept(t *testing.T) {
 	if _, err := drain(loop.RunText(ctx, "s1", "go")); !errors.Is(err, ErrApprovalPending) {
 		t.Fatalf("terminal error = %v, want ErrApprovalPending", err)
 	}
-	seq, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"c2": "ANSWER"})
+	seq, err := loop.ResumeWithResults(ctx, "s1", keyed(t, loop, map[string]string{"c2": "ANSWER"}))
 	if err != nil {
 		t.Fatalf("ResumeWithResults: %v", err)
 	}
-	if ids, err := drain(seq); !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "c1" {
+	if ids, err := drain(seq); !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || callOf(t, loop, ids[0]) != "c1" {
 		t.Fatalf("ids = %v, err = %v; want only c1 pending", ids, err)
 	}
 	if got := contentOf(toolTail(t, sm), "c2"); got != "ANSWER" {
@@ -521,7 +559,7 @@ func TestResumeWithResults_LaterWaveAnswerIsKept(t *testing.T) {
 	if len(after.args) != 0 {
 		t.Fatalf("a call behind the open approval ran: %q", after.args)
 	}
-	seq, err = loop.Resume(ctx, "s1", map[string]bool{"c1": true})
+	seq, err = loop.Resume(ctx, "s1", keyed(t, loop, map[string]bool{"c1": true}))
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
@@ -548,7 +586,7 @@ func TestResumeWithResults_EqualAnswersAreNotALoop(t *testing.T) {
 		if !errors.Is(err, ErrApprovalPending) {
 			t.Fatalf("before answer %d: err = %v, want ErrApprovalPending", i, err)
 		}
-		seq, rerr := loop.ResumeWithResults(ctx, "s1", map[string]string{fmt.Sprintf("c%d", i): "yes"})
+		seq, rerr := loop.ResumeWithResults(ctx, "s1", keyed(t, loop, map[string]string{fmt.Sprintf("c%d", i): "yes"}))
 		if rerr != nil {
 			t.Fatalf("answer %d: %v", i, rerr)
 		}
@@ -575,9 +613,9 @@ func TestResume_StaleAnswerIsRefused(t *testing.T) {
 			}}, &sideEffectTool{name: "ask_user", confirm: true})
 			ctx := context.Background()
 			_, _ = drain(loop.RunText(ctx, "s1", "go"))
-			first, err1 := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "Hanoi"})
-			second, err2 := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "Hanoi"})
-			approve, err3 := loop.Resume(ctx, "s1", map[string]bool{"c1": true})
+			first, err1 := loop.ResumeWithResults(ctx, "s1", keyed(t, loop, map[string]string{"c1": "Hanoi"}))
+			second, err2 := loop.ResumeWithResults(ctx, "s1", keyed(t, loop, map[string]string{"c1": "Hanoi"}))
+			approve, err3 := loop.Resume(ctx, "s1", keyed(t, loop, map[string]bool{"c1": true}))
 			if err := errors.Join(err1, err2, err3); err != nil {
 				t.Fatal(err)
 			}
@@ -613,7 +651,7 @@ func TestResumeWithResults_AnswerSurvivesModeChanges(t *testing.T) {
 			loop.VerdictHooks = append(loop.VerdictHooks, func(_ context.Context, v Verdict) { last = v.Ruling })
 			ctx := context.Background()
 			_, _ = drain(loop.RunText(ctx, "s1", "go"))
-			seq, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "ANSWER"})
+			seq, err := loop.ResumeWithResults(ctx, "s1", keyed(t, loop, map[string]string{"c1": "ANSWER"}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -649,11 +687,11 @@ func TestResumeWithResults_RepeatThroughAnotherReference(t *testing.T) {
 		&sideEffectTool{name: "wipe", confirm: true}, &sideEffectTool{name: "ask_user", confirm: true})
 	ctx := context.Background()
 	_, _ = drain(loop.RunText(ctx, "s1", "go"))
-	seq, err := loop.ResumeWithResults(ctx, "s1", map[string]string{"c1": "ANS"})
+	seq, err := loop.ResumeWithResults(ctx, "s1", keyed(t, loop, map[string]string{"c1": "ANS"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ids, err := drain(seq); !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || ids[0] != "w" {
+	if ids, err := drain(seq); !errors.Is(err, ErrApprovalPending) || len(ids) != 1 || callOf(t, loop, ids[0]) != "w" {
 		t.Fatalf("ids = %v, err = %v; want only w pending", ids, err)
 	}
 	msgs := toolTail(t, sm)
@@ -676,21 +714,22 @@ func TestResume_KeepsItsOwnCopyOfTheMap(t *testing.T) {
 	}}, wipe, &sideEffectTool{name: "ask_user", confirm: true})
 	ctx := context.Background()
 	_, _ = drain(loop.RunText(ctx, "s1", "go"))
-	answers := map[string]string{"c1": "ANS"}
+	answers := keyed(t, loop, map[string]string{"c1": "ANS"})
 	seq, err := loop.ResumeWithResults(ctx, "s1", answers)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clear(answers)
-	if ids, _ := drain(seq); len(ids) != 1 || ids[0] != "c2" || contentOf(toolTail(t, sm), "c1") != "ANS" {
+	ids, _ := drain(seq)
+	if len(ids) != 1 || callOf(t, loop, ids[0]) != "c2" || contentOf(toolTail(t, sm), "c1") != "ANS" {
 		t.Fatalf("ids = %v, answer = %q", ids, contentOf(toolTail(t, sm), "c1"))
 	}
-	decisions := map[string]bool{"c2": false}
+	decisions := map[string]bool{ids[0]: false}
 	seq, err = loop.Resume(ctx, "s1", decisions)
 	if err != nil {
 		t.Fatal(err)
 	}
-	decisions["c2"] = true
+	decisions[ids[0]] = true
 	if _, err := drain(seq); err != nil || wipe.runs.Load() != 0 {
 		t.Fatalf("err = %v, runs = %d; a denied call must not run", err, wipe.runs.Load())
 	}
@@ -717,7 +756,7 @@ func TestResumeWithResults_SameQuestion(t *testing.T) {
 			ctx := context.Background()
 			_, err := drain(loop.RunText(ctx, "s1", "go"))
 			for i := 0; i < n && errors.Is(err, ErrApprovalPending); i++ {
-				seq, rerr := loop.ResumeWithResults(ctx, "s1", map[string]string{fmt.Sprintf("c%d", i): tc.answer(i)})
+				seq, rerr := loop.ResumeWithResults(ctx, "s1", keyed(t, loop, map[string]string{fmt.Sprintf("c%d", i): tc.answer(i)}))
 				if rerr != nil {
 					t.Fatalf("answer %d: %v", i, rerr)
 				}
@@ -727,5 +766,107 @@ func TestResumeWithResults_SameQuestion(t *testing.T) {
 				t.Fatalf("err = %v, want loop = %v", err, tc.loops)
 			}
 		})
+	}
+}
+
+// A provider that repeats call IDs must not let a late second delivery of an
+// approval run the next turn's call.
+func TestResume_LateRepeatIsRefused(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	wipe := &sideEffectTool{name: "wipe", confirm: true}
+	call := func(args string) LLMResult {
+		return LLMResult{ToolCalls: []PendingToolCall{{ID: "wipe", Name: "wipe", ArgsJSON: args}}}
+	}
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{call(`{"path":"tmp"}`), call(`{"path":"home"}`), {Content: "done"}}}, wipe)
+	ctx := context.Background()
+	first, _ := drain(loop.RunText(ctx, "s1", "go"))
+	if len(first) != 1 {
+		t.Fatalf("ids = %v, want one", first)
+	}
+	seq, err := loop.Resume(ctx, "s1", map[string]bool{first[0]: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := drain(seq)
+	if !errors.Is(err, ErrApprovalPending) || len(second) != 1 || second[0] == first[0] {
+		t.Fatalf("ids = %v after %v, err = %v; want a new ID", second, first, err)
+	}
+	for _, stale := range []string{first[0], "wipe"} {
+		if _, err := loop.Resume(ctx, "s1", map[string]bool{stale: true}); !errors.Is(err, ErrUnknownApproval) {
+			t.Fatalf("Resume(%q) = %v, want ErrUnknownApproval", stale, err)
+		}
+	}
+	if n := wipe.runs.Load(); n != 1 {
+		t.Fatalf("wipe ran %d times, want 1", n)
+	}
+	pending, err := loop.PendingApprovals(ctx, "s1")
+	if err != nil || len(pending) != 1 || pending[0].ID != second[0] {
+		t.Fatalf("PendingApprovals = %+v, %v; want ID %s", pending, err, second[0])
+	}
+}
+
+// The approval ID has to survive a restart: without it the call would fall
+// back to the model's ID.
+func TestResume_ApprovalIDSurvivesARestart(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	wipe := &sideEffectTool{name: "wipe", confirm: true}
+	var log verdictLog
+	start := func(turn LLMResult) *AgentLoop {
+		sm, err := history.NewFileSessionManager(dir, "sys")
+		if err != nil {
+			t.Fatal(err)
+		}
+		loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{turn}}, wipe)
+		WithVerdictHook(log.hook)(loop)
+		return loop
+	}
+	ids, _ := drain(start(LLMResult{ToolCalls: []PendingToolCall{{ID: "wipe", Name: "wipe", ArgsJSON: `{}`}}}).RunText(ctx, "s1", "go"))
+	if len(ids) != 1 || ids[0] == "wipe" {
+		t.Fatalf("ids = %v, want one approval ID", ids)
+	}
+
+	loop := start(LLMResult{Content: "done"})
+	if _, err := loop.Resume(ctx, "s1", map[string]bool{"wipe": true}); !errors.Is(err, ErrUnknownApproval) {
+		t.Fatalf("Resume by the model's ID = %v, want ErrUnknownApproval", err)
+	}
+	seq, err := loop.Resume(ctx, "s1", map[string]bool{ids[0]: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := drain(seq); err != nil || wipe.runs.Load() != 1 {
+		t.Fatalf("err = %v, runs = %d", err, wipe.runs.Load())
+	}
+	if len(log.seen) == 0 {
+		t.Fatal("no verdicts")
+	}
+	for _, v := range log.seen {
+		if v.PendingID != ids[0] {
+			t.Errorf("verdict %s has PendingID %q, want %q", v.Ruling, v.PendingID, ids[0])
+		}
+	}
+}
+
+// Turns saved before approval IDs existed are answered by the model's ID.
+func TestResume_TurnWithoutApprovalIDs(t *testing.T) {
+	sm := history.NewInMemSessionManager("sys")
+	wipe := &sideEffectTool{name: "wipe", confirm: true}
+	loop := deferredLoop(t, sm, &scriptProvider{turns: []LLMResult{{Content: "done"}}}, wipe)
+	ctx := context.Background()
+	if err := sm.SaveHistory(ctx, "s1", []history.Message{
+		{Role: "user", Content: "go"},
+		{Role: "assistant", ToolCalls: []history.ToolCall{{ID: "c1", Name: "wipe", Arguments: `{}`}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := loop.PendingApprovals(ctx, "s1")
+	if err != nil || len(pending) != 1 || pending[0].ID != "c1" {
+		t.Fatalf("PendingApprovals = %+v, %v", pending, err)
+	}
+	seq, err := loop.Resume(ctx, "s1", map[string]bool{"c1": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := drain(seq); err != nil || wipe.runs.Load() != 1 {
+		t.Fatalf("err = %v, runs = %d", err, wipe.runs.Load())
 	}
 }

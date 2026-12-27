@@ -185,7 +185,7 @@ var (
 	ErrNothingToResume = errors.New("agent: no pending tool calls to resume")
 
 	// ErrUnknownApproval is returned by AgentLoop.Resume and
-	// ResumeWithResults when a key is not a call ID that waits for approval.
+	// ResumeWithResults when a key is not the ID of an open approval.
 	// It ends the run instead when another run answered the call first.
 	ErrUnknownApproval = errors.New("agent: no pending tool call with this ID")
 )

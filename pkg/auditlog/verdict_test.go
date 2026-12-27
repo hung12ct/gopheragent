@@ -51,15 +51,16 @@ func TestAuditVerdicts_ApprovalGivenOnResume(t *testing.T) {
 		}
 		f.events = nil
 
-		if _, err := loop.PendingApprovals(actorCtx(), "s1"); err != nil {
-			t.Fatal(err)
+		pending, err := loop.PendingApprovals(actorCtx(), "s1")
+		if err != nil || len(pending) != 1 {
+			t.Fatalf("PendingApprovals = %+v, %v", pending, err)
 		}
 		if len(f.events) != 0 {
 			t.Fatalf("listing pending approvals decided nothing, yet recorded %+v", f.events)
 		}
 
 		approver := WithActor(context.Background(), Actor{TenantID: "acme", UserID: "boss"})
-		seq, err := loop.Resume(approver, "s1", map[string]bool{"1": approve})
+		seq, err := loop.Resume(approver, "s1", map[string]bool{pending[0].ID: approve})
 		if err != nil {
 			t.Fatal(err)
 		}

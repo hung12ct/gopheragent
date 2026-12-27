@@ -276,7 +276,7 @@ func (al *AgentLoop) executeToolCall(ctx context.Context, st *iterationState, ws
 
 	var cacheKey string
 	cacheOK := false
-	_, answered := st.answers[tCall.ID] // an answer holds for this call only
+	_, answered := st.answers[tCall.approvalKey()] // an answer holds for this call only
 	if al.Cache != nil && desc.Cacheable && !answered {
 		cacheOK = true
 		cacheKey = toolCacheKey(tCall.Name, tCall.ArgsJSON)
@@ -346,7 +346,7 @@ func (al *AgentLoop) gateToolCall(ctx context.Context, st *iterationState, ws *w
 	// did not register a concrete tool for it.
 	// A call answered through ResumeWithResults runs nothing, so plan mode
 	// lets it pass.
-	_, answered := st.answers[tCall.ID]
+	_, answered := st.answers[tCall.approvalKey()]
 	if (!answered || tCall.Name == ExitPlanModeToolName) && al.runPlanModeGate(ctx, st.sessionKey, st.streamChan, ws, tCall) {
 		return nil, tools.ToolDescriptor{}, false
 	}
@@ -434,7 +434,7 @@ type toolOutcome struct {
 func (al *AgentLoop) runToolBody(ctx context.Context, st *iterationState, tool tools.Tool, tCall PendingToolCall, callID string, sm *speculativeExec) toolOutcome {
 	toolCtx := al.toolCallContext(ctx, st, tCall.Name, callID)
 	var out toolOutcome
-	if answer, ok := st.answers[tCall.ID]; ok {
+	if answer, ok := st.answers[tCall.approvalKey()]; ok {
 		out.text = answer
 	} else if sm != nil {
 		// If the drainer speculatively started this call mid-stream, block
