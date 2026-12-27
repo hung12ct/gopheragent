@@ -132,7 +132,7 @@ Use Python to calculate compound interest: $10,000 at 7% for 30 years
 | `POST /api/approve` with `{"id": "...", "approved": true}` | Answer a pending approval; each one takes one answer |
 | `GET /api/memory?session_id=` | JSON list of all key/value pairs for a session |
 
-The server listens on `127.0.0.1` and refuses requests made by other web pages,
+The server listens on `127.0.0.1` and refuses requests made by other web pages (in browsers since 2023),
 since there is no login. Add authentication before exposing it.
 
 ## Swap the agent via env
