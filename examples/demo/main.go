@@ -301,9 +301,9 @@ func populateTasksFromPlan(ctx context.Context, sessionKey, plan string) {
 	sendToStream(ctx, agent.Event(agent.TaskListEvent{Tasks: items}))
 }
 
-// buildHITL returns a ConfirmFunc that emits an action_required event over
-// the session's active SSE stream and blocks until the user approves or
-// denies via POST /api/approve.
+// buildHITL returns a ConfirmFunc that emits an action_required event on
+// the stream of the page that started the run and blocks until the user
+// approves or denies via POST /api/approve.
 func buildHITL() agent.ConfirmFunc {
 	return func(ctx context.Context, toolName, argsJSON string) bool {
 		id, approved := awaitApproval(ctx, func(id string) {
