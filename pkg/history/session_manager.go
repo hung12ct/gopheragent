@@ -20,6 +20,10 @@ import (
 // named after its key, so keys must be valid relative file names. Where the
 // file system ignores case (the default on macOS and Windows), a key that
 // differs from a stored one only in case is refused instead of sharing its file.
+//
+// One process at a time may use a storage path: sessions are cached in memory,
+// so a second one would overwrite what the first saved. Share sessions between
+// processes with MySQLSessionManager.
 type FileSessionManager struct {
 	sessions        map[string]*Session
 	behaviors       map[string]string
