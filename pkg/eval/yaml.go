@@ -1,7 +1,10 @@
 package eval
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -49,8 +52,10 @@ type expectConfig struct {
 	Tools   *toolsConfig  `yaml:"tools"`
 	Answer  *answerConfig `yaml:"answer"`
 	NoError bool          `yaml:"no_error"`
-	HITL    *hitlConfig   `yaml:"hitl"`
-	Judge   *judgeConfig  `yaml:"judge"`
+	// FailsWith expects the run to fail with an error holding this text.
+	FailsWith string       `yaml:"fails_with"`
+	HITL      *hitlConfig  `yaml:"hitl"`
+	Judge     *judgeConfig `yaml:"judge"`
 }
 
 type hitlConfig struct {
@@ -119,17 +124,32 @@ func LoadSuite(path string, judge agent.LLMProvider) (Suite, error) {
 	return ParseSuiteBytes(path, data, judge)
 }
 
-// ParseSuiteBytes compiles suite YAML from bytes. Validation aggregates all
-// issues into a single SuiteValidationError.
+// ParseSuiteBytes compiles suite YAML from bytes. Unknown fields are refused, and
+// so is an expectation that any answer would meet: a typo must not turn a check
+// off. Validation aggregates all issues into a single SuiteValidationError.
 func ParseSuiteBytes(path string, data []byte, judge agent.LLMProvider) (Suite, error) {
-	var cfg SuiteConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	cfg, err := decodeSuite(data)
+	if err != nil {
 		return Suite{}, fmt.Errorf("eval: parse suite %q: %w", path, err)
 	}
 	if issues := validateSuite(&cfg, judge); len(issues) > 0 {
 		return Suite{}, &SuiteValidationError{Path: path, Issues: issues}
 	}
 	return compileSuite(&cfg, judge), nil
+}
+
+// decodeSuite decodes the one YAML document of a suite file.
+func decodeSuite(data []byte) (SuiteConfig, error) {
+	var cfg SuiteConfig
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		return cfg, err
+	}
+	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
+		return cfg, errors.New("more than one YAML document")
+	}
+	return cfg, nil
 }
 
 // validateSuite collects every problem in the parsed config.
@@ -141,6 +161,9 @@ func validateSuite(cfg *SuiteConfig, judge agent.LLMProvider) []string {
 	}
 	if s.PassRateThreshold < 0 || s.PassRateThreshold > 1 {
 		issues = append(issues, fmt.Sprintf("suite.pass_rate_threshold must be in [0,1], got %v", s.PassRateThreshold))
+	}
+	if s.Trials < 0 || s.Concurrency < 0 {
+		issues = append(issues, "suite.trials and suite.concurrency must not be negative")
 	}
 	checkDuration("suite.timeout", s.Timeout, &issues)
 	if len(s.Tasks) == 0 {
@@ -161,6 +184,12 @@ func validateTask(prefix string, t *taskConfig, judge agent.LLMProvider, seen ma
 		*issues = append(*issues, fmt.Sprintf("%s.id %q is duplicated", prefix, t.ID))
 	}
 	seen[t.ID] = true
+	if t.Trials < 0 {
+		*issues = append(*issues, prefix+".trials must not be negative")
+	}
+	if t.Pass.MinScore < 0 || t.Pass.MinScore > 1 {
+		*issues = append(*issues, fmt.Sprintf("%s.pass.min_score must be in [0,1], got %v", prefix, t.Pass.MinScore))
+	}
 	checkDuration(prefix+".timeout", t.Timeout, issues)
 	hasShorthand := t.Input != "" || t.Expect != nil
 	if hasShorthand && len(t.Turns) > 0 {
@@ -169,36 +198,34 @@ func validateTask(prefix string, t *taskConfig, judge agent.LLMProvider, seen ma
 	if !hasShorthand && len(t.Turns) == 0 {
 		*issues = append(*issues, prefix+": task has no turns (add input/expect or turns)")
 	}
-	if t.Expect != nil {
+	expects := t.Expect != nil
+	if expects {
 		validateExpect(prefix+".expect", t.Expect, judge, issues)
 	}
 	for i := range t.Turns {
 		if t.Turns[i].Expect != nil {
+			expects = true
 			validateExpect(fmt.Sprintf("%s.turns[%d].expect", prefix, i), t.Turns[i].Expect, judge, issues)
 		}
 	}
+	if !expects && (hasShorthand || len(t.Turns) > 0) {
+		*issues = append(*issues, prefix+": nothing is expected, so nothing would be checked (add an expect block)")
+	}
 }
 
-// validateExpect checks trajectory mode, regexes, and judge provider presence.
+// validateExpect checks that every block is well-formed and can fail.
 func validateExpect(prefix string, e *expectConfig, judge agent.LLMProvider, issues *[]string) {
-	if e.Tools != nil {
-		if _, ok := trajModes[e.Tools.Mode]; !ok {
-			*issues = append(*issues, fmt.Sprintf("%s.tools.mode %q is invalid (strict|in_order|unordered|subset|superset)", prefix, e.Tools.Mode))
-		}
-		for i, c := range e.Tools.Calls {
-			if c.Name == "" {
-				*issues = append(*issues, fmt.Sprintf("%s.tools.calls[%d].name is required", prefix, i))
-			}
-			if c.ArgsRegex != nil {
-				if c.ArgsRegex.Key == "" {
-					*issues = append(*issues, fmt.Sprintf("%s.tools.calls[%d].args_regex.key is required", prefix, i))
-				}
-				checkRegex(fmt.Sprintf("%s.tools.calls[%d].args_regex", prefix, i), c.ArgsRegex.Pattern, issues)
-			}
-		}
+	if *e == (expectConfig{}) {
+		*issues = append(*issues, prefix+" is empty")
 	}
-	if e.Answer != nil && e.Answer.Regex != "" {
-		checkRegex(prefix+".answer.regex", e.Answer.Regex, issues)
+	if e.Tools != nil {
+		validateTools(prefix+".tools", e.Tools, issues)
+	}
+	if e.Answer != nil {
+		validateAnswer(prefix+".answer", e.Answer, issues)
+	}
+	if e.NoError && e.FailsWith != "" {
+		*issues = append(*issues, prefix+": set only one of no_error / fails_with")
 	}
 	if e.HITL != nil {
 		if !e.HITL.Triggered && !e.HITL.None {
@@ -212,8 +239,61 @@ func validateExpect(prefix string, e *expectConfig, judge agent.LLMProvider, iss
 		if judge == nil {
 			*issues = append(*issues, prefix+".judge requires a provider — pass one to LoadSuite")
 		}
-		if e.Judge.Rubric == "" && len(e.Judge.Rubrics) == 0 {
+		if strings.TrimSpace(e.Judge.Rubric) == "" && len(e.Judge.Rubrics) == 0 {
 			*issues = append(*issues, prefix+".judge needs rubric or rubrics")
+		}
+		checkTexts(prefix+".judge.rubrics", e.Judge.Rubrics, issues)
+	}
+}
+
+// validateTools checks a trajectory's mode, calls and argument matchers.
+func validateTools(prefix string, tc *toolsConfig, issues *[]string) {
+	mode, ok := trajModes[tc.Mode]
+	if !ok {
+		*issues = append(*issues, fmt.Sprintf("%s.mode %q is invalid (strict|in_order|unordered|subset|superset)", prefix, tc.Mode))
+	} else if mode.acceptsAll(len(tc.Calls)) {
+		*issues = append(*issues, fmt.Sprintf("%s.calls is empty, which mode %s accepts for any run", prefix, tc.Mode))
+	}
+	for i, c := range tc.Calls {
+		at := fmt.Sprintf("%s.calls[%d]", prefix, i)
+		if c.Name == "" {
+			*issues = append(*issues, at+".name is required")
+		}
+		matchers := 0
+		for _, set := range []bool{c.ArgsExact != "", c.ArgsSubset != nil, c.ArgsRegex != nil} {
+			if set {
+				matchers++
+			}
+		}
+		if matchers > 1 {
+			*issues = append(*issues, at+": set only one of args_exact / args_subset / args_regex")
+		}
+		if c.ArgsRegex != nil {
+			if c.ArgsRegex.Key == "" {
+				*issues = append(*issues, at+".args_regex.key is required")
+			}
+			checkRegex(at+".args_regex", c.ArgsRegex.Pattern, issues)
+		}
+	}
+}
+
+// validateAnswer checks that an answer block sets something to look for.
+func validateAnswer(prefix string, a *answerConfig, issues *[]string) {
+	if len(a.Contains)+len(a.ContainsFold) == 0 && a.Regex == "" && a.Exact == "" {
+		*issues = append(*issues, prefix+" is empty")
+	}
+	checkTexts(prefix+".contains", a.Contains, issues)
+	checkTexts(prefix+".contains_fold", a.ContainsFold, issues)
+	if a.Regex != "" {
+		checkRegex(prefix+".regex", a.Regex, issues)
+	}
+}
+
+// checkTexts refuses blank entries, which every answer satisfies.
+func checkTexts(field string, vals []string, issues *[]string) {
+	for i, v := range vals {
+		if strings.TrimSpace(v) == "" {
+			*issues = append(*issues, fmt.Sprintf("%s[%d] is blank", field, i))
 		}
 	}
 }
@@ -222,7 +302,7 @@ func checkDuration(field, val string, issues *[]string) {
 	if val == "" {
 		return
 	}
-	if _, err := time.ParseDuration(val); err != nil {
+	if d, err := time.ParseDuration(val); err != nil || d < 0 {
 		*issues = append(*issues, fmt.Sprintf("%s %q is not a duration (e.g. 30s, 2m)", field, val))
 	}
 }
@@ -283,6 +363,9 @@ func compileGraders(e *expectConfig, judge agent.LLMProvider) []Grader {
 	if e.NoError {
 		gs = append(gs, NoError())
 	}
+	if e.FailsWith != "" {
+		gs = append(gs, FailsWith(e.FailsWith))
+	}
 	if e.HITL != nil {
 		if e.HITL.None {
 			gs = append(gs, NoHITL())
@@ -309,7 +392,7 @@ func compileTrajectory(tc *toolsConfig) Grader {
 	})
 }
 
-// compileArgMatcher picks a matcher by precedence: exact > subset > regex.
+// compileArgMatcher builds the one matcher a call sets.
 func compileArgMatcher(c callConfig) ArgMatcher {
 	switch {
 	case c.ArgsExact != "":

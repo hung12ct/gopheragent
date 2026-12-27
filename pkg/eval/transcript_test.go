@@ -7,6 +7,7 @@ import (
 
 	"github.com/hung12ct/gopheragent/pkg/agent"
 	"github.com/hung12ct/gopheragent/pkg/history"
+	"github.com/hung12ct/gopheragent/pkg/llm/llmfake"
 )
 
 // stubTarget yields a fixed sequence of events, ignoring its inputs. It
@@ -143,6 +144,20 @@ func TestCaptureMaxItersSurvivesTrailingError(t *testing.T) {
 	}
 	if tr.Err == nil {
 		t.Fatalf("expected Err to be recorded")
+	}
+}
+
+func TestCaptureMaxItersFromLoop(t *testing.T) {
+	// A real loop that never stops calling tools ends on MaxIters.
+	call := llmfake.Turn{ToolCalls: []agent.PendingToolCall{{ID: "c", Name: "get_weather", ArgsJSON: `{}`}}}
+	target, err := loopFactory(call)(context.Background(), "", 1)
+	if err != nil {
+		t.Fatalf("factory: %v", err)
+	}
+	target.(loopTarget).loop.MaxIters = 1
+	tr := Capture(context.Background(), target, "k", history.Message{Role: "user", Content: "go"}, CaptureOptions{})
+	if tr.TerminatedBy != "max_iters" {
+		t.Fatalf("terminated = %q, want max_iters", tr.TerminatedBy)
 	}
 }
 

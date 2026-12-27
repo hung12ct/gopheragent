@@ -2,11 +2,10 @@ package eval
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"sync"
 	"time"
-
-	"github.com/hung12ct/gopheragent/pkg/history"
 )
 
 // Runner executes a Suite against targets built by NewTarget.
@@ -29,15 +28,16 @@ type Runner struct {
 
 // RunSuite executes every (task, trial) pair with bounded concurrency and
 // returns the aggregated report. The returned error covers harness failures
-// only (nil factory, empty suite); task and grader failures live in the
-// report. Grader panics are recovered into Grade.Err. A cancelled ctx leaves
-// later trials marked ctx-terminated but still emits a partial report.
+// only (nil factory, a suite without tasks, a task without turns or a unique ID); task and grader failures live in the
+// report. Grader panics are recovered into Grade.Err, which makes the task
+// an error. A cancelled ctx makes the trials it cut short errors but still
+// emits a full report.
 func (r *Runner) RunSuite(ctx context.Context, s Suite) (*SuiteReport, error) {
 	if r.NewTarget == nil {
 		return nil, fmt.Errorf("eval: RunSuite: NewTarget factory is nil")
 	}
-	if len(s.Tasks) == 0 {
-		return nil, fmt.Errorf("eval: RunSuite: suite %q has no tasks", s.Name)
+	if err := s.validate(); err != nil {
+		return nil, fmt.Errorf("eval: RunSuite: %w", err)
 	}
 	start := time.Now()
 	results := make([][]TrialReport, len(s.Tasks))
@@ -84,137 +84,110 @@ func (r *Runner) dispatch(ctx context.Context, s Suite, results [][]TrialReport)
 }
 
 // runTrial executes one trial: build a fresh target, run every turn on a
-// shared session, grade each turn, and combine into a TrialReport.
+// shared session, then grade the turns and combine them into a TrialReport.
+// Grading waits for the last turn, so a slow judge takes no time from the agent.
 func (r *Runner) runTrial(ctx context.Context, s Suite, task Task, trial int) TrialReport {
-	out := TrialReport{TaskID: task.ID, Trial: trial, Pass: true, TerminatedBy: "done"}
-	trialCtx := ctx
-	if to := effectiveTimeout(task, s); to > 0 {
-		var cancel context.CancelFunc
-		trialCtx, cancel = context.WithTimeout(ctx, to)
-		defer cancel()
-	}
-	target, err := r.NewTarget(trialCtx, task.ID, trial)
+	out := TrialReport{TaskID: task.ID, Trial: trial, TerminatedBy: "done"}
+	timeout := effectiveTimeout(task, s)
+	transcripts, err := r.runTurns(ctx, task, trial, timeout)
 	if err != nil {
-		out.Pass = false
-		out.Error = fmt.Sprintf("factory: %v", err)
-		return out
+		out.Error = err.Error()
 	}
-	sessionKey := fmt.Sprintf("eval/%s/%s/trial-%d", s.Name, task.ID, trial)
+	for i, tr := range transcripts {
+		out.addTurn(tr)
+		out.Turns[i].grade(ctx, tr, task.Turns[i].Graders, task.Policy, timeout)
+	}
+	out.settle()
+	return out
+}
+
+// runTurns runs a trial's turns within timeout. The transcripts it returns
+// with an error are those of the turns that did run.
+func (r *Runner) runTurns(ctx context.Context, task Task, trial int, timeout time.Duration) ([]*Transcript, error) {
+	ctx, cancel := withTimeout(ctx, timeout)
+	defer cancel()
+	target, err := r.NewTarget(ctx, task.ID, trial)
+	if err != nil {
+		return nil, fmt.Errorf("factory: %w", err)
+	}
+	// Random, so that no trial goes on with an earlier run's conversation in a
+	// store that outlives the run, and free of characters a store may refuse.
+	sessionKey := "eval-" + rand.Text()
+	out := make([]*Transcript, 0, len(task.Turns))
 	for i, turn := range task.Turns {
-		msg := turn.Input
-		if msg.Role == "" {
-			msg.Role = "user"
+		if err := ctx.Err(); err != nil {
+			return out, fmt.Errorf("stopped before turn %d of %d: %w", i, len(task.Turns), err)
 		}
-		tr := Capture(trialCtx, target, sessionKey, msg, r.Capture)
+		tr := Capture(ctx, target, sessionKey, turn.message(), r.Capture)
 		tr.TaskID, tr.Trial, tr.TurnIndex = task.ID, trial, i
 		if r.OnTranscript != nil {
 			r.OnTranscript(tr)
 		}
-		turnRep := gradeTurn(trialCtx, i, msg, tr, turn.Graders, task.Policy)
-		out.Turns = append(out.Turns, turnRep)
-		out.Usage.PromptTokens += tr.Usage.PromptTokens
-		out.Usage.CompletionTokens += tr.Usage.CompletionTokens
-		out.Usage.TotalTokens += tr.Usage.TotalTokens
-		out.Usage.CacheReadTokens += tr.Usage.CacheReadTokens
-		out.Usage.CacheWriteTokens += tr.Usage.CacheWriteTokens
-		out.CostUSD += tr.CostUSD
-		out.Latency += tr.Latency
-		out.TerminatedBy = tr.TerminatedBy
-		if !turnRep.Pass {
-			out.Pass = false
-		}
+		out = append(out, tr)
 	}
-	return out
+	return out, nil
 }
 
-// gradeTurn runs a turn's graders (panic-safe) and applies the pass policy.
-func gradeTurn(ctx context.Context, idx int, msg history.Message, tr *Transcript, graders []Grader, policy PassPolicy) TurnReport {
-	rep := TurnReport{TurnIndex: idx, Input: msg.Content, FinalAnswer: tr.FinalAnswer, ToolCalls: tr.ToolCalls}
+// grade runs a turn's graders (panic-safe), which together get timeout, and
+// applies the pass policy.
+func (r *TurnReport) grade(ctx context.Context, tr *Transcript, graders []Grader, policy PassPolicy, timeout time.Duration) {
+	ctx, cancel := withTimeout(ctx, timeout)
+	defer cancel()
 	for _, g := range graders {
-		rep.Grades = append(rep.Grades, safeGrade(ctx, g, tr))
+		r.Grades = append(r.Grades, safeGrade(ctx, g, tr))
 	}
-	rep.Pass = gradesPass(rep.Grades, policy)
-	return rep
+	r.Outcome = turnOutcome(r.Grades, tr, policy)
+	r.Pass = r.Outcome == OutcomePassed
 }
 
-// safeGrade calls a grader, converting a panic into a Grade carrying Err.
+// withTimeout is context.WithTimeout, where a timeout of 0 means none.
+func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+// safeGrade calls a grader, converting a panic into a Grade carrying Err, and
+// keeps the text of an Err for reports.
 func safeGrade(ctx context.Context, g Grader, tr *Transcript) (grade Grade) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			grade = Grade{Grader: g.Name(), Err: fmt.Errorf("eval: grader %s panicked: %v", g.Name(), rec)}
 		}
+		if grade.Err != nil {
+			grade.Pass, grade.ErrMessage = false, grade.Err.Error()
+		}
 	}()
 	return g.Grade(ctx, tr)
-}
-
-// gradesPass applies a PassPolicy to one turn's grades. Unknown and errored
-// grades are excluded from the decision (Anthropic's "unknown" escape hatch);
-// a turn with no decisive grades passes vacuously.
-func gradesPass(grades []Grade, policy PassPolicy) bool {
-	var scored []Grade
-	for _, g := range grades {
-		if g.Unknown || g.Err != nil {
-			continue
-		}
-		scored = append(scored, g)
-	}
-	if len(scored) == 0 {
-		return true
-	}
-	if policy.MinScore > 0 {
-		var sum float64
-		for _, g := range scored {
-			sum += g.Score
-		}
-		return sum/float64(len(scored)) >= policy.MinScore
-	}
-	for _, g := range scored {
-		if !g.Pass {
-			return false
-		}
-	}
-	return true
-}
-
-// aggregateTask folds a task's trials into a TaskReport, computing pass@k /
-// pass^k and the policy-selected Pass.
-func aggregateTask(task Task, trials []TrialReport) TaskReport {
-	rep := TaskReport{TaskID: task.ID, Trials: trials, PassAllK: len(trials) > 0}
-	for _, tr := range trials {
-		if tr.Pass {
-			rep.PassAtK = true
-		} else {
-			rep.PassAllK = false
-		}
-	}
-	if task.Policy.AllTrials {
-		rep.Pass = rep.PassAllK
-	} else {
-		rep.Pass = rep.PassAtK
-	}
-	return rep
 }
 
 // summarize rolls up task reports into a Summary.
 func summarize(tasks []TaskReport, threshold float64, dur time.Duration) Summary {
 	sum := Summary{Tasks: len(tasks), Duration: dur}
 	for _, t := range tasks {
-		if t.Pass {
+		switch t.Outcome {
+		case OutcomePassed:
 			sum.Passed++
-		} else {
+		case OutcomeInconclusive:
+			sum.Inconclusive++
+		case OutcomeError:
+			sum.Errored++
+		default:
 			sum.Failed++
 		}
 		for _, tr := range t.Trials {
-			sum.TotalUsage.PromptTokens += tr.Usage.PromptTokens
-			sum.TotalUsage.CompletionTokens += tr.Usage.CompletionTokens
-			sum.TotalUsage.TotalTokens += tr.Usage.TotalTokens
-			sum.TotalUsage.CacheReadTokens += tr.Usage.CacheReadTokens
-			sum.TotalUsage.CacheWriteTokens += tr.Usage.CacheWriteTokens
+			addUsage(&sum.TotalUsage, tr.Usage)
 			sum.TotalCostUSD += tr.CostUSD
+			for _, turn := range tr.Turns {
+				for _, g := range turn.Grades {
+					addUsage(&sum.JudgeUsage, g.Usage)
+				}
+			}
 		}
 	}
-	if sum.Tasks > 0 {
-		sum.PassRate = float64(sum.Passed) / float64(sum.Tasks)
+	if decided := sum.Tasks - sum.Inconclusive; decided > 0 {
+		sum.PassRate = float64(sum.Passed) / float64(decided)
 	}
 	if threshold > 0 && sum.PassRate < threshold {
 		sum.BelowThreshold = true

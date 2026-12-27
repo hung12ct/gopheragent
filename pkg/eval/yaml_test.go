@@ -2,6 +2,8 @@ package eval
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -136,6 +138,57 @@ suite:
 	}
 	if len(s.Tasks[0].Turns[0].Graders) != 1 {
 		t.Fatalf("expected a judge grader")
+	}
+}
+
+func TestLoadSuiteRefusesChecksThatCannotFail(t *testing.T) {
+	cases := []struct{ name, task, want string }{
+		{"misspelt field", `expect: { anser: { contains: ["x"] } }`, "anser"},
+		{"no expect", `trials: 1`, "nothing is expected"},
+		{"empty expect", `expect: {}`, "expect is empty"},
+		{"empty answer", `expect: { answer: {} }`, "answer is empty"},
+		{"blank contains", `expect: { answer: { contains: [""] } }`, "contains[0] is blank"},
+		{"blank rubric", `expect: { judge: { rubrics: ["ok", " "] } }`, "rubrics[1] is blank"},
+		{"in_order without calls", `expect: { tools: { mode: in_order } }`, "calls is empty"},
+		{"subset without calls", `expect: { tools: { mode: subset, calls: [] } }`, "calls is empty"},
+		{"two matchers", `expect: { tools: { mode: strict, calls: [{ name: t, args_exact: "{}", args_subset: { a: 1 } }] } }`, "only one of args_exact"},
+		{"min_score range", "pass: { min_score: 80 }", "min_score"},
+		{"negative timeout", "timeout: -5s", "timeout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			y := "suite:\n  name: s\n  tasks:\n    - id: a\n      input: x\n      " + tc.task + "\n"
+			_, err := ParseSuiteBytes("c.yaml", []byte(y), &llmfake.ScriptedProvider{})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	noTools := "suite:\n  name: s\n  tasks:\n    - id: a\n      input: x\n      expect: { tools: { mode: superset } }\n"
+	if _, err := ParseSuiteBytes("n.yaml", []byte(noTools), nil); err != nil {
+		t.Fatalf("superset without calls (no tool may run) should load: %v", err)
+	}
+	if _, err := ParseSuiteBytes("d.yaml", []byte(noTools+"---\nsuite: {}\n"), nil); err == nil {
+		t.Fatal("a second YAML document should be refused")
+	}
+	var ve *SuiteValidationError
+	if _, err := ParseSuiteBytes("e.yaml", nil, nil); !errors.As(err, &ve) {
+		t.Fatalf("empty file: err = %v, want a validation error", err)
+	}
+}
+
+func TestLoadSuiteFailsWith(t *testing.T) {
+	y := "suite:\n  name: s\n  tasks:\n    - id: a\n      input: x\n      expect: { fails_with: \"budget\"%s }\n"
+	s, err := ParseSuiteBytes("f.yaml", fmt.Appendf(nil, y, ""), nil)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	g := s.Tasks[0].Turns[0].Graders[0].Grade(context.Background(), &Transcript{Err: errors.New("budget spent")})
+	if !g.Pass || !g.AcceptsError {
+		t.Fatalf("grade = %+v", g)
+	}
+	if _, err := ParseSuiteBytes("f.yaml", fmt.Appendf(nil, y, ", no_error: true"), nil); err == nil {
+		t.Fatal("no_error with fails_with should fail validation")
 	}
 }
 

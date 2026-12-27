@@ -14,6 +14,7 @@ type junitTestsuites struct {
 	Name     string           `xml:"name,attr"`
 	Tests    int              `xml:"tests,attr"`
 	Failures int              `xml:"failures,attr"`
+	Errors   int              `xml:"errors,attr"`
 	Skipped  int              `xml:"skipped,attr"`
 	Time     float64          `xml:"time,attr"`
 	Suites   []junitTestsuite `xml:"testsuite"`
@@ -23,6 +24,7 @@ type junitTestsuite struct {
 	Name     string          `xml:"name,attr"`
 	Tests    int             `xml:"tests,attr"`
 	Failures int             `xml:"failures,attr"`
+	Errors   int             `xml:"errors,attr"`
 	Skipped  int             `xml:"skipped,attr"`
 	Time     float64         `xml:"time,attr"`
 	Cases    []junitTestcase `xml:"testcase"`
@@ -31,11 +33,12 @@ type junitTestsuite struct {
 type junitTestcase struct {
 	Name    string        `xml:"name,attr"`
 	Time    float64       `xml:"time,attr"`
-	Failure *junitFailure `xml:"failure,omitempty"`
+	Failure *junitProblem `xml:"failure,omitempty"`
+	Error   *junitProblem `xml:"error,omitempty"`
 	Skipped *junitSkipped `xml:"skipped,omitempty"`
 }
 
-type junitFailure struct {
+type junitProblem struct {
 	Message string `xml:"message,attr"`
 	Body    string `xml:",chardata"`
 }
@@ -44,25 +47,30 @@ type junitSkipped struct {
 	Message string `xml:"message,attr,omitempty"`
 }
 
-// WriteJUnit writes the report as JUnit XML: one testcase per task, a
-// <failure> carrying the failing grade reasons, and <skipped> for tasks whose
-// graders were all inconclusive (judge returned unknown).
+// WriteJUnit writes the report as JUnit XML: one testcase per task, with a
+// <failure>, <error> or (for an inconclusive task) <skipped> saying why it
+// did not pass.
 func WriteJUnit(w io.Writer, rep *SuiteReport) error {
 	suite := junitTestsuite{Name: rep.Suite, Tests: len(rep.Tasks), Time: rep.Summary.Duration.Seconds()}
 	for _, task := range rep.Tasks {
 		tc := junitTestcase{Name: task.TaskID, Time: taskSeconds(task)}
-		switch {
-		case task.Pass && hasOnlyUnknownGrades(task):
-			tc.Skipped = &junitSkipped{Message: "judge inconclusive"}
+		detail := sanitizeXML(strings.Join(problems(task), "\n"))
+		switch task.Outcome {
+		case OutcomePassed:
+		case OutcomeInconclusive:
+			tc.Skipped = &junitSkipped{Message: "inconclusive: " + detail}
 			suite.Skipped++
-		case !task.Pass:
-			tc.Failure = &junitFailure{Message: sanitizeXML(failureSummary(task)), Body: sanitizeXML(failureDetail(task))}
+		case OutcomeError:
+			tc.Error = &junitProblem{Message: passedTrials(task), Body: detail}
+			suite.Errors++
+		default:
+			tc.Failure = &junitProblem{Message: passedTrials(task), Body: detail}
 			suite.Failures++
 		}
 		suite.Cases = append(suite.Cases, tc)
 	}
 	doc := junitTestsuites{
-		Name: rep.Suite, Tests: suite.Tests, Failures: suite.Failures,
+		Name: rep.Suite, Tests: suite.Tests, Failures: suite.Failures, Errors: suite.Errors,
 		Skipped: suite.Skipped, Time: suite.Time, Suites: []junitTestsuite{suite},
 	}
 	if _, err := io.WriteString(w, xml.Header); err != nil {
@@ -86,8 +94,8 @@ func taskSeconds(task TaskReport) float64 {
 	return total
 }
 
-// failureSummary is the one-line message on the <failure> element.
-func failureSummary(task TaskReport) string {
+// passedTrials is the one-line summary of a task that did not pass.
+func passedTrials(task TaskReport) string {
 	passed := 0
 	for _, tr := range task.Trials {
 		if tr.Pass {
@@ -95,31 +103,6 @@ func failureSummary(task TaskReport) string {
 		}
 	}
 	return fmt.Sprintf("%d/%d trials passed", passed, len(task.Trials))
-}
-
-// failureDetail concatenates the failing grade reasons and harness errors
-// across a task's failing trials.
-func failureDetail(task TaskReport) string {
-	var b strings.Builder
-	for _, tr := range task.Trials {
-		if tr.Pass {
-			continue
-		}
-		if tr.Error != "" {
-			fmt.Fprintf(&b, "trial %d: %s\n", tr.Trial, tr.Error)
-		}
-		for _, turn := range tr.Turns {
-			for _, g := range turn.Grades {
-				switch {
-				case g.Err != nil:
-					fmt.Fprintf(&b, "trial %d turn %d: %s errored: %v\n", tr.Trial, turn.TurnIndex, g.Grader, g.Err)
-				case !g.Pass && !g.Unknown:
-					fmt.Fprintf(&b, "trial %d turn %d: %s: %s\n", tr.Trial, turn.TurnIndex, g.Grader, g.Reason)
-				}
-			}
-		}
-	}
-	return strings.TrimSpace(b.String())
 }
 
 // sanitizeXML drops bytes that are invalid in XML 1.0 character data (control
@@ -132,21 +115,4 @@ func sanitizeXML(s string) string {
 		}
 		return -1
 	}, s)
-}
-
-// hasOnlyUnknownGrades reports whether a task had graders and every one was
-// Unknown — the "judge couldn't decide" case worth surfacing as skipped.
-func hasOnlyUnknownGrades(task TaskReport) bool {
-	sawGrade, sawDecisive := false, false
-	for _, tr := range task.Trials {
-		for _, turn := range tr.Turns {
-			for _, g := range turn.Grades {
-				sawGrade = true
-				if !g.Unknown {
-					sawDecisive = true
-				}
-			}
-		}
-	}
-	return sawGrade && !sawDecisive
 }
