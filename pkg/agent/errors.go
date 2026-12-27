@@ -4,6 +4,7 @@ package agent
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 )
 
@@ -355,3 +356,32 @@ func (e *IncompleteResponseError) Is(target error) bool {
 	}
 	return false
 }
+
+// ErrorForHTTPStatus returns the sentinel for a status an LLM API refused a
+// request with: ErrLLMAuth, ErrLLMRateLimited, ErrLLMOverloaded, or nil for
+// any other. It is for writing an LLMProvider, whose callers and retry layer
+// route on these:
+//
+//	if kind := agent.ErrorForHTTPStatus(resp.StatusCode); kind != nil {
+//		return agent.LLMResult{}, fmt.Errorf("myllm: %w: %w", kind, err)
+//	}
+//
+// The status does not tell everything: OpenAI also answers 429 when the
+// account is out of credit, which no retry fixes. Check the body for such a
+// case first and use ErrLLMAuth.
+func ErrorForHTTPStatus(status int) error {
+	switch status {
+	// 401 is a bad or missing key. 403 is a key without access to the model
+	// or project. Both fail the same way every time.
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return ErrLLMAuth
+	case http.StatusTooManyRequests:
+		return ErrLLMRateLimited
+	case http.StatusServiceUnavailable, statusOverloaded:
+		return ErrLLMOverloaded
+	}
+	return nil
+}
+
+// statusOverloaded is Anthropic's non-standard "overloaded" status.
+const statusOverloaded = 529

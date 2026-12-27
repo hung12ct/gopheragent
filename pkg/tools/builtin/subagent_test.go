@@ -278,3 +278,15 @@ func TestCallSubAgentTool_InvalidJSON(t *testing.T) {
 		t.Fatalf("expected 'tools: invalid json' prefix, got: %v", err)
 	}
 }
+
+func TestCallSubAgentTool_MaxIters(t *testing.T) {
+	call := agent.LLMResult{ToolCalls: []agent.PendingToolCall{{ID: "c", Name: "nope", ArgsJSON: "{}"}}}
+	for iters, ok := range map[int]bool{0: true, 1: false, 2: true} {
+		tool := NewCallSubAgentTool(newSpySessionManager("s"), tools.NewRegistry(), &scriptedProvider{turns: []agent.LLMResult{call, {Content: "done"}}})
+		tool.MaxIters = iters
+		_, err := tool.Execute(context.Background(), `{"task_description":"t","agent_name":"w"}`)
+		if (err == nil) != ok {
+			t.Errorf("MaxIters %d: err = %v, want success %v", iters, err, ok)
+		}
+	}
+}

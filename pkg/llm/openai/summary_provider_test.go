@@ -103,3 +103,35 @@ func TestSummaryProvider_CutsTranscriptByRune(t *testing.T) {
 		t.Fatal("transcript does not hold the first 300 characters")
 	}
 }
+
+// A profile is replaced by the reply, so only a whole one may do it.
+func TestSummaryProvider_RefusesAPartialProfile(t *testing.T) {
+	const part = `data: {"choices":[{"index":0,"delta":{"content":"likes"}}]}` + "\n\n"
+	end := func(reason string) string {
+		return `data: {"choices":[{"index":0,"delta":{},"finish_reason":"` + reason + `"}]}` + "\n\n"
+	}
+	for name, tt := range map[string]struct {
+		body string
+		ok   bool
+	}{
+		"refusal":          {part + `data: {"choices":[{"index":0,"delta":{"refusal":"no"}}]}` + "\n\n" + end("stop") + "data: [DONE]\n\n", false},
+		"cut after a null": {part + end("null"), false},
+		"cut":              {part, false},
+		"token cap":        {part + end("length") + "data: [DONE]\n\n", false},
+		"filter":           {part + end("content_filter") + "data: [DONE]\n\n", false},
+		"complete":         {part + end("stop") + "data: [DONE]\n\n", true},
+		"no [DONE]":        {part + end("stop"), true},
+		"no finish reason": {part + "data: [DONE]\n\n", true},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, tt.body) }))
+		sp, err := NewSummaryProvider("k", "m", WithBaseURL(srv.URL+"/v1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := sp.SummarizeBehaviors(context.Background(), []history.Message{{Role: "user", Content: "hi"}}, "old")
+		srv.Close()
+		if (err == nil) != tt.ok || tt.ok != strings.Contains(got, "likes") {
+			t.Errorf("%s: got %q, %v", name, got, err)
+		}
+	}
+}

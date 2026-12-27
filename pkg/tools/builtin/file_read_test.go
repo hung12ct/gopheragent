@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,5 +180,108 @@ func TestFileReadTool_Symlinks(t *testing.T) {
 	out, err := tool.Execute(context.Background(), `{"path":"local"}`)
 	if err != nil || !strings.Contains(out.Text, "inside") {
 		t.Fatalf("link inside the root: out = %q, err = %v", out.Text, err)
+	}
+}
+
+type fileReadEnvelope struct {
+	Content    string `json:"content"`
+	Truncated  bool   `json:"truncated"`
+	NextOffset int64  `json:"next_offset"`
+	NextLine   int    `json:"next_line"`
+}
+
+func readFileArgs(t *testing.T, tool tools.Tool, args string) (fileReadEnvelope, error) {
+	t.Helper()
+	var env fileReadEnvelope
+	out, err := tool.Execute(context.Background(), args)
+	if err != nil {
+		return env, err
+	}
+	if err := json.Unmarshal([]byte(out.Text), &env); err != nil {
+		t.Fatalf("bad envelope: %v", err)
+	}
+	return env, nil
+}
+
+// Following next_offset must rebuild the file whatever the limit cuts.
+func TestFileReadTool_ByteLimitKeepsCharactersWhole(t *testing.T) {
+	dir := t.TempDir()
+	const text = "Tiếng Việt 😀 hết"
+	writeTempFile(t, dir, "vi.txt", text)
+	for limit := int64(4); limit <= int64(len(text)); limit++ {
+		tool := fileReadTool(t, FileReadConfig{Root: dir, MaxBytes: limit})
+		var got string
+		env := fileReadEnvelope{Truncated: true}
+		for env.Truncated {
+			var err error
+			if env, err = readFileArgs(t, tool, fmt.Sprintf(`{"path":"vi.txt","offset":%d}`, env.NextOffset)); err != nil {
+				t.Fatal(err)
+			}
+			if strings.ContainsRune(env.Content, '\uFFFD') {
+				t.Fatalf("limit %d cut a character: %q", limit, env.Content)
+			}
+			got += env.Content
+		}
+		if got != text {
+			t.Fatalf("limit %d: got %q", limit, got)
+		}
+	}
+	// Too short for even one character, the read must still move on.
+	env, err := readFileArgs(t, fileReadTool(t, FileReadConfig{Root: dir}), `{"path":"vi.txt","offset":2,"length":1}`)
+	if err != nil || env.NextOffset != 3 {
+		t.Fatalf("got %+v, %v", env, err)
+	}
+}
+
+func TestFileReadTool_Lines(t *testing.T) {
+	dir := t.TempDir()
+	writeTempFile(t, dir, "f.txt", "one\ntwo\n\nfour")
+	long := strings.Repeat("x", 10_000) // longer than the reader's buffer
+	writeTempFile(t, dir, "long.txt", long+"\nend\n")
+	for _, tt := range []struct {
+		args string
+		max  int64
+		want string
+		next int   // next_line
+		off  int64 // next_offset
+	}{
+		{`"path":"f.txt","start_line":1`, 0, "     1\tone\n     2\ttwo\n     3\t\n     4\tfour", 0, 0},
+		{`"path":"f.txt","start_line":2,"end_line":3,"offset":0,"length":0`, 0, "     2\ttwo\n     3\t\n", 4, 0},
+		{`"path":"f.txt","end_line":4`, 0, "     1\tone\n     2\ttwo\n     3\t\n     4\tfour", 0, 0},
+		{`"path":"f.txt","start_line":1`, 25, "     1\tone\n     2\ttwo\n", 3, 0},
+		{`"path":"long.txt","start_line":1`, 0, "     1\t" + long + "\n     2\tend\n", 0, 0},
+		{`"path":"long.txt","start_line":2`, 0, "     2\tend\n", 0, 0},
+		{`"path":"long.txt","start_line":1`, 10, "     1\txxx", 0, 3},
+		{`"path":"f.txt","start_line":2`, 9, "     2\ttw", 0, 6},
+		{`"path":"f.txt","start_line":4`, 9, "     4\tfo", 0, 11},
+		{`"path":"f.txt","start_line":2`, 5, "     ", 0, 4},
+	} {
+		env, err := readFileArgs(t, fileReadTool(t, FileReadConfig{Root: dir, MaxBytes: tt.max}), "{"+tt.args+"}")
+		if err != nil {
+			t.Fatalf("%s: %v", tt.args, err)
+		}
+		if env.Content != tt.want || env.NextLine != tt.next || env.NextOffset != tt.off || env.Truncated != (tt.next > 0 || tt.off > 0) {
+			t.Errorf("%s max %d: got %.80q line %d offset %d truncated %v, want line %d offset %d", tt.args, tt.max, env.Content, env.NextLine, env.NextOffset, env.Truncated, tt.next, tt.off)
+		}
+	}
+	tool := fileReadTool(t, FileReadConfig{Root: dir})
+	for args, want := range map[string]string{
+		`"start_line":9`:              "has 4 lines",
+		`"start_line":3,"end_line":2`: "before",
+		`"start_line":-1`:             "count from 1",
+		`"start_line":1,"length":5`:   "not both",
+	} {
+		if _, err := readFileArgs(t, tool, `{"path":"f.txt",`+args+`}`); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want it to say %q", args, err, want)
+		}
+	}
+}
+
+func TestFileReadTool_HugeMaxBytes(t *testing.T) {
+	dir := t.TempDir()
+	writeTempFile(t, dir, "f.txt", "hello")
+	env, err := readFileArgs(t, fileReadTool(t, FileReadConfig{Root: dir, MaxBytes: math.MaxInt64}), `{"path":"f.txt"}`)
+	if err != nil || env.Content != "hello" || env.Truncated {
+		t.Fatalf("got %+v, %v", env, err)
 	}
 }

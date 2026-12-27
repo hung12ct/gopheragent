@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/hung12ct/gopheragent/internal/textcut"
 	"github.com/hung12ct/gopheragent/pkg/tools"
 )
 
@@ -108,7 +110,7 @@ func (t *HTTPRequestTool) WithMaxBytes(n int64) *HTTPRequestTool {
 	if n <= 0 {
 		t.maxBytes = 1 << 20
 	} else {
-		t.maxBytes = n
+		t.maxBytes = min(n, math.MaxInt64-1) // one byte more is read
 	}
 	return t
 }
@@ -235,7 +237,7 @@ func (t *HTTPRequestTool) Execute(ctx context.Context, argsJSON string) (tools.R
 	}
 	truncated := false
 	if int64(len(raw)) > cap {
-		raw = raw[:cap]
+		raw = textcut.TrimPartialRune(raw[:cap])
 		truncated = true
 	}
 

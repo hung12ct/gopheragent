@@ -8,7 +8,8 @@ import (
 	"path"
 	"sort"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/hung12ct/gopheragent/internal/textcut"
 )
 
 // Catalog wrapper tags. Split out so the admission budget in loader.consider
@@ -192,23 +193,9 @@ func (s *Set) File(ctx context.Context, name, rel string) (content string, trunc
 		return "", false, fmt.Errorf("skills: read %s/%s: %w", name, rel, err)
 	}
 	if int64(len(data)) > limit {
-		return string(trimPartialRune(data[:limit])), true, nil
+		return string(textcut.TrimPartialRune(data[:limit])), true, nil
 	}
 	return string(data), false, nil
-}
-
-// trimPartialRune drops a UTF-8 sequence cut short at the end of b. Bytes
-// that are not UTF-8 to begin with are left alone.
-func trimPartialRune(b []byte) []byte {
-	for i := len(b) - 1; i >= 0 && i >= len(b)-utf8.UTFMax; i-- {
-		if utf8.RuneStart(b[i]) {
-			if !utf8.FullRune(b[i:]) {
-				return b[:i]
-			}
-			break
-		}
-	}
-	return b
 }
 
 // renderCatalog builds the <available_skills> block once at load time so

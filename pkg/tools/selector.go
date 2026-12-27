@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -20,9 +21,9 @@ import (
 type Selector struct {
 	embedder Embedder
 	topK     int
-	pinned   map[string]struct{}
 
 	mu         sync.RWMutex
+	pinned     map[string]struct{}
 	registry   *Registry
 	toolNames  []string
 	toolEmbeds [][]float32
@@ -35,10 +36,17 @@ type SelectorOption func(*Selector)
 // regardless of similarity score. Useful for tools the agent should never be
 // denied (e.g. "ask_user", "final_answer").
 func WithPinned(names ...string) SelectorOption {
-	return func(s *Selector) {
-		for _, n := range names {
-			s.pinned[n] = struct{}{}
-		}
+	return func(s *Selector) { s.Pin(names...) }
+}
+
+// Pin adds to the names WithPinned set. It is safe to call while the selector
+// is in use. A tool registered since the last Refresh is selected as soon as
+// it is pinned; it needs no embedding.
+func (s *Selector) Pin(names ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range names {
+		s.pinned[n] = struct{}{}
 	}
 }
 
@@ -116,7 +124,10 @@ func (s *Selector) Select(ctx context.Context, query string) ([]Tool, error) {
 	topK := s.topK
 	s.mu.RUnlock()
 
-	if len(names) == 0 {
+	if len(names) == 0 { // nothing to rank by
+		if all := s.registry.All(); len(all) > 0 {
+			return all, nil
+		}
 		return nil, nil
 	}
 	query = strings.TrimSpace(query)
@@ -142,12 +153,12 @@ func (s *Selector) Select(ctx context.Context, query string) ([]Tool, error) {
 	}
 	sort.SliceStable(scoreds, func(i, j int) bool { return scoreds[i].score > scoreds[j].score })
 
+	s.mu.RLock()
 	selected := make(map[string]struct{}, topK+len(s.pinned))
+	maps.Copy(selected, s.pinned)
+	s.mu.RUnlock()
 	for i := 0; i < topK && i < len(scoreds); i++ {
 		selected[scoreds[i].name] = struct{}{}
-	}
-	for name := range s.pinned {
-		selected[name] = struct{}{}
 	}
 
 	orderedNames := make([]string, 0, len(selected))

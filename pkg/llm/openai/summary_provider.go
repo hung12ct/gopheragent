@@ -22,8 +22,9 @@ import (
 //	sm := history.NewInMemSessionManager("You are an assistant.")
 //	sm.SummaryProvider = sp
 type SummaryProvider struct {
-	client *openai.Client
-	model  string
+	client   *openai.Client
+	model    string
+	endpoint string
 }
 
 // NewSummaryProvider creates an OpenAI-backed SummaryProvider.
@@ -32,14 +33,18 @@ type SummaryProvider struct {
 // Pass WithBaseURL to summarize against an OpenAI-compatible endpoint
 // instead of api.openai.com.
 func NewSummaryProvider(apiKey, model string, opts ...ClientOption) (*SummaryProvider, error) {
-	client, err := newClientFor(apiKey, "NewSummaryProvider", opts)
+	cfg := clientConfig{detectCut: true}
+	for _, opt := range opts {
+		opt.applyClient(&cfg)
+	}
+	client, err := cfg.newClient(apiKey)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("openai: NewSummaryProvider: %w", err)
 	}
 	if model == "" {
 		model = openai.GPT4oMini
 	}
-	return &SummaryProvider{client: client, model: model}, nil
+	return &SummaryProvider{client: client, model: model, endpoint: strings.TrimSpace(cfg.baseURL)}, nil
 }
 
 // SummarizeBehaviors analyzes recent messages and merges new evidence into the
@@ -99,9 +104,9 @@ Be specific and actionable — this is injected into the AI system prompt.`
 			{Role: openai.ChatMessageRoleSystem, Content: systemPrompt},
 			{Role: openai.ChatMessageRoleUser, Content: userContent.String()},
 		},
-		MaxTokens: 200,
-		Stream:    true,
+		Stream: true,
 	}
+	setMaxTokens(&req, s.endpoint, summaryMaxTokens)
 
 	stream, err := s.client.CreateChatCompletionStream(ctx, req)
 	if err != nil {
@@ -110,17 +115,29 @@ Be specific and actionable — this is injected into the AI system prompt.`
 	defer stream.Close()
 
 	var result strings.Builder
+	var finish openai.FinishReason
 	for {
 		resp, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
+		if errors.Is(err, io.EOF) || finish != "" && errors.Is(err, io.ErrUnexpectedEOF) {
 			break
 		}
 		if err != nil {
 			return "", fmt.Errorf("summary provider chunk error: %w", err)
 		}
 		if len(resp.Choices) > 0 {
-			result.WriteString(resp.Choices[0].Delta.Content)
+			choice := &resp.Choices[0]
+			result.WriteString(choice.Delta.Content)
+			if r := choice.FinishReason; r != "" && r != openai.FinishReasonNull {
+				finish = r
+			}
+			if choice.Delta.Refusal != "" {
+				return "", errors.New("summary provider: the model refused")
+			}
 		}
+	}
+	// A prefix must not replace the profile: what it lacks would be lost.
+	if err := finishReasonErr(finish); err != nil {
+		return "", fmt.Errorf("summary provider: %w", err)
 	}
 
 	// Nothing streamed (a filter, a refusal) is not an empty profile.
@@ -129,6 +146,10 @@ Be specific and actionable — this is injected into the AI system prompt.`
 	}
 	return previousSummary, nil
 }
+
+// summaryMaxTokens caps the reply. The prompt asks for 150 words, which take
+// several times as many tokens in some languages.
+const summaryMaxTokens = 1000
 
 // summaryMessageRunes caps each message of the summary transcript.
 const summaryMessageRunes = 300

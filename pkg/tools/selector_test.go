@@ -247,3 +247,56 @@ func toolNames(ts []Tool) []string {
 func contains(hay []string, needle string) bool {
 	return slices.Contains(hay, needle)
 }
+
+func TestSelector_PinWhileSelecting(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	for _, name := range []string{"weather", "sql"} {
+		if err := reg.Register(&describedTool{name: name, desc: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sel, err := NewSelector(ctx, reg, &keywordEmbedder{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(&describedTool{name: "late", desc: "late"}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error)
+	go func() {
+		var err error
+		for range 100 {
+			if _, e := sel.Select(ctx, "weather"); e != nil {
+				err = e
+			}
+		}
+		done <- err
+	}()
+	for range 100 {
+		sel.Pin("late")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, err := sel.Select(ctx, "weather")
+	if err != nil || !contains(toolNames(got), "late") {
+		t.Fatalf("selected %v, %v; want the pinned tool", toolNames(got), err)
+	}
+}
+
+func TestSelector_PinOverEmptyRegistry(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+	sel, err := NewSelector(ctx, reg, &keywordEmbedder{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(&describedTool{name: "late", desc: "late"}); err != nil {
+		t.Fatal(err)
+	}
+	sel.Pin("late")
+	if got, err := sel.Select(ctx, "weather"); err != nil || !contains(toolNames(got), "late") {
+		t.Fatalf("selected %v, %v; want the pinned tool", toolNames(got), err)
+	}
+}

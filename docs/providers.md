@@ -132,6 +132,9 @@ the Anthropic API has no seed parameter, so temperature 0 there is best-effort,
 not bit-exact). Unset options keep each provider's defaults, so the feature is
 zero-cost when unused.
 
+`WithMaxTokens(n)` caps one reply on every provider. Reasoning counts towards
+the cap. A reply that reaches it comes back with `agent.ErrLLMTruncated`.
+
 The OpenAI provider also takes `WithReasoningEffort(effort)`, sent verbatim.
 `WithReasoningSummary("auto")` streams a summary of the model's reasoning as
 `ThoughtEvent` (Responses API only; OpenAI may ask you to verify your
