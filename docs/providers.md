@@ -149,14 +149,16 @@ Compatible endpoints use Chat Completions. `WithAPI(openai.APIResponses)` or
   pass `WithReasoningEffort("none")`.
 - Nothing is stored at OpenAI (`store: false`). The model's reasoning comes back
   encrypted, is kept in the message's `ProviderMeta`, and is sent again with the
-  turn, as long as the model and endpoint stay the same. It counts towards
-  `MaxTokenBudget`, and pruning does not remove it; `HistoryWindow` and
-  compaction do. From GPT-6.2 on, OpenAI ignores the reasoning that follows a part of the
-  history that changed, as when old tool results are pruned.
+  turn to the same endpoint. It counts towards `MaxTokenBudget`, and pruning does
+  not remove it; `HistoryWindow` and compaction do.
+- OpenAI ignores reasoning the model cannot use, as after a switch to a smaller
+  model or another family. From GPT-6.2 on it also ignores the reasoning that
+  follows a part of the history that changed, as when old tool results are pruned.
 - The API has no seed. `WithSeed` keeps the automatic choice on Chat Completions
   and is an error with `WithAPI(openai.APIResponses)` or a `-pro` or `-codex`
   model.
-- Models that reason reject `WithTemperature` and `WithTopP`.
+- Models that reason reject `WithTemperature` and `WithTopP`, unless the model
+  allows `WithReasoningEffort("none")` and you pass it.
 
 ## Reasoning
 

@@ -14,7 +14,6 @@ import (
 type responsesMeta struct {
 	Items    []storedItem `json:"openai_responses_items"`
 	Endpoint string       `json:"endpoint"`
-	Model    string       `json:"model"`    // reasoning is of use to the model it came from
 	TextSum  uint64       `json:"text_sum"` // of the whole message content
 }
 
@@ -42,7 +41,7 @@ func (p *Provider) encodeItems(items []storedItem, content string) []byte {
 	if !matters {
 		return nil
 	}
-	out, err := json.Marshal(responsesMeta{Items: items, Endpoint: p.endpoint(), Model: p.model, TextSum: textSum(content)})
+	out, err := json.Marshal(responsesMeta{Items: items, Endpoint: p.endpoint(), TextSum: textSum(content)})
 	if err != nil {
 		return nil
 	}
@@ -50,15 +49,16 @@ func (p *Provider) encodeItems(items []storedItem, content string) []byte {
 }
 
 // replayItems rebuilds the output items of an assistant turn. It reports false
-// when m has none from this endpoint and model, or was edited since: the turn is then
-// sent as plain text and calls, without its reasoning.
+// when m has none from this endpoint, or was edited since: the turn is then
+// sent as plain text and calls, without its reasoning. The model may have
+// changed: OpenAI itself drops the reasoning the new one cannot use.
 func (p *Provider) replayItems(m *history.Message) ([]any, bool) {
 	if len(m.ProviderMeta) == 0 {
 		return nil, false
 	}
 	var meta responsesMeta
 	if json.Unmarshal(m.ProviderMeta, &meta) != nil || len(meta.Items) == 0 ||
-		meta.Endpoint != p.endpoint() || meta.Model != p.model || meta.TextSum != textSum(m.Content) {
+		meta.Endpoint != p.endpoint() || meta.TextSum != textSum(m.Content) {
 		return nil, false
 	}
 	items := make([]any, 0, len(meta.Items))

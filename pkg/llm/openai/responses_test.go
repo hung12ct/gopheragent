@@ -311,7 +311,6 @@ func TestResponses_NoReplayWhenTheTurnDoesNotMatch(t *testing.T) {
 		t.Fatalf("unchanged turn: %v, %v", got, ok)
 	}
 	other, _ := New("", "gpt-6-astra", WithBaseURL("https://other.example/v1"), WithAPI(APIResponses))
-	smaller, _ := New("", "gpt-6-luna", WithBaseURL(s.URL+"/v1"), WithAPI(APIResponses))
 	chat, _ := NewCompat("", "m", s.URL+"/v1")
 	for name, m := range map[string]history.Message{
 		"edited text":   {Content: "no", ToolCalls: calls, ProviderMeta: meta},
@@ -319,7 +318,6 @@ func TestResponses_NoReplayWhenTheTurnDoesNotMatch(t *testing.T) {
 		"added call":    {Content: "ok", ToolCalls: append(calls[:1:1], history.ToolCall{ID: "d"}), ProviderMeta: meta},
 		"chat meta":     {Content: "ok", ToolCalls: calls, ProviderMeta: chat.encodeReasoning("r")},
 		"other vendor":  {Content: "ok", ToolCalls: calls, ProviderMeta: []byte("not json")},
-		"other model":   {Content: "ok", ToolCalls: calls, ProviderMeta: smaller.encodeItems(items, "ok")},
 		"other gateway": {Content: "ok", ToolCalls: calls, ProviderMeta: other.encodeItems(items, "ok")},
 	} {
 		if got, ok := p.replayItems(&m); ok {
