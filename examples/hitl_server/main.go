@@ -10,7 +10,7 @@
 //  2. When the agent wants to call a tool that declares
 //     RequiresConfirmation() == true, the loop invokes the ConfirmHITL hook.
 //     The server enqueues a pending approval (keyed by a generated ID),
-//     emits an "approval_required" SSE event containing that ID, and blocks
+//     emits an "action_required" SSE event containing that ID, and blocks
 //     the tool call until a decision arrives.
 //  3. The client inspects the pending call and POSTs a decision to
 //     /approve with {"id": "...", "approved": true|false}. The server
@@ -34,17 +34,18 @@
 //	  -H "Content-Type: application/json" \
 //	  -d '{"session_id":"demo","message":"Delete /tmp/foo using the shell tool."}'
 //
-//	# watch for: event: approval_required
-//	#            data: {"id":"appr-...","tool":"shell","args":{...}}
+//	# watch for: event: action_required
+//	#            data: {"type":"action_required","payload":{"id":"...","tool":"shell","args":"..."}}
 //
 //	# terminal 2 — approve the call
 //	curl -X POST http://localhost:8080/approve \
 //	  -H "Content-Type: application/json" \
-//	  -d '{"id":"appr-...","approved":true}'
+//	  -d '{"id":"...","approved":true}'
 package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,7 +53,6 @@ import (
 	"net/http"
 	"os"
 	"sync"
-	"time"
 
 	"github.com/hung12ct/gopheragent/examples/internal/localserver"
 	"github.com/hung12ct/gopheragent/pkg/agent"
@@ -87,7 +87,7 @@ func newApprovalBroker() *approvalBroker {
 // Returns the generated ID alongside the decision channel so the caller can
 // surface the ID to the human before blocking.
 func (b *approvalBroker) Await(ctx context.Context, tool, args string, onEnqueue func(id string)) bool {
-	id := fmt.Sprintf("appr-%d", time.Now().UnixNano())
+	id := rand.Text()
 	p := &pendingApproval{Tool: tool, Args: args, decision: make(chan bool, 1)}
 
 	b.mu.Lock()
@@ -181,42 +181,13 @@ func main() {
 
 	broker := newApprovalBroker()
 
-	// The SSE chat handler needs a per-request way to push "approval_required"
-	// events into the event stream. We solve this by keeping a per-session
-	// event forwarder registered at request time — see chatHandler below.
 	loop := agent.NewAgentLoop(sessions, registry, provider)
 	loop.EmitThoughts = true
 
-	// Per-request state: the current event channel for a given sessionKey.
-	// ConfirmHITL uses this to push "approval_required" events back to the
-	// client that initiated the chat.
-	var channelMu sync.Mutex
-	channels := map[string]chan<- agent.StreamEvent{}
+	streams := &sessionStreams{open: make(map[string]chan<- agent.StreamEvent)}
+	loop.ConfirmHITL = confirmOver(broker, streams)
 
-	loop.ConfirmHITL = func(ctx context.Context, toolName, argsJSON string) bool {
-		return broker.Await(ctx, toolName, argsJSON, func(id string) {
-			payload, _ := json.Marshal(map[string]string{
-				"id":   id,
-				"tool": toolName,
-				"args": argsJSON,
-			})
-			// Look up the current SSE channel for this session.
-			// The sessionKey isn't available in ConfirmHITL's signature, so
-			// this reference impl broadcasts to every active channel. For a
-			// multi-tenant server, either (a) extend the ConfirmFunc to carry
-			// sessionKey, or (b) key pending approvals by sessionKey upfront.
-			channelMu.Lock()
-			defer channelMu.Unlock()
-			for _, ch := range channels {
-				select {
-				case ch <- agent.Event(agent.ActionRequiredEvent{Tool: toolName, Args: string(payload)}):
-				default:
-				}
-			}
-		})
-	}
-
-	http.HandleFunc("/chat", chatHandler(loop, &channelMu, channels))
+	http.HandleFunc("/chat", chatHandler(loop, streams))
 	http.HandleFunc("/approve", approveHandler(broker))
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -227,7 +198,48 @@ func main() {
 	log.Fatal(localserver.ListenAndServe("8080", http.DefaultServeMux))
 }
 
-func chatHandler(loop *agent.AgentLoop, mu *sync.Mutex, channels map[string]chan<- agent.StreamEvent) http.HandlerFunc {
+// sessionStreams holds the open SSE stream of each session, so ConfirmHITL can
+// reach the client that started the chat.
+type sessionStreams struct {
+	mu   sync.Mutex
+	open map[string]chan<- agent.StreamEvent
+}
+
+func (s *sessionStreams) set(sessionID string, ch chan<- agent.StreamEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ch == nil {
+		delete(s.open, sessionID)
+		return
+	}
+	s.open[sessionID] = ch
+}
+
+func (s *sessionStreams) send(ctx context.Context, sessionID string, ev agent.StreamEvent) {
+	s.mu.Lock()
+	ch := s.open[sessionID]
+	s.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- ev:
+	case <-ctx.Done():
+	}
+}
+
+// confirmOver asks for approval on the stream of the session that made the
+// call, and waits for the answer from /approve.
+func confirmOver(broker *approvalBroker, streams *sessionStreams) agent.ConfirmFunc {
+	return func(ctx context.Context, toolName, argsJSON string) bool {
+		sessionID, _ := agent.SessionKeyFromContext(ctx)
+		return broker.Await(ctx, toolName, argsJSON, func(id string) {
+			streams.send(ctx, sessionID, agent.Event(agent.ActionRequiredEvent{ID: id, Tool: toolName, Args: argsJSON}))
+		})
+	}
+}
+
+func chatHandler(loop *agent.AgentLoop, streams *sessionStreams) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -256,35 +268,49 @@ func chatHandler(loop *agent.AgentLoop, mu *sync.Mutex, channels map[string]chan
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
 
+		// The run and ConfirmHITL both feed events; only this handler writes
+		// the response. events is never closed: a callback may still send.
 		events := make(chan agent.StreamEvent, 64)
+		streams.set(req.SessionID, events)
+		defer streams.set(req.SessionID, nil)
 
-		mu.Lock()
-		channels[req.SessionID] = events
-		mu.Unlock()
-		defer func() {
-			mu.Lock()
-			delete(channels, req.SessionID)
-			mu.Unlock()
+		ctx := r.Context()
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			for ev := range loop.RunText(ctx, req.SessionID, req.Message) {
+				select {
+				case events <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
 		}()
 
-		for ev := range loop.RunText(r.Context(), req.SessionID, req.Message) {
-			// Mirror the event to the approval broker's per-session channel so
-			// pending HITL approvals receive the action_required signal.
+		for {
 			select {
-			case events <- ev:
-			default:
-			}
-			payload, err := json.Marshal(ev)
-			if err != nil {
-				log.Printf("sse: marshal: %v", err)
-				continue
-			}
-			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, payload); err != nil {
+			case ev := <-events:
+				writeEvent(w, flusher, ev)
+			case <-runDone:
+				for len(events) > 0 {
+					writeEvent(w, flusher, <-events)
+				}
+				return
+			case <-ctx.Done():
 				return
 			}
-			flusher.Flush()
 		}
 	}
+}
+
+func writeEvent(w http.ResponseWriter, flusher http.Flusher, ev agent.StreamEvent) {
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		log.Printf("sse: marshal: %v", err)
+		return
+	}
+	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, payload)
+	flusher.Flush()
 }
 
 func approveHandler(broker *approvalBroker) http.HandlerFunc {

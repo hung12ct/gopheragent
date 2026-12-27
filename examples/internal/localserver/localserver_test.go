@@ -19,7 +19,8 @@ func TestGuard(t *testing.T) {
 		{"own page, old browser", "POST", "127.0.0.1:8888", "/api/approve", map[string]string{"Origin": "http://127.0.0.1:8888"}, true},
 		{"ipv6 loopback", "GET", "[::1]:8888", "/", nil, true},
 		{"typed address", "GET", local, "/", map[string]string{"Sec-Fetch-Site": "none"}, true},
-		{"link to the front page", "GET", local, "/", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}, true},
+		{"link to the front page", "GET", local, "/", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}, true},
+		{"front page in a frame", "GET", local, "/", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}, false},
 		{"other site posts", "POST", local, "/api/approve", map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}, false},
 		{"other site posts, old browser", "POST", local, "/api/approve", map[string]string{"Origin": "https://evil.example"}, false},
 		{"image that starts a chat", "GET", local, "/api/chat", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors"}, false},
@@ -41,6 +42,9 @@ func TestGuard(t *testing.T) {
 			h.ServeHTTP(w, r)
 			if got := w.Code == http.StatusOK; got != tc.ok {
 				t.Fatalf("status = %d, want allowed = %v", w.Code, tc.ok)
+			}
+			if got := w.Header().Get("X-Frame-Options"); got != "DENY" {
+				t.Fatalf("X-Frame-Options = %q, want DENY", got)
 			}
 		})
 	}

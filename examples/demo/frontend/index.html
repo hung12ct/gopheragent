@@ -1748,12 +1748,12 @@ function createAssistantBlock() {
 }
 
 // p is an ActionRequiredEvent payload; its id is what /api/approve takes.
-function renderActionBox(block, cursor, p) {
+function renderActionBox(block, p) {
     const approvalId = p.id || '';
     const toolName   = p.tool || 'unknown';
 
     if (toolName === 'exit_plan_mode') {
-        renderPlanCard(block, cursor, approvalId, p.args || '');
+        renderPlanCard(block, approvalId, p.args || '');
         return;
     }
 
@@ -1777,10 +1777,10 @@ function renderActionBox(block, cursor, p) {
         </div>`;
     box.querySelector('.btn-approve').addEventListener('click', () => handleApprove(approvalId, true, box));
     box.querySelector('.btn-reject').addEventListener('click', () => handleApprove(approvalId, false, box));
-    block.content.insertBefore(box, cursor);
+    block.content.append(box); // streamed text replaces the cursor, so do not anchor to it
 }
 
-function renderPlanCard(block, cursor, approvalId, planText) {
+function renderPlanCard(block, approvalId, planText) {
     addTimelineItem({ kind: 'thought', icon: '📋', label: 'Plan ready — awaiting your approval' });
 
     const card = document.createElement('div');
@@ -1808,7 +1808,7 @@ function renderPlanCard(block, cursor, approvalId, planText) {
     buttons.append(approveBtn, rejectBtn);
 
     card.append(header, body, buttons);
-    block.content.insertBefore(card, cursor);
+    block.content.append(card);
 }
 
 async function handleApprove(approvalId, approved, box) {
@@ -1936,7 +1936,7 @@ function handleStreamEvent(data, block, cursor) {
         }
         case 'action_required': {
             finalizeToolDurations();
-            renderActionBox(block, cursor, p);
+            renderActionBox(block, p);
             break;
         }
         case 'reflected': {

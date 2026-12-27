@@ -200,9 +200,7 @@ func buildConfirmPlan() agent.ConfirmPlanFunc {
 		sessionKey, _ := agent.SessionKeyFromContext(ctx)
 
 		id, approved := awaitApproval(ctx, func(id string) {
-			if sseStream := getStream(sessionKey); sseStream != nil {
-				sseStream <- agent.Event(agent.ActionRequiredEvent{ID: id, Tool: agent.ExitPlanModeToolName, Args: plan})
-			}
+			sendToStream(ctx, sessionKey, agent.Event(agent.ActionRequiredEvent{ID: id, Tool: agent.ExitPlanModeToolName, Args: plan}))
 		})
 		log.Printf("[PLAN] approval_id=%s approved=%v", id, approved)
 		if approved {
@@ -300,9 +298,7 @@ func populateTasksFromPlan(ctx context.Context, sessionKey, plan string) {
 			Notes:  t.Notes,
 		})
 	}
-	if sseStream := getStream(sessionKey); sseStream != nil {
-		sseStream <- agent.Event(agent.TaskListEvent{Tasks: items})
-	}
+	sendToStream(ctx, sessionKey, agent.Event(agent.TaskListEvent{Tasks: items}))
 }
 
 // buildHITL returns a ConfirmFunc that emits an action_required event over
@@ -315,9 +311,7 @@ func buildHITL() agent.ConfirmFunc {
 		sessionKey, _ := agent.SessionKeyFromContext(ctx)
 
 		id, approved := awaitApproval(ctx, func(id string) {
-			if sseStream := getStream(sessionKey); sseStream != nil {
-				sseStream <- agent.Event(agent.ActionRequiredEvent{ID: id, Tool: toolName, Args: argsJSON})
-			}
+			sendToStream(ctx, sessionKey, agent.Event(agent.ActionRequiredEvent{ID: id, Tool: toolName, Args: argsJSON}))
 		})
 		log.Printf("[HITL] tool=%s approval_id=%s approved=%v", toolName, id, approved)
 		return approved
@@ -342,10 +336,19 @@ func unregisterStream(sessionKey string) {
 	streamsMu.Unlock()
 }
 
-func getStream(sessionKey string) chan<- agent.StreamEvent {
+// sendToStream passes ev to the session's open page, if any. It gives up when
+// ctx ends: by then the page may be gone and nobody reads the channel.
+func sendToStream(ctx context.Context, sessionKey string, ev agent.StreamEvent) {
 	streamsMu.RLock()
-	defer streamsMu.RUnlock()
-	return activeStreams[sessionKey]
+	ch := activeStreams[sessionKey]
+	streamsMu.RUnlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- ev:
+	case <-ctx.Done():
+	}
 }
 
 // must aborts startup on a tool registration failure (e.g. a duplicate name).
@@ -514,8 +517,10 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 	// Bridge the iter-based Run API to streamChan so the HITL gate
 	// (registered via registerStream above) can multiplex its
 	// action_required events onto the same channel the handler reads from.
+	// streamChan itself is never closed: a callback may still be sending.
+	runDone := make(chan struct{})
 	go func() {
-		defer close(streamChan)
+		defer close(runDone)
 		for ev := range myAgentApp.RunText(r.Context(), sessionKey, userInput) {
 			select {
 			case streamChan <- ev:
@@ -531,7 +536,7 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Synthesize a terminal frame so the frontend exits its streaming
-		// state when the upstream channel closes without one (e.g. consumer
+		// state when the run ends without one (e.g. consumer
 		// disconnect or any future code path that bypasses the terminal
 		// emit). Prefer an error frame when our request ctx is cancelled
 		// so the UI can show "stopped" rather than "completed".
@@ -539,30 +544,34 @@ func ChatHandler(w http.ResponseWriter, r *http.Request) {
 		if err := r.Context().Err(); err != nil {
 			ev = agent.Event(agent.ErrorEvent{Err: err, Message: "cancelled: " + err.Error()})
 		}
-		b, _ := json.Marshal(ev)
-		fmt.Fprintf(w, "data: %s\n\n", b)
-		flusher.Flush()
+		writeEvent(w, flusher, ev)
 	}()
 
 	for {
 		select {
-		case event, ok := <-streamChan:
-			if !ok {
+		case event := <-streamChan:
+			if sawTerminal = writeEvent(w, flusher, event); sawTerminal {
 				return
 			}
-			eventBytes, _ := json.Marshal(event)
-			fmt.Fprintf(w, "data: %s\n\n", string(eventBytes))
-			flusher.Flush()
-			// Only top-level frames (Source=="") terminate the SSE stream;
-			// forwarded sub-agent done/error events are observational.
-			if event.Source == "" && (event.Type == agent.EventTypeDone || event.Type == agent.EventTypeError) {
-				sawTerminal = true
-				return
+		case <-runDone:
+			for len(streamChan) > 0 && !sawTerminal {
+				sawTerminal = writeEvent(w, flusher, <-streamChan)
 			}
+			return
 		case <-r.Context().Done():
 			return
 		}
 	}
+}
+
+// writeEvent sends one SSE frame and reports whether it ends the stream. Only
+// top-level frames (Source=="") do; forwarded sub-agent done/error events are
+// observational.
+func writeEvent(w http.ResponseWriter, flusher http.Flusher, event agent.StreamEvent) (terminal bool) {
+	b, _ := json.Marshal(event)
+	fmt.Fprintf(w, "data: %s\n\n", b)
+	flusher.Flush()
+	return event.Source == "" && (event.Type == agent.EventTypeDone || event.Type == agent.EventTypeError)
 }
 
 // setupTelemetry wires OpenTelemetry OTLP export. otelsetup.Setup stays off

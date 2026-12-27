@@ -19,10 +19,15 @@ func ListenAndServe(port string, h http.Handler) error {
 
 // Guard refuses requests that a web page of another origin made, and those
 // whose Host is not this machine (DNS rebinding: a foreign name pointed at
-// 127.0.0.1). Clients that are not browsers, such as curl, pass. So does
+// 127.0.0.1), and forbids framing, so no page can lay this one invisibly under
+// its own buttons. Clients that are not browsers, such as curl, pass. So does
 // following a link to the front page.
+//
+// A browser too old to send Sec-Fetch-Site (before 2023) sends nothing that
+// tells a foreign <img> from curl, so there a GET can still get through.
 func Guard(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Frame-Options", "DENY")
 		if !isLoopback(r.Host) || (!sameOrigin(r) && !opensFrontPage(r)) {
 			http.Error(w, "this server only answers its own page on this machine", http.StatusForbidden)
 			return
@@ -54,5 +59,6 @@ func sameOrigin(r *http.Request) bool {
 }
 
 func opensFrontPage(r *http.Request) bool {
-	return r.Method == http.MethodGet && r.URL.Path == "/" && r.Header.Get("Sec-Fetch-Mode") == "navigate"
+	return r.Method == http.MethodGet && r.URL.Path == "/" &&
+		r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document"
 }
